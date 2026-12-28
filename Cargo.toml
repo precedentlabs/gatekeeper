@@ -51,6 +51,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # `raw_value` changes how `serde_json::Value` parses: an object with serde_json's private RawValue
 # key is parsed again with a fresh recursion limit. Never parse client data into `Value`.
 serde_json = { version = "1.0.157", features = ["raw_value"] }
+socket2 = "0.6.7"
 tempfile = "3.27.0"
 thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
