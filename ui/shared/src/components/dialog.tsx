@@ -1,0 +1,62 @@
+import { X } from "lucide-react";
+import { Dialog as Primitive } from "radix-ui";
+import type { ComponentProps } from "react";
+
+import { cn } from "../cn";
+import { Button } from "./button";
+
+export const Dialog = Primitive.Root;
+
+/** The modal panel without a position; `DialogContent` and `SheetContent` place it. */
+export function ModalPanel({
+  className,
+  children,
+  ...props
+}: ComponentProps<typeof Primitive.Content>) {
+  return (
+    <Primitive.Portal>
+      <Primitive.Overlay className="fixed inset-0 z-50 animate-fade-in bg-scrim" />
+      <Primitive.Content
+        className={cn(
+          "fixed z-50 flex flex-col gap-4 overflow-y-auto border-hairline-strong bg-surface p-5 outline-none",
+          className,
+        )}
+        {...props}
+      >
+        {children}
+        <Primitive.Close asChild>
+          <Button variant="ghost" size="icon" aria-label="Close" className="absolute top-3.5 right-3.5">
+            <X />
+          </Button>
+        </Primitive.Close>
+      </Primitive.Content>
+    </Primitive.Portal>
+  );
+}
+
+export function DialogContent({ className, ...props }: ComponentProps<typeof Primitive.Content>) {
+  return (
+    <ModalPanel
+      className={cn(
+        "top-1/2 left-1/2 max-h-[calc(100dvh-32px)] w-[calc(100vw-32px)] max-w-120 -translate-1/2 animate-fade-in rounded-xl border",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function DialogTitle({ className, ...props }: ComponentProps<typeof Primitive.Title>) {
+  return <Primitive.Title className={cn("pr-8 text-title font-semibold", className)} {...props} />;
+}
+
+export function DialogDescription({
+  className,
+  ...props
+}: ComponentProps<typeof Primitive.Description>) {
+  return <Primitive.Description className={cn("text-body text-muted", className)} {...props} />;
+}
+
+export function DialogFooter({ className, ...props }: ComponentProps<"div">) {
+  return <div className={cn("flex flex-wrap justify-end gap-2", className)} {...props} />;
+}

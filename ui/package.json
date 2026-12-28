@@ -1,0 +1,14 @@
+{
+  "name": "gatekeeper-ui",
+  "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "type": "module",
+  "workspaces": ["shared", "web", "desktop", "e2e"],
+  "scripts": {
+    "dev": "npm run dev --workspace @gatekeeper/web",
+    "build": "npm run build --workspace @gatekeeper/web",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "e2e": "npm run e2e --workspace @gatekeeper/e2e"
+  }
+}

@@ -1,0 +1,24 @@
+[
+  {
+    "ts": 1798452000000,
+    "key": null,
+    "requests": 42,
+    "tok_in": 182400,
+    "tok_cache_read": 1204000,
+    "tok_cache_write": 96300,
+    "tok_out": 51800,
+    "cost_nusd": 2046525000,
+    "queued_ms": 21500
+  },
+  {
+    "ts": 1798455600000,
+    "key": null,
+    "requests": 3,
+    "tok_in": 5100,
+    "tok_cache_read": 0,
+    "tok_cache_write": 0,
+    "tok_out": 900,
+    "cost_nusd": 28800000,
+    "queued_ms": 0
+  }
+]

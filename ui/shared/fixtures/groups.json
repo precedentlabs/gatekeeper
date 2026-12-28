@@ -1,0 +1,22 @@
+[
+  {
+    "id": 1,
+    "name": "engineering",
+    "user_ids": [
+      1,
+      2
+    ]
+  },
+  {
+    "id": 2,
+    "name": "batch",
+    "user_ids": [
+      2
+    ]
+  },
+  {
+    "id": 3,
+    "name": "interns",
+    "user_ids": []
+  }
+]

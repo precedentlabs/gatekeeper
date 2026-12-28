@@ -1,0 +1,67 @@
+[
+  {
+    "id": 1,
+    "provider_id": 1,
+    "public_name": "gpt-5",
+    "display_name": "GPT-5",
+    "description": "",
+    "published": true,
+    "endpoints": [
+      {
+        "endpoint_id": 1,
+        "upstream_name": "gpt-5",
+        "unpriced": false
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "provider_id": 2,
+    "public_name": "claude-sonnet-4-5",
+    "display_name": "Claude Sonnet 4.5",
+    "description": "Coding and long documents",
+    "published": true,
+    "endpoints": [
+      {
+        "endpoint_id": 2,
+        "upstream_name": "claude-sonnet-4-5",
+        "unpriced": false
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "provider_id": 3,
+    "public_name": "qwen3-coder",
+    "display_name": "Qwen3 Coder",
+    "description": "Runs on our own servers",
+    "published": true,
+    "endpoints": [
+      {
+        "endpoint_id": 3,
+        "upstream_name": "Qwen/Qwen3-Coder",
+        "unpriced": false
+      },
+      {
+        "endpoint_id": 4,
+        "upstream_name": "qwen3-coder-q8",
+        "unpriced": true
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "provider_id": 1,
+    "public_name": "text-embedding-3-large",
+    "display_name": "Text Embedding 3 Large",
+    "description": "",
+    "published": false,
+    "endpoints": [
+      {
+        "endpoint_id": 1,
+        "upstream_name": "text-embedding-3-large",
+        "unpriced": true
+      }
+    ]
+  }
+]

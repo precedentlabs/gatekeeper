@@ -1,0 +1,49 @@
+import type { Group, Model, PriceListing, User } from "@gatekeeper/shared/api";
+import { expect, test } from "vitest";
+
+import { respond } from "./fixtures";
+
+const send = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  const response = respond(path, { method, body: JSON.stringify(body) });
+  return (response.status === 204 ? undefined : await response.json()) as T;
+};
+
+test("prices and `unpriced` follow the models", async () => {
+  const input = { public_name: "m", display_name: "", description: "", published: false };
+  const endpoints = [{ endpoint_id: 1, upstream_name: "gpt-5" }];
+  const priceOf = async (model: Model) =>
+    (await send<PriceListing[]>("GET", "admin/prices")).find((row) => row.model_id === model.id);
+
+  const edited = await send<Model>("PUT", "admin/models/1", { ...input, endpoints });
+  expect(edited.endpoints[0]?.unpriced).toBe(false);
+  expect(await priceOf(edited)).toMatchObject({ public_name: "m", price_in: 1_250_000 });
+
+  const created = await send<Model>("POST", "admin/models", { ...input, provider_id: 1, endpoints });
+  expect(created.endpoints[0]?.unpriced).toBe(true);
+  expect(await priceOf(created)).toMatchObject({ price_in: null, unpriced: true });
+
+  const prices = { price_in: 1, price_cache_read: null, price_cache_write: null, price_out: 0 };
+  await send("PUT", "admin/prices", [{ model_id: created.id, endpoint_id: 1, ...prices }]);
+  const models = await send<Model[]>("GET", "admin/models");
+  expect(models.find((m) => m.id === created.id)?.endpoints[0]?.unpriced).toBe(false);
+
+  await send("DELETE", `admin/models/${created.id}`);
+  expect(await priceOf(created)).toBeUndefined();
+});
+
+test("membership is the same seen from users and from groups", async () => {
+  const groupIds = async (id: number) =>
+    (await send<User[]>("GET", "admin/users")).find((user) => user.id === id)?.group_ids;
+  const members = async (id: number) =>
+    (await send<Group[]>("GET", "admin/groups")).find((group) => group.id === id)?.user_ids;
+
+  await send("PUT", "admin/groups/1", { name: "engineering", user_ids: [3] });
+  expect(await groupIds(3)).toEqual([1]);
+  expect(await groupIds(1)).toEqual([]);
+
+  await send("PUT", "admin/users/3", { display_name: "Carol", enabled: true, group_ids: [2, 3] });
+  expect([await members(1), await members(2), await members(3)]).toEqual([[], [2, 3], [3]]);
+
+  await send("DELETE", "admin/users/3");
+  expect(await members(3)).toEqual([]);
+});

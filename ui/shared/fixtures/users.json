@@ -1,0 +1,31 @@
+[
+  {
+    "id": 1,
+    "username": "alice",
+    "display_name": "Alice Martin",
+    "enabled": true,
+    "created_at": 1796120000000,
+    "group_ids": [
+      1
+    ]
+  },
+  {
+    "id": 2,
+    "username": "bob",
+    "display_name": "Bob Keller",
+    "enabled": true,
+    "created_at": 1796206400000,
+    "group_ids": [
+      1,
+      2
+    ]
+  },
+  {
+    "id": 3,
+    "username": "carol",
+    "display_name": "Carol Weiss",
+    "enabled": false,
+    "created_at": 1796292800000,
+    "group_ids": []
+  }
+]
