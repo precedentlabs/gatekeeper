@@ -227,12 +227,13 @@ pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub base_
     pub credential: Option<(HeaderName, HeaderValue)>, pub apis: ApiSet,
     pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug
 pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str>, pub prices: Prices }
-pub struct Model { pub id: i64, pub public_name: Box<str>, pub display_name: Box<str>,
+pub struct Model { pub id: i64, pub provider_id: i64, pub public_name: Box<str>, pub display_name: Box<str>,
     pub description: Box<str>, pub provider: Box<str>, pub routes: Vec<Route> }
-impl Catalog { pub fn by_name(&self, n: &str) -> Option<&Arc<Model>>; }
+impl Catalog { pub fn by_name(&self, n: &str) -> Option<&Arc<Model>>; pub fn models(&self) -> impl Iterator<Item = &Arc<Model>>; }
 
 pub struct Want<'a> { pub user: i64, pub model: &'a Model, pub api: Api,
-    pub session: Option<SessionKey>, pub forced: Option<i64>, pub tried: &'a [i64] }
+    pub session: Option<SessionKey>, pub forced: Option<i64>, pub tried: &'a [i64],
+    pub arrived: Instant }                    // decides which pins existed before the request
 impl Balancer {
     pub fn pick(self: &Arc<Self>, w: &Want<'_>, now: Instant) -> Option<Pick>;  // stores/moves the pin
     pub fn report(&self, endpoint: i64, up: bool, now: Instant);
@@ -544,7 +545,8 @@ impl Balancer {
     pub fn try_pick(self: &Arc<Self>, w: &Want<'_>, slot: bool) -> Result<Pick, NoSlot>;
     pub fn load(&self, endpoint: i64) -> Load;     // running, health
     pub fn waiting(&self, provider: i64) -> usize;
-    /// After a catalog reload: a raised limit or a removed endpoint wakes or fails waiting requests.
+    /// Just before a new snapshot is swapped in, because unknown endpoints are refused. A raised limit
+    /// or a removed endpoint wakes or fails waiting requests.
     pub fn refresh(&self, catalog: &Catalog);
 }
 ```

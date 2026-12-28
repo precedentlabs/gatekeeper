@@ -138,7 +138,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 **Request headers.** Forward all except: `authorization`, `x-api-key`, `api-key`, `cookie`, `host`, `content-length`, `accept-encoding`, `origin`, `referer`, `openai-organization`, `openai-project`, `forwarded`, `x-forwarded-*`, `proxy-*` and hop-by-hop headers. Then add the endpoint's own credential by `auth_style`: `bearer`, `x-api-key` or `none`.
 
-**Response.** Status, headers (minus hop-by-hop and `set-cookie`) and body pass through unmodified, including upstream error bodies, `retry-after`, `x-should-retry` and SSE pings. Bytes are forwarded as they arrive while a copy feeds the usage parser. If the client disconnects, the upstream request is dropped immediately.
+**Response.** Status, headers (minus hop-by-hop, `set-cookie` and `access-control-*`) and body pass through unmodified, including upstream error bodies, `retry-after`, `x-should-retry` and SSE pings. Bytes are forwarded as they arrive while a copy feeds the usage parser. If the client disconnects, the upstream request is dropped immediately.
 
 **Upstream client:** connect timeout 10 s, read (idle) timeout 900 s, no redirects, no system proxy. TLS uses rustls defaults, which already prefer post-quantum exchange.
 
