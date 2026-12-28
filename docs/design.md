@@ -128,7 +128,7 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 - The local listener binds first and stays bound while reconnecting. A connection arriving while the tunnel is down waits up to 30 s, then receives a plain `HTTP/1.1 503`.
 - Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and runs `copy_bidirectional`. The client never parses tunnel traffic; only the join exchange speaks HTTP.
 - Backoff 1, 2, 4 ... 30 s with jitter. Keepalive every 15 s, 2 misses means reconnect.
-- Wrong host key or rejected login: `Failed`, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
+- Wrong host key, rejected login or a server without the required algorithms (such as a plain OpenSSH server): `Failed` with the reason, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
 
 ### 3. Pass-through proxy
 

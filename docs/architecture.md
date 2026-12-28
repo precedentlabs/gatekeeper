@@ -287,7 +287,11 @@ impl Tunnel {
     pub fn algorithms(&self) -> Option<Algorithms>;
     pub async fn stop(self);
 }
+pub struct NewProfile<'a> { pub dir: &'a Path, pub name: &'a str, pub key_name: &'a str,
+    pub bind_addr: IpAddr, pub bind_port: Option<u16> }          // None: 8080, admin 8081
+/// Creates and registers the key; the caller saves the returned profile.
 pub async fn join(invite: &Invite, new: NewProfile<'_>, passphrase: Option<&str>) -> Result<Profile, ClientError>;
+// paths: gk_client::{profile::{Profile, Profiles, default_dir}, keys::load_key, tunnel::Tunnel, join::join}; Tunnel::start needs a Tokio runtime
 ```
 
 **`ui/shared/src/api.ts`** mirrors `api/*.rs`. The seam card commits golden JSON in `ui/shared/fixtures/`. Rust tests serialise to it, and TS checks it with `satisfies`.
