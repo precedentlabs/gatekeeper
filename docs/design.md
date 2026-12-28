@@ -303,6 +303,7 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 
 `README.md`, modern and visual, written after steps 1-10 so every command, screenshot and claim is taken from the running product.
 
+- **Licence:** a short section near the top, before Quick start, and one at the end: free for personal and noncommercial use, commercial use needs a licence, contact, links to `LICENSE.md` and `COMMERCIAL.md`. Never call it open source.
 - **Hero:** centred logo (own SVG in `docs/assets/`, readable on light and dark through `<picture>`), one-line pitch "Your SSH key is your API key", badges (licence, Rust version, platforms, post-quantum tunnel), then a policy editor screenshot in light and dark.
 - **Why:** three or four short feature cards: no tokens to hand out, visual per-model policies, post-quantum tunnel, one binary.
 - **How it works:** one mermaid diagram: tool -> local port -> tunnel -> policy -> provider pool.
@@ -407,5 +408,6 @@ Manual checks:
 - **No FIPS validation:** russh takes ML-KEM and P-384 from unvalidated Rust crates. This is an internal security target, not a certification.
 - **`ssh-mldsa87-p384` is still an IETF draft.** If a russh upgrade changes the format, users re-join with new invites and the server gets a new host key.
 - **Local programs share the user's access.** Anything running on a user's computer can use the open port and spend that user's limits. The guard blocks web pages, not local processes.
-- **Licence:** source-available, commercial use needs a paid licence. The name collides with Apple Gatekeeper and OPA Gatekeeper; consider renaming before publishing.
+- **Licence:** source-available under PolyForm Noncommercial 1.0.0 (`LICENSE.md`): free for personal and other noncommercial use, which by its text includes schools, charities, public research and government bodies. Commercial use needs a paid licence from Precedent Labs s.r.o. (`COMMERCIAL.md`). It is enforced by the terms only: no licence key, no check in the product. Every dependency must allow this: permissive or MPL-2.0, never GPL, AGPL or LGPL-only. Distributed binaries carry the notices of their dependencies.
+- **Name:** it collides with Apple Gatekeeper and OPA Gatekeeper; consider renaming before publishing.
 - **If** the russh `PublicKeyOrCertificate` variants or the RNG type for `PrivateKey::random` differ from what this plan implies (`unverified — confirm first`), follow the crate; the required behaviour is unchanged.
