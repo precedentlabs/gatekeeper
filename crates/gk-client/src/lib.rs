@@ -1,2 +1,39 @@
 //! Tunnel client: connection profiles, keys, the local listener and reconnecting. The CLI and the
 //! desktop app both drive it.
+
+pub mod backoff;
+pub mod join;
+pub mod keys;
+pub mod profile;
+pub mod session;
+pub mod tunnel;
+
+use std::{io, path::PathBuf};
+
+/// Messages are written for the user of the CLI or the desktop app.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("{}: {error}", path.display())]
+    File { path: PathBuf, error: io::Error },
+    #[error("a passphrase is required")]
+    PassphraseRequired,
+    #[error("the passphrase is wrong or the key file is damaged")]
+    WrongPassphrase,
+    #[error("the server's host key is not the one from the invite")]
+    HostKeyMismatch,
+    #[error("the server does not offer the required encryption; it may not be a GateKeeper server")]
+    NoCommonAlgorithm,
+    #[error("the server rejected this user name and key")]
+    LoginRejected,
+    #[error("the server did not answer in time")]
+    Timeout,
+    #[error("connection failed: {0}")]
+    Connection(#[from] russh::Error),
+    #[error("the join request failed: {0}")]
+    Http(#[from] hyper::Error),
+    /// The server's own error code and message, for example `invalid_invite`.
+    #[error("{message}")]
+    InviteRefused { code: String, message: String },
+    #[error("the server gave an unexpected answer to the invite")]
+    UnexpectedReply,
+}
