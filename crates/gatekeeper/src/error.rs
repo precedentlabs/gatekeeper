@@ -99,6 +99,17 @@ pub enum Dialect {
     Anthropic,
 }
 
+impl Dialect {
+    /// The shape that clients of this path understand.
+    pub fn of_path(path: &str) -> Self {
+        if path.starts_with("/v1/messages") {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct OpenAiBody<'a> {
     error: OpenAiError<'a>,

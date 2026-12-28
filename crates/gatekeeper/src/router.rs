@@ -1,0 +1,22 @@
+//! What a logged-in connection can reach.
+
+use std::sync::Arc;
+
+use axum::{Router, middleware};
+
+use crate::{error::ApiError, guard, state::AppState};
+
+pub fn new(state: Arc<AppState>) -> Router {
+    let routes = Router::new();
+    guarded(routes, Arc::clone(&state)).with_state(state)
+}
+
+/// Puts the guard around every route and around the answer to unknown paths.
+pub fn guarded<S: Clone + Send + Sync + 'static>(
+    routes: Router<S>,
+    state: Arc<AppState>,
+) -> Router<S> {
+    routes
+        .fallback(async || ApiError::NotFound)
+        .layer(middleware::from_fn_with_state(state, guard::check))
+}

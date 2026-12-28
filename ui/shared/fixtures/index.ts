@@ -663,7 +663,7 @@ export const golden = {
         1,
         "admin.changed",
         { object: "key", old: null, new: { name: "bob-admin", is_admin: true } },
-        { ...alice, severity: "warning", target: "bob-admin" },
+        { ...alice, severity: "warning", target: "bob/bob-admin" },
       ),
       auditEvent(
         1047,

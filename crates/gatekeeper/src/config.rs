@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default = "default::listen")]
     pub listen: SocketAddr,
-    /// Relative to the folder of the config file; [`Config::load`] resolves it.
+    /// Relative to the folder of the config file; [`Config::resolved`] resolves it.
     #[serde(default = "default::data_dir")]
     pub data_dir: PathBuf,
     /// What invites tell clients to connect to.
@@ -35,7 +35,7 @@ pub struct Config {
     #[serde(default = "default::session_idle_minutes")]
     pub session_idle_minutes: NonZeroU32,
     /// Where audit entries and requests are exported to, relative to `data_dir`;
-    /// [`Config::load`] resolves it. `None`, written as `""`, turns the export off.
+    /// [`Config::resolved`] resolves it. `None`, written as `""`, turns the export off.
     #[serde(default = "default::audit_file", with = "empty_is_none")]
     pub audit_file: Option<PathBuf>,
     #[serde(default = "default::audit_file_max_mib")]
@@ -120,13 +120,19 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let context = || format!("reading the config {}", path.display());
         let text = std::fs::read_to_string(path).with_context(context)?;
-        let mut config: Self = toml::from_str(&text).with_context(context)?;
+        let config: Self = toml::from_str(&text).with_context(context)?;
         TimeZone::get(&config.timezone).with_context(context)?;
-        if let Some(folder) = path.parent() {
-            config.data_dir = folder.join(&config.data_dir);
+        Ok(config.resolved(path))
+    }
+
+    /// The config as it applies when it is stored in `file`.
+    #[must_use]
+    pub fn resolved(mut self, file: &Path) -> Self {
+        if let Some(folder) = file.parent() {
+            self.data_dir = folder.join(&self.data_dir);
         }
-        config.audit_file = config.audit_file.map(|file| config.data_dir.join(file));
-        Ok(config)
+        self.audit_file = self.audit_file.map(|file| self.data_dir.join(file));
+        self
     }
 
     /// Creates the file; never overwrites one.

@@ -10,6 +10,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Map, Value};
 
 use super::{Actor, Event, Kind, REASON, Record, Severity, cut};
+use crate::attempts;
 
 const WINDOW: SignedDuration = SignedDuration::from_secs(60);
 
@@ -24,7 +25,8 @@ const OVERFLOW: &str = "too_many_sources";
 pub(super) struct Source {
     kind: Kind,
     severity: Severity,
-    ip: Option<IpAddr>,
+    /// By [`attempts::network`].
+    network: Option<IpAddr>,
     user_id: Option<i64>,
     username: Option<Box<str>>,
     reason: Option<Box<str>>,
@@ -35,8 +37,8 @@ pub(super) struct Source {
 pub(super) struct Flood {
     /// Refusals that were not written, by source.
     counts: HashMap<Arc<Source>, i64>,
-    /// When each source in `counts` was first seen, oldest first.
-    since: VecDeque<(Timestamp, Arc<Source>)>,
+    /// When and from which IP each source in `counts` was first seen, oldest first.
+    since: VecDeque<(Timestamp, Option<IpAddr>, Arc<Source>)>,
 }
 
 impl Source {
@@ -45,7 +47,7 @@ impl Source {
         Self {
             kind: event.kind,
             severity: event.severity,
-            ip: event.actor.ip,
+            network: event.actor.ip.map(attempts::network),
             user_id: event.actor.user_id,
             username: event.actor.username.map(|name| cut(name).into()),
             reason: reason.map(|reason| cut(reason).into()),
@@ -57,15 +59,20 @@ impl Source {
         Self {
             kind: self.kind,
             severity: self.severity,
-            ip: None,
+            network: None,
             user_id: None,
             username: None,
             reason: Some(OVERFLOW.into()),
         }
     }
 
-    /// The entry, written at `now`, for `count` refusals after `since`.
-    fn record(&self, now: Timestamp, since: Timestamp, count: i64) -> Record {
+    /// The entry, written at `now`, for `count` refusals after the first one from `ip` at `since`.
+    fn record(
+        &self,
+        now: Timestamp,
+        (since, ip): (Timestamp, Option<IpAddr>),
+        count: i64,
+    ) -> Record {
         let mut detail = Map::new();
         detail.insert("since".to_owned(), since.as_millisecond().into());
         if let Some(reason) = &self.reason {
@@ -77,7 +84,7 @@ impl Source {
             actor: Actor {
                 user_id: self.user_id,
                 username: self.username.as_deref(),
-                ip: self.ip,
+                ip,
                 ..Actor::default()
             },
             target: None,
@@ -88,21 +95,21 @@ impl Source {
 }
 
 impl Flood {
-    /// Whether the refusal has to be written at once. If not, it is counted.
-    pub(super) fn is_first(&mut self, source: Source, now: Timestamp) -> bool {
+    /// Whether the refusal from `ip` has to be written at once. If not, it is counted.
+    pub(super) fn is_first(&mut self, source: Source, ip: Option<IpAddr>, now: Timestamp) -> bool {
         if let Some(count) = self.counts.get_mut(&source) {
             *count += 1;
             return false;
         }
         if self.counts.len() < MAX_SOURCES {
-            self.open(source, now, 0);
+            self.open(source, (now, ip), 0);
             return true;
         }
         let overflow = source.overflow();
         if let Some(count) = self.counts.get_mut(&overflow) {
             *count += 1;
         } else {
-            self.open(overflow, now, 1);
+            self.open(overflow, (now, None), 1);
         }
         false
     }
@@ -118,17 +125,18 @@ impl Flood {
         self.take(now, |_| true)
     }
 
-    fn open(&mut self, source: Source, now: Timestamp, count: i64) {
+    fn open(&mut self, source: Source, (now, ip): (Timestamp, Option<IpAddr>), count: i64) {
         let source = Arc::new(source);
-        self.since.push_back((now, Arc::clone(&source)));
+        self.since.push_back((now, ip, Arc::clone(&source)));
         self.counts.insert(source, count);
     }
 
     fn take(&mut self, now: Timestamp, is_over: impl Fn(Timestamp) -> bool) -> Vec<Record> {
         let mut records = Vec::new();
-        while let Some((since, source)) = self.since.pop_front_if(|(since, _)| is_over(*since)) {
+        while let Some((since, ip, source)) = self.since.pop_front_if(|(since, ..)| is_over(*since))
+        {
             if let Some(count @ 1..) = self.counts.remove(&source) {
-                records.push(source.record(now, since, count));
+                records.push(source.record(now, (since, ip), count));
             }
         }
         records

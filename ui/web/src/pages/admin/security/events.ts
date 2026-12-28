@@ -62,6 +62,7 @@ const REFUSED: Words<"login.refused", "reason"> = {
   unknown_key: "the key is not registered",
   wrong_user: "the key belongs to another user",
   user_disabled: "the user is disabled",
+  too_many_connections: "the key has too many open connections",
 };
 
 const DROPPED: Words<"login.preauth_dropped", "reason"> = {

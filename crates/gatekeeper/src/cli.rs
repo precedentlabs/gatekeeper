@@ -1,0 +1,34 @@
+//! The command line. Commands write their result to `out`; diagnostics go to the log.
+
+mod init;
+mod invite;
+mod serve;
+
+use std::io::Write;
+
+use clap::{Parser, Subcommand};
+
+/// LLM gateway reached only through a post-quantum SSH tunnel.
+#[derive(Parser)]
+#[command(version)]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Init(init::Args),
+    Serve(serve::Args),
+    Invite(invite::Args),
+}
+
+impl Cli {
+    pub async fn run(self, out: &mut impl Write) -> anyhow::Result<()> {
+        match self.command {
+            Command::Init(args) => args.run(out).await,
+            Command::Serve(args) => args.run(out).await,
+            Command::Invite(args) => args.run(out).await,
+        }
+    }
+}
