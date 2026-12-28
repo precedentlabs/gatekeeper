@@ -178,7 +178,7 @@ impl ApiError {
     fn retry_after(&self) -> Option<u64> {
         match self {
             Self::Denied(Denial::Rate { retry_in }) => Some(whole_seconds(*retry_in)),
-            Self::Denied(Denial::Concurrency) => Some(2),
+            Self::Denied(Denial::Concurrency) => Some(gk_policy::CONCURRENCY_RETRY.as_secs()),
             Self::NoEndpoint => Some(10),
             Self::EndpointBusy => Some(5),
             Self::JoinRateLimited => Some(60),
