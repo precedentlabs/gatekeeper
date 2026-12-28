@@ -819,11 +819,20 @@ export const golden = {
         { reason: "too_many_sources", since: AUDIT_NOW - 864_060_000 },
         { count: 5_210 },
       ),
+      auditEvent(
+        1027,
+        264,
+        "invite.refused",
+        { reason: "user_disabled", is_admin: false },
+        { severity: "warning", ip: "10.20.0.40", target: "carol" },
+      ),
     ],
     next_before: null,
   } satisfies AuditPage,
 
   settings: {
+    public_address: "gate.example.com:2222",
+    config_public_address: "10.20.0.5:2222",
     audit_retention_days: 365,
     usage_retention_days: 365,
     audit_next_purge: 37,

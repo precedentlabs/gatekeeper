@@ -1,4 +1,6 @@
 {
+  "public_address": "gate.example.com:2222",
+  "config_public_address": "10.20.0.5:2222",
   "audit_retention_days": 365,
   "usage_retention_days": 365,
   "audit_next_purge": 37,

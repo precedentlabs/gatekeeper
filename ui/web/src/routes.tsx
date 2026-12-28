@@ -7,6 +7,7 @@ import {
   type LucideIcon,
   Plug,
   Server,
+  Settings as SettingsIcon,
   ShieldAlert,
   Tag,
   UserCheck,
@@ -23,6 +24,7 @@ import { Policies } from "./pages/admin/Policies";
 import { Prices } from "./pages/admin/Prices";
 import { Providers } from "./pages/admin/Providers";
 import { Security } from "./pages/admin/Security";
+import { Settings } from "./pages/admin/Settings";
 import { Usage } from "./pages/admin/Usage";
 import { Users } from "./pages/admin/Users";
 import { Connect } from "./pages/user/Connect";
@@ -47,6 +49,7 @@ export const routes: RouteObject[] = [
   { path: "/admin/prices", element: <Prices /> },
   { path: "/admin/policies/:id?", element: <Policies /> },
   { path: "/admin/usage", element: <Usage /> },
+  { path: "/admin/settings", element: <Settings /> },
 ];
 
 /** Same order as the routes. `admin` entries show only for an admin key. */
@@ -67,5 +70,6 @@ export const nav: Record<"user" | "admin", NavEntry[]> = {
     { path: "/admin/prices", label: "Prices", icon: Tag },
     { path: "/admin/policies", label: "Policies", icon: Workflow },
     { path: "/admin/usage", label: "Usage", icon: ChartLine },
+    { path: "/admin/settings", label: "Settings", icon: SettingsIcon },
   ],
 };

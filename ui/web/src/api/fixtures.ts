@@ -27,7 +27,7 @@ type State = {
   models: Model[];
   prices: PriceListing[];
   policies: Policy[];
-  settings: SettingsUpdate;
+  settings: Required<SettingsUpdate>;
 };
 
 const state: State = structuredClone(golden);
@@ -186,13 +186,14 @@ function auditPage(params: URLSearchParams): AuditPage {
 }
 
 /** A shorter period leaves more entries for the next purge to remove. */
-function settings({ audit_retention_days, usage_retention_days }: SettingsUpdate): Settings {
+function settings(update: Required<SettingsUpdate>): Settings {
+  const { audit_retention_days, usage_retention_days } = update;
   const stored = golden.settings;
   const older = (count: number, was: number, days: number, perDay: number) =>
     Math.max(0, count + (was - days) * perDay);
   return {
-    audit_retention_days,
-    usage_retention_days,
+    ...stored,
+    ...update,
     audit_next_purge: older(
       stored.audit_next_purge,
       stored.audit_retention_days,
@@ -230,6 +231,7 @@ function read(path: string, params: URLSearchParams): unknown {
         params.size === 0
           ? state.settings
           : {
+              ...state.settings,
               audit_retention_days: Number(params.get("audit_retention_days")),
               usage_retention_days: Number(params.get("usage_retention_days")),
             },
@@ -241,7 +243,7 @@ function read(path: string, params: URLSearchParams): unknown {
 
 function change(method: string, path: string, body: Body): unknown {
   if (path === "admin/settings") {
-    state.settings = body as SettingsUpdate;
+    Object.assign(state.settings, body);
     return settings(state.settings);
   }
   if (path === "admin/prices") {

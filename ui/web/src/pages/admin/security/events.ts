@@ -13,7 +13,7 @@ export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
   "admin.denied": { label: "Admin routes tried with an everyday key" },
   "admin.changed": {
     label: "Admin changes",
-    warning: "Admin keys, API keys and retention changed",
+    warning: "Admin keys, API keys and settings changed",
   },
   "invite.refused": { label: "Refused invites" },
   "invite.used": { label: "Invites used", warning: "Admin invites used" },
@@ -82,6 +82,7 @@ const INVITE: Words<"invite.refused", "reason"> = {
   unknown: "unknown code",
   used: "already used",
   expired: "expired",
+  user_disabled: REFUSED.user_disabled,
   rate_limited: "too many attempts",
 };
 
@@ -187,6 +188,7 @@ const word = (words: Record<string, string>, value: unknown): string =>
 
 function field(key: string, value: unknown): string {
   if (typeof value === "string") return quote(value);
+  if (key === "public_address" && value === null) return "the config file's value";
   return key.startsWith("price_") && typeof value === "number"
     ? `$${formatMicroUsd(value)}`
     : show(value);

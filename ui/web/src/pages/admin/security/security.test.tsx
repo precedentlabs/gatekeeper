@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import type { AuditEvent, AuditKind, Settings } from "@gatekeeper/shared/api";
+import type { AuditEvent, AuditKind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
@@ -14,7 +14,6 @@ import { Security } from "../Security";
 import { groupWarnings, KINDS, sentence } from "./events";
 import { apiParams, filterParams, parseFilters } from "./filters";
 import { Log } from "./Log";
-import { Retention } from "./Retention";
 import { Warnings } from "./Warnings";
 
 afterEach(() => {
@@ -194,6 +193,23 @@ test.each([
     "bob changed prices of “gpt-5”: upstream_name “a” → “b”, price_in $1.25 → $1.5, price_out none → $10",
   ],
   [
+    "an invite of a disabled user",
+    event("invite.refused", { target: "carol", detail: { reason: "user_disabled" } }),
+    "Refused the invite for “carol”: the user is disabled",
+  ],
+  [
+    "a public address given back to the config file",
+    event("admin.changed", {
+      ...bob,
+      detail: {
+        object: "setting",
+        old: { public_address: "gate.example.com:2222" },
+        new: { public_address: null },
+      },
+    }),
+    "bob changed settings: public_address “gate.example.com:2222” → the config file's value",
+  ],
+  [
     "a changed API key",
     event("admin.changed", {
       ...bob,
@@ -265,7 +281,7 @@ test("a flood of one kind hides no other kind and says which count is a minimum"
   await screen.findByText(/At least 2,401 warnings/);
   const [refused, admin, tunnel] = screen.getAllByRole("link").map((link) => link.textContent);
   expect(refused).toContain("2,200+Refused sign-ins");
-  expect(admin).toMatch(/^1Admin keys, API keys and retention changed/);
+  expect(admin).toMatch(/^1Admin keys, API keys and settings changed/);
   expect(tunnel).toMatch(/^200Refused tunnel targets/);
 });
 
@@ -296,69 +312,6 @@ test("the server is asked for times, with the last day of a range included", () 
     to: String(new Date(2027, 0, 1).getTime()),
   });
   expect(query("range=custom")).toEqual({});
-});
-
-test("a shorter period is confirmed with the server's count, a longer one is saved at once", async () => {
-  let stored: Settings = golden.settings;
-  const saved: unknown[] = [];
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    if (init.method === "PUT") {
-      saved.push(JSON.parse(init.body as string));
-      stored = { ...stored, ...(saved.at(-1) as Partial<Settings>) };
-    } else if (url.includes("?")) {
-      expect(url).toContain("audit_retention_days=30&usage_retention_days=365");
-      return Response.json({ ...stored, audit_retention_days: 30, audit_next_purge: 9_321 });
-    }
-    return Response.json(stored);
-  });
-  const user = userEvent.setup();
-  page(<Retention />);
-  const audit = () => screen.getByLabelText<HTMLInputElement>("Audit log, days");
-  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "Save" });
-  const type = async (days: string) => {
-    await user.clear(audit());
-    await user.type(audit(), days);
-  };
-
-  await screen.findByLabelText("Audit log, days");
-  expect(save().disabled).toBe(true);
-  await type("29");
-  expect(save().disabled).toBe(true);
-
-  await type("30");
-  await user.click(save());
-  const dialog = await screen.findByRole("alertdialog");
-  expect(dialog.textContent).toContain("9,321 audit entries");
-  expect(dialog.textContent).not.toContain("request records");
-  expect(saved).toEqual([]);
-  await user.click(screen.getByRole("button", { name: "Shorten retention" }));
-  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-  expect(saved).toEqual([{ audit_retention_days: 30, usage_retention_days: 365 }]);
-
-  await waitFor(() => expect(audit().value).toBe("30"));
-  await type("400");
-  await user.click(save());
-  await waitFor(() => expect(saved).toHaveLength(2));
-  expect(saved[1]).toEqual({ audit_retention_days: 400, usage_retention_days: 365 });
-  expect(screen.queryByRole("alertdialog")).toBeNull();
-
-  // Another admin lengthens a period while this page is open: it is not shortened unasked.
-  await waitFor(() => expect(save().disabled).toBe(true));
-  stored = { ...stored, audit_retention_days: 3650 };
-  await type("500");
-  await user.click(save());
-  await waitFor(() => expect(audit().value).toBe("3650"));
-
-  // The same while the dialog is open.
-  await type("30");
-  await user.click(save());
-  await screen.findByRole("alertdialog");
-  stored = { ...stored, usage_retention_days: 3650 };
-  await user.click(screen.getByRole("button", { name: "Shorten retention" }));
-  const usage = () => screen.getByLabelText<HTMLInputElement>("Request records, days");
-  await waitFor(() => expect(usage().value).toBe("3650"));
-  expect(screen.queryByRole("alertdialog")).toBeNull();
-  expect(saved).toHaveLength(2);
 });
 
 test("older entries, also after a failure, and the download keep the filters of the address", async () => {
@@ -398,6 +351,39 @@ test("older entries, also after a failure, and the download keep the filters of 
   expect(link.pathname).toBe("/gatekeeper/api/admin/audit.jsonl");
   expect(Object.fromEntries(link.searchParams)).toEqual(filters);
   expect(screen.getByLabelText("Kind").textContent).toBe("any");
+});
+
+test.each([
+  [
+    "shows the current periods",
+    async () =>
+      Response.json({
+        ...golden.settings,
+        audit_retention_days: 3650,
+        usage_retention_days: 30,
+      }),
+    "Kept for: audit log 3,650 days, request records 30 days.",
+  ],
+  [
+    "says that they are being read",
+    () => new Promise<Response>(() => {}),
+    "Reading the retention periods…",
+  ],
+  [
+    "says why they could not be read",
+    async () => Response.json({ error: { message: "restarting" } }, { status: 503 }),
+    "The retention periods could not be read: restarting",
+  ],
+])("the page %s, with a link to change them", async (_, answer, text) => {
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("settings")) return answer();
+    if (url.includes("admin/audit")) return Response.json({ events: [], next_before: null });
+    return Response.json([]);
+  });
+  page(<Security />);
+  const link = screen.getByRole("link", { name: "Change in Settings" });
+  expect(link.getAttribute("href")).toBe("/admin/settings");
+  await waitFor(() => expect(link.parentElement!.textContent).toContain(text));
 });
 
 const HOSTILE = '<img src="x" onerror="alert(1)">';
