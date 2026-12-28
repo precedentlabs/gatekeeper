@@ -1,0 +1,53 @@
+[
+  {
+    "id": 2,
+    "public_name": "claude-sonnet-4-5",
+    "display_name": "Claude Sonnet 4.5",
+    "description": "Coding and long documents",
+    "provider": "anthropic",
+    "paths": [
+      {
+        "policy": "Engineering",
+        "rpm": {
+          "limit": 60,
+          "used": 12
+        },
+        "concurrency": {
+          "limit": 4,
+          "used": 1
+        },
+        "open_now": true,
+        "opens_at": null,
+        "qos": "high"
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "public_name": "qwen3-coder",
+    "display_name": "Qwen3 Coder",
+    "description": "Runs on our own servers",
+    "provider": "local",
+    "paths": [
+      {
+        "policy": "Engineering",
+        "rpm": null,
+        "concurrency": null,
+        "open_now": true,
+        "opens_at": null,
+        "qos": "normal"
+      },
+      {
+        "policy": "Night batch",
+        "rpm": null,
+        "concurrency": {
+          "limit": 16,
+          "used": 0
+        },
+        "open_now": false,
+        "opens_at": 1798491600000,
+        "qos": "low"
+      }
+    ]
+  }
+]

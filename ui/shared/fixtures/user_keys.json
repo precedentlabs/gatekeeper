@@ -1,0 +1,18 @@
+[
+  {
+    "id": 1,
+    "name": "alice-laptop",
+    "fingerprint": "SHA512:q3Nf0lTn2m5m0yqJb1r7cX8uVh4oZpW6sKdE9gYtRaLiBwMxCvPzHjUeGfTnQs1D2k3l4o5p6r7s8t9u0v1w2x",
+    "is_admin": false,
+    "created_at": 1796120000000,
+    "last_used_at": 1798455900000
+  },
+  {
+    "id": 2,
+    "name": "alice-admin",
+    "fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+    "is_admin": true,
+    "created_at": 1796120300000,
+    "last_used_at": null
+  }
+]

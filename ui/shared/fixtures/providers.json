@@ -1,0 +1,135 @@
+[
+  {
+    "id": 1,
+    "name": "openai",
+    "waiting": 0,
+    "endpoints": [
+      {
+        "id": 1,
+        "provider_id": 1,
+        "name": "openai",
+        "kind": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "has_api_key": true,
+        "auth_style": "bearer",
+        "apis": [
+          "chat",
+          "completions",
+          "responses",
+          "embeddings"
+        ],
+        "priority": 0,
+        "weight": 1,
+        "enabled": true,
+        "max_running": null,
+        "running": 3,
+        "health": "healthy",
+        "discovered": [
+          {
+            "upstream_name": "gpt-5",
+            "last_seen": 1798455600000
+          },
+          {
+            "upstream_name": "text-embedding-3-large",
+            "last_seen": 1798455600000
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": 2,
+    "name": "anthropic",
+    "waiting": 0,
+    "endpoints": [
+      {
+        "id": 2,
+        "provider_id": 2,
+        "name": "anthropic",
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "has_api_key": true,
+        "auth_style": "x-api-key",
+        "apis": [
+          "messages"
+        ],
+        "priority": 0,
+        "weight": 1,
+        "enabled": true,
+        "max_running": null,
+        "running": 1,
+        "health": "healthy",
+        "discovered": [
+          {
+            "upstream_name": "claude-sonnet-4-5",
+            "last_seen": 1798455600000
+          },
+          {
+            "upstream_name": "claude-haiku-4-5",
+            "last_seen": 1798455600000
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": 3,
+    "name": "local",
+    "waiting": 3,
+    "endpoints": [
+      {
+        "id": 3,
+        "provider_id": 3,
+        "name": "gpu-1",
+        "kind": "vllm",
+        "base_url": "http://10.0.0.11:8000/v1",
+        "has_api_key": false,
+        "auth_style": "none",
+        "apis": [
+          "chat",
+          "completions",
+          "responses",
+          "messages",
+          "embeddings",
+          "rerank"
+        ],
+        "priority": 0,
+        "weight": 2,
+        "enabled": true,
+        "max_running": 8,
+        "running": 8,
+        "health": "healthy",
+        "discovered": [
+          {
+            "upstream_name": "Qwen/Qwen3-Coder",
+            "last_seen": 1798455600000
+          }
+        ]
+      },
+      {
+        "id": 4,
+        "provider_id": 3,
+        "name": "gpu-2",
+        "kind": "llamacpp",
+        "base_url": "http://10.0.0.12:8080/v1",
+        "has_api_key": false,
+        "auth_style": "none",
+        "apis": [
+          "chat",
+          "completions",
+          "responses",
+          "messages",
+          "embeddings",
+          "rerank"
+        ],
+        "priority": 1,
+        "weight": 1,
+        "enabled": true,
+        "max_running": 4,
+        "running": 0,
+        "health": "unhealthy",
+        "discovered": []
+      }
+    ]
+  }
+]

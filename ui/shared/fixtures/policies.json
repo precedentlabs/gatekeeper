@@ -1,0 +1,186 @@
+[
+  {
+    "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000",
+    "name": "Engineering",
+    "timezone": "Europe/Berlin",
+    "enabled": true,
+    "sort": 0,
+    "version": 3,
+    "blocks": [
+      {
+        "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001",
+        "kind": "group",
+        "group_id": 1,
+        "settings": {
+          "rpm": 60,
+          "concurrency": 4,
+          "windows": null,
+          "qos": "normal",
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 0.5,
+        "y": 80.5
+      },
+      {
+        "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002",
+        "kind": "provider",
+        "provider_id": 2,
+        "settings": {
+          "rpm": null,
+          "concurrency": null,
+          "windows": null,
+          "qos": null,
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 320.5,
+        "y": 0.5
+      },
+      {
+        "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
+        "kind": "model",
+        "model_id": 2,
+        "settings": {
+          "rpm": null,
+          "concurrency": null,
+          "windows": "any",
+          "qos": "high",
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 640.5,
+        "y": 0.5
+      },
+      {
+        "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+        "kind": "provider",
+        "provider_id": 3,
+        "settings": {
+          "rpm": "unlimited",
+          "concurrency": "unlimited",
+          "windows": null,
+          "qos": null,
+          "all_models": true,
+          "counting": "per_member"
+        },
+        "x": 320.5,
+        "y": 220.5
+      },
+      {
+        "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0005",
+        "kind": "user",
+        "user_id": 3,
+        "settings": {
+          "rpm": null,
+          "concurrency": null,
+          "windows": null,
+          "qos": null,
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 0.5,
+        "y": 320.5
+      }
+    ],
+    "edges": [
+      {
+        "from": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001",
+        "to": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002"
+      },
+      {
+        "from": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002",
+        "to": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003"
+      },
+      {
+        "from": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001",
+        "to": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004"
+      }
+    ]
+  },
+  {
+    "id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0000",
+    "name": "Night batch",
+    "timezone": "UTC",
+    "enabled": true,
+    "sort": 1,
+    "version": 1,
+    "blocks": [
+      {
+        "id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0001",
+        "kind": "group",
+        "group_id": 2,
+        "settings": {
+          "rpm": null,
+          "concurrency": 16,
+          "windows": [
+            {
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ],
+              "from": "22:00",
+              "to": "06:00"
+            },
+            {
+              "days": [
+                "sat",
+                "sun"
+              ],
+              "from": "00:00",
+              "to": "00:00"
+            }
+          ],
+          "qos": "low",
+          "all_models": false,
+          "counting": "shared"
+        },
+        "x": 0.5,
+        "y": 0.5
+      },
+      {
+        "id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0002",
+        "kind": "provider",
+        "provider_id": 3,
+        "settings": {
+          "rpm": null,
+          "concurrency": null,
+          "windows": null,
+          "qos": null,
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 320.5,
+        "y": 0.5
+      },
+      {
+        "id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003",
+        "kind": "model",
+        "model_id": 3,
+        "settings": {
+          "rpm": null,
+          "concurrency": null,
+          "windows": null,
+          "qos": null,
+          "all_models": false,
+          "counting": "per_member"
+        },
+        "x": 640.5,
+        "y": 0.5
+      }
+    ],
+    "edges": [
+      {
+        "from": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0001",
+        "to": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0002"
+      },
+      {
+        "from": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0002",
+        "to": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003"
+      }
+    ]
+  }
+]

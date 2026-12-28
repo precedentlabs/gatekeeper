@@ -1,0 +1,9 @@
+{
+  "error": {
+    "message": "The model already appears under this provider block",
+    "type": "invalid_request_error",
+    "param": null,
+    "code": "invalid_policy",
+    "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0005"
+  }
+}
