@@ -1,5 +1,6 @@
 /** Stands in for the server when the dev server runs with `VITE_FIXTURES=1`. Edits last until reload. */
 import type {
+  AuditPage,
   Group,
   Model,
   Policy,
@@ -7,6 +8,8 @@ import type {
   PriceListing,
   PriceUpdate,
   Provider,
+  Settings,
+  SettingsUpdate,
   UsageBucket,
   UsageGroup,
   User,
@@ -24,6 +27,7 @@ type State = {
   models: Model[];
   prices: PriceListing[];
   policies: Policy[];
+  settings: SettingsUpdate;
 };
 
 const state: State = structuredClone(golden);
@@ -155,6 +159,55 @@ function usage(params: URLSearchParams): UsageBucket[] {
   return buckets;
 }
 
+/** Smaller than the server's page, so that loading older entries can be tried. */
+const AUDIT_PAGE_SIZE = 10;
+
+/** The fixture entries moved up to now. `?all-clear` on the page address drops every warning. */
+function auditPage(params: URLSearchParams): AuditPage {
+  const shift = Date.now() - golden.access_review.generated_at;
+  const allClear = new URLSearchParams(globalThis.location?.search).has("all-clear");
+  const is = (name: string, value: unknown) =>
+    !params.has(name) || params.get(name) === String(value);
+  const matching = golden.audit_page.events
+    .map((event) => ({ ...event, ts: event.ts + shift }))
+    .filter(
+      (event) =>
+        !(allClear && event.severity === "warning") &&
+        is("kind", event.kind) &&
+        is("severity", event.severity) &&
+        is("user_id", event.user_id) &&
+        is("ip", event.ip) &&
+        event.ts >= Number(params.get("from") ?? 0) &&
+        event.ts < Number(params.get("to") ?? Infinity) &&
+        event.id < Number(params.get("before") ?? Infinity),
+    );
+  const events = matching.slice(0, AUDIT_PAGE_SIZE);
+  return { events, next_before: matching.length > events.length ? events.at(-1)!.id : null };
+}
+
+/** A shorter period leaves more entries for the next purge to remove. */
+function settings({ audit_retention_days, usage_retention_days }: SettingsUpdate): Settings {
+  const stored = golden.settings;
+  const older = (count: number, was: number, days: number, perDay: number) =>
+    Math.max(0, count + (was - days) * perDay);
+  return {
+    audit_retention_days,
+    usage_retention_days,
+    audit_next_purge: older(
+      stored.audit_next_purge,
+      stored.audit_retention_days,
+      audit_retention_days,
+      23,
+    ),
+    usage_next_purge: older(
+      stored.usage_next_purge,
+      stored.usage_retention_days,
+      usage_retention_days,
+      310,
+    ),
+  };
+}
+
 function read(path: string, params: URLSearchParams): unknown {
   switch (path) {
     case "me":
@@ -168,12 +221,29 @@ function read(path: string, params: URLSearchParams): unknown {
       return usage(params);
     case "admin/prices":
       return state.prices;
+    case "admin/audit":
+      return auditPage(params);
+    case "admin/access-review":
+      return { ...golden.access_review, generated_at: Date.now() };
+    case "admin/settings":
+      return settings(
+        params.size === 0
+          ? state.settings
+          : {
+              audit_retention_days: Number(params.get("audit_retention_days")),
+              usage_retention_days: Number(params.get("usage_retention_days")),
+            },
+      );
     default:
       return collection(path.split("/").at(-1)!, {}).items;
   }
 }
 
 function change(method: string, path: string, body: Body): unknown {
+  if (path === "admin/settings") {
+    state.settings = body as SettingsUpdate;
+    return settings(state.settings);
+  }
   if (path === "admin/prices") {
     savePrices(body as unknown as PriceUpdate[]);
     derive();

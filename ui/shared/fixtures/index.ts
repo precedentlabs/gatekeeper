@@ -1,5 +1,10 @@
 import type {
+  AccessReview,
   ApiErrorBody,
+  AuditDetails,
+  AuditEvent,
+  AuditKind,
+  AuditPage,
   EndpointTest,
   Group,
   InviteCreated,
@@ -9,10 +14,65 @@ import type {
   Policy,
   PriceListing,
   Provider,
+  Settings,
   UsageBucket,
   User,
   UserKey,
 } from "../src/api";
+
+/** The newest entry of the audit fixtures; the others are hours before it. */
+const AUDIT_NOW = 1_798_495_200_000;
+
+const ALICE_LAPTOP =
+  "SHA512:q3Nf0lTn2m5m0yqJb1r7cX8uVh4oZpW6sKdE9gYtRaLiBwMxCvPzHjUeGfTnQs1D2k3l4o5p6r7s8t9u0v1w2x";
+const ALICE_ADMIN =
+  "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc";
+const BOB_LAPTOP =
+  "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q";
+const CAROL_LAPTOP =
+  "SHA512:Vn5cYb8xKq2wEr7tPl4mZs9dGh3jFu6aQo1iXe0vRt5yBn8kCw2pLd7gHs4zMf9qJr3uTa6eIo1xNv0bWy5cSk8d";
+const UNKNOWN_KEY =
+  "SHA512:9dKfPq2xVb7mTn4hWs8cJr1zLg6yEa3uQo5iNv0tBe9wHj2kRd7fSm4lXp8aCz1oGy6nUi3qTs5vDw0bMr7eFh2j";
+
+const alice = {
+  user_id: 1,
+  username: "alice",
+  key_fingerprint: ALICE_ADMIN,
+  conn_id: 412,
+  ip: "10.20.0.14",
+};
+const bob = {
+  user_id: 2,
+  username: "bob",
+  key_fingerprint: BOB_LAPTOP,
+  conn_id: 405,
+  ip: "10.20.0.31",
+};
+
+function auditEvent<K extends AuditKind>(
+  id: number,
+  hoursAgo: number,
+  kind: K,
+  detail: AuditDetails[K],
+  rest: Partial<Omit<AuditEvent, "id" | "ts" | "kind" | "detail">> = {},
+): AuditEvent {
+  return {
+    id,
+    ts: AUDIT_NOW - hoursAgo * 3_600_000,
+    severity: "info",
+    kind,
+    user_id: null,
+    username: null,
+    key_fingerprint: null,
+    conn_id: null,
+    ip: null,
+    target: null,
+    detail,
+    count: 1,
+    hash: ((id * 2_654_435_761) >>> 0).toString(16).padStart(8, "0").repeat(12),
+    ...rest,
+  };
+}
 
 /**
  * One golden body per response type of the management API, typed here and committed as
@@ -581,4 +641,309 @@ export const golden = {
       ],
     },
   ] satisfies Policy[],
+
+  audit_page: {
+    events: [
+      auditEvent(
+        1050,
+        0.2,
+        "login.accepted",
+        { client_version: "0.1.0", is_admin: true, new_ip: false },
+        alice,
+      ),
+      auditEvent(
+        1049,
+        0.5,
+        "connection.closed",
+        { reason: "keepalive", duration_ms: 7_512_000, bytes_in: 14_320_000, bytes_out: 2_110_000 },
+        bob,
+      ),
+      auditEvent(
+        1048,
+        1,
+        "admin.changed",
+        { object: "key", old: null, new: { name: "bob-admin", is_admin: true } },
+        { ...alice, severity: "warning", target: "bob-admin" },
+      ),
+      auditEvent(
+        1047,
+        1.4,
+        "admin.changed",
+        { object: "policy", old: { rpm: 10 }, new: { rpm: 20 } },
+        { ...alice, target: "Engineering" },
+      ),
+      // A count above 1: repeats of a refusal, merged over the 60 s from `since`.
+      auditEvent(
+        1046,
+        3,
+        "access.refused",
+        { reason: "not_allowed", since: AUDIT_NOW - 10_860_000 },
+        { ...bob, conn_id: null, count: 13 },
+      ),
+      auditEvent(
+        1045,
+        3.02,
+        "access.refused",
+        { reason: "not_allowed" },
+        { ...bob, target: "gpt-5" },
+      ),
+      auditEvent(
+        1044,
+        7,
+        "login.burst",
+        { by: "ip", attempts: 10 },
+        { severity: "warning", ip: "203.0.113.77" },
+      ),
+      auditEvent(
+        1043,
+        7.1,
+        "login.refused",
+        { reason: "unknown_key", since: AUDIT_NOW - 25_620_000 },
+        { severity: "warning", ip: "203.0.113.77", count: 36 },
+      ),
+      auditEvent(
+        1042,
+        7.12,
+        "login.refused",
+        { reason: "unknown_key" },
+        { severity: "warning", ip: "203.0.113.77", key_fingerprint: UNKNOWN_KEY, target: "root" },
+      ),
+      auditEvent(
+        1041,
+        8,
+        "login.preauth_dropped",
+        { reason: "ip_limit", since: AUDIT_NOW - 28_860_000 },
+        { ip: "203.0.113.77", count: 111 },
+      ),
+      auditEvent(
+        1040,
+        8.02,
+        "login.preauth_dropped",
+        { reason: "ip_limit" },
+        { ip: "203.0.113.77" },
+      ),
+      auditEvent(
+        1039,
+        21,
+        "admin.changed",
+        { object: "endpoint", old: {}, new: { api_key: "changed" } },
+        { ...alice, severity: "warning", target: "openai" },
+      ),
+      auditEvent(
+        1038,
+        26,
+        "guard.blocked",
+        { reason: "host", since: AUDIT_NOW - 93_660_000 },
+        { ...bob, conn_id: null, severity: "warning", count: 2 },
+      ),
+      auditEvent(
+        1037,
+        26.02,
+        "guard.blocked",
+        { reason: "host", value: "evil.example" },
+        { ...bob, severity: "warning" },
+      ),
+      auditEvent(
+        1036,
+        27,
+        "tunnel.refused",
+        { channel: "direct-tcpip", host: "10.0.0.11", port: 22 },
+        { ...bob, severity: "warning" },
+      ),
+      auditEvent(
+        1035,
+        30,
+        "admin.denied",
+        { method: "GET", path: "/gatekeeper/api/admin/users" },
+        { ...bob, severity: "warning" },
+      ),
+      auditEvent(
+        1034,
+        49,
+        "login.accepted",
+        { client_version: "0.1.0", is_admin: false, new_ip: true },
+        {
+          ...alice,
+          severity: "warning",
+          key_fingerprint: ALICE_LAPTOP,
+          conn_id: 377,
+          ip: "198.51.100.23",
+        },
+      ),
+      auditEvent(
+        1033,
+        72,
+        "invite.used",
+        { is_admin: false },
+        { key_fingerprint: BOB_LAPTOP, conn_id: 366, ip: "10.20.0.31", target: "bob" },
+      ),
+      auditEvent(
+        1032,
+        73,
+        "invite.created",
+        { is_admin: true },
+        { ...alice, severity: "warning", target: "bob" },
+      ),
+      auditEvent(
+        1031,
+        96,
+        "invite.refused",
+        { reason: "used", is_admin: false },
+        { severity: "warning", ip: "192.0.2.8", target: "bob" },
+      ),
+      auditEvent(1030, 120, "audit.purged", {
+        entries: 412,
+        from: 1_766_923_200_000,
+        to: 1_767_009_600_000,
+        anchor: 618,
+      }),
+      auditEvent(
+        1029,
+        216,
+        "login.refused",
+        { reason: "user_disabled" },
+        {
+          severity: "warning",
+          ip: "10.20.0.40",
+          target: "carol",
+          user_id: 3,
+          username: "carol",
+          key_fingerprint: CAROL_LAPTOP,
+        },
+      ),
+      // Shared by all sources beyond the bound, so it names none.
+      auditEvent(
+        1028,
+        240,
+        "login.preauth_dropped",
+        { reason: "too_many_sources", since: AUDIT_NOW - 864_060_000 },
+        { count: 5_210 },
+      ),
+    ],
+    next_before: null,
+  } satisfies AuditPage,
+
+  settings: {
+    audit_retention_days: 365,
+    usage_retention_days: 365,
+    audit_next_purge: 37,
+    usage_next_purge: 214,
+  } satisfies Settings,
+
+  access_review: {
+    generated_at: AUDIT_NOW,
+    users: [
+      {
+        user_id: 1,
+        username: "alice",
+        display_name: "Alice Martin",
+        enabled: true,
+        groups: ["engineering"],
+        last_login: 1_798_494_480_000,
+        keys: [
+          {
+            name: "alice-laptop",
+            fingerprint: ALICE_LAPTOP,
+            is_admin: false,
+            created_at: 1_796_120_000_000,
+            last_used_at: 1_798_318_800_000,
+            stale: false,
+          },
+          {
+            name: "alice-admin",
+            fingerprint: ALICE_ADMIN,
+            is_admin: true,
+            created_at: 1_796_120_300_000,
+            last_used_at: 1_798_494_480_000,
+            stale: false,
+          },
+        ],
+        models: [
+          {
+            public_name: "claude-sonnet-4-5",
+            provider: "anthropic",
+            via: "group",
+            policy: "Engineering",
+            block_id: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
+            rpm: 60,
+            concurrency: 4,
+            windows: "always",
+            qos: "high",
+          },
+          {
+            public_name: "qwen3-coder",
+            provider: "local",
+            via: "group",
+            policy: "Engineering",
+            block_id: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+            rpm: null,
+            concurrency: null,
+            windows: "always",
+            qos: "normal",
+          },
+        ],
+      },
+      {
+        user_id: 2,
+        username: "bob",
+        display_name: "Bob Keller",
+        enabled: true,
+        groups: ["engineering", "batch"],
+        last_login: 1_798_486_000_000,
+        keys: [
+          {
+            name: "bob-laptop",
+            fingerprint: BOB_LAPTOP,
+            is_admin: false,
+            created_at: 1_796_206_400_000,
+            last_used_at: 1_798_486_000_000,
+            stale: false,
+          },
+          {
+            name: "old-workstation",
+            fingerprint:
+              "SHA512:Qw7eRt2yUi9oPa4sDf6gHj1kLz8xCv3bNm5qWe0rTy7uIo2pAs9dFg4hJk6lZx1cVb8nMq3wEr5tYu0iOp7aSd2fGh",
+            is_admin: false,
+            created_at: 1_780_000_000_000,
+            last_used_at: 1_788_000_000_000,
+            stale: true,
+          },
+        ],
+        models: [
+          {
+            public_name: "claude-sonnet-4-5",
+            provider: "anthropic",
+            via: "group",
+            policy: "Engineering",
+            block_id: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
+            rpm: 60,
+            concurrency: 4,
+            windows: "always",
+            qos: "high",
+          },
+          {
+            public_name: "qwen3-coder",
+            provider: "local",
+            via: "group",
+            policy: "Night batch",
+            block_id: "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003",
+            rpm: null,
+            concurrency: 16,
+            windows: "mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC",
+            qos: "low",
+          },
+        ],
+      },
+      {
+        user_id: 3,
+        username: "carol",
+        display_name: "Carol Weiss",
+        enabled: false,
+        groups: [],
+        last_login: null,
+        keys: [],
+        models: [],
+      },
+    ],
+  } satisfies AccessReview,
 };

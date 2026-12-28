@@ -1,0 +1,120 @@
+{
+  "generated_at": 1798495200000,
+  "users": [
+    {
+      "user_id": 1,
+      "username": "alice",
+      "display_name": "Alice Martin",
+      "enabled": true,
+      "groups": [
+        "engineering"
+      ],
+      "last_login": 1798494480000,
+      "keys": [
+        {
+          "name": "alice-laptop",
+          "fingerprint": "SHA512:q3Nf0lTn2m5m0yqJb1r7cX8uVh4oZpW6sKdE9gYtRaLiBwMxCvPzHjUeGfTnQs1D2k3l4o5p6r7s8t9u0v1w2x",
+          "is_admin": false,
+          "created_at": 1796120000000,
+          "last_used_at": 1798318800000,
+          "stale": false
+        },
+        {
+          "name": "alice-admin",
+          "fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+          "is_admin": true,
+          "created_at": 1796120300000,
+          "last_used_at": 1798494480000,
+          "stale": false
+        }
+      ],
+      "models": [
+        {
+          "public_name": "claude-sonnet-4-5",
+          "provider": "anthropic",
+          "via": "group",
+          "policy": "Engineering",
+          "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
+          "rpm": 60,
+          "concurrency": 4,
+          "windows": "always",
+          "qos": "high"
+        },
+        {
+          "public_name": "qwen3-coder",
+          "provider": "local",
+          "via": "group",
+          "policy": "Engineering",
+          "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+          "rpm": null,
+          "concurrency": null,
+          "windows": "always",
+          "qos": "normal"
+        }
+      ]
+    },
+    {
+      "user_id": 2,
+      "username": "bob",
+      "display_name": "Bob Keller",
+      "enabled": true,
+      "groups": [
+        "engineering",
+        "batch"
+      ],
+      "last_login": 1798486000000,
+      "keys": [
+        {
+          "name": "bob-laptop",
+          "fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+          "is_admin": false,
+          "created_at": 1796206400000,
+          "last_used_at": 1798486000000,
+          "stale": false
+        },
+        {
+          "name": "old-workstation",
+          "fingerprint": "SHA512:Qw7eRt2yUi9oPa4sDf6gHj1kLz8xCv3bNm5qWe0rTy7uIo2pAs9dFg4hJk6lZx1cVb8nMq3wEr5tYu0iOp7aSd2fGh",
+          "is_admin": false,
+          "created_at": 1780000000000,
+          "last_used_at": 1788000000000,
+          "stale": true
+        }
+      ],
+      "models": [
+        {
+          "public_name": "claude-sonnet-4-5",
+          "provider": "anthropic",
+          "via": "group",
+          "policy": "Engineering",
+          "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
+          "rpm": 60,
+          "concurrency": 4,
+          "windows": "always",
+          "qos": "high"
+        },
+        {
+          "public_name": "qwen3-coder",
+          "provider": "local",
+          "via": "group",
+          "policy": "Night batch",
+          "block_id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003",
+          "rpm": null,
+          "concurrency": 16,
+          "windows": "mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC",
+          "qos": "low"
+        }
+      ]
+    },
+    {
+      "user_id": 3,
+      "username": "carol",
+      "display_name": "Carol Weiss",
+      "enabled": false,
+      "groups": [],
+      "last_login": null,
+      "keys": [],
+      "models": []
+    }
+  ]
+}
