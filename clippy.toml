@@ -1,0 +1,6 @@
+# Locks are parking_lot (AGENTS.md, "concurrency"): no poisoning paths, faster uncontended.
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex" },
+    { path = "std::sync::RwLock", reason = "use parking_lot::RwLock" },
+    { path = "std::sync::Condvar", reason = "use parking_lot::Condvar" },
+]

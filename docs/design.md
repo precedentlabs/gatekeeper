@@ -1,0 +1,359 @@
+# GateKeeper v1: LLM gateway reached only through a post-quantum SSH tunnel
+
+## Context
+
+Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper replaces them: a user's SSH key is their identity, and after connecting they get `http://127.0.0.1:8080/v1` locally with no token. Admins register providers (OpenAI, Anthropic, vLLM, SGLang, llama.cpp) and decide, in a visual flow editor, which user may use which **model**, when, how fast and for how much money. Target: one self-hosted server, about 50 users, source-available, no SSO.
+
+**Prior art (researched 2026-12-28):** no project combines SSH-key identity with per-model access control in one binary. Closest: Tailscale Aperture (needs a tailnet), Octelium (needs Kubernetes, own WireGuard/QUIC client). LiteLLM and many Rust gateways still issue bearer keys. The new part is the tunnel identity and the policy editor, so the proxy itself stays a thin pass-through with no format translation.
+
+**Fixed requirements:** post-quantum, elliptic curves P-384 or larger, AES-256 on the client-to-server tunnel. Upstream encryption is not enforced: `http://` to local model servers is allowed.
+
+**Consequence:** stock OpenSSH cannot connect. OpenSSH 10.7 and its master branch do not implement `mlkem1024nistp384-sha384` (checked in `kex-names.c`). GateKeeper's own client is therefore required. russh 0.67.1 supports everything needed.
+
+## Approach
+
+Steps are ordered. Each ends with a building tree and its own passing tests. Steps 1-7 are the server, 8-9 the web UI, 10 the desktop app, 11 the README. Step 10 depends only on steps 1-2 and can run in parallel with 3-9.
+
+### 1. Workspace and crypto profile
+
+`git init`. Cargo workspace, edition 2024, `rust-version = "1.92"` (highest minimum among the dependencies, set by Tauri), `rust-toolchain.toml` with `channel = "stable"`, `license = "PolyForm-Noncommercial-1.0.0"`, `publish = false` (the crates.io name `gatekeeper` is taken by a SOCKS proxy).
+
+```
+crates/gk-proto/     crypto profile, invite format, constants
+crates/gk-policy/    policy engine; pure, no I/O, time passed in
+crates/gk-client/    tunnel client library
+crates/gatekeeper/   binary: server + CLI client
+ui/                  npm workspaces: shared/, web/, desktop/ (desktop/src-tauri is a workspace member, not in default-members)
+```
+
+**Version rule: always the latest stable release, checked online, never from memory.** Add Rust crates with `cargo add <crate>` and npm packages with `npm install --save-exact --ignore-scripts <pkg>@latest`; do not type version numbers by hand. At the start of every step run `cargo update --verbose` (it lists crates held back from a newer release) and `npm outdated --prefix ui`, and move to any newer stable version. Never use alpha, beta, rc or dev releases. If a newer crate needs a newer Rust, raise `rust-version`. If an upgrade breaks the build, fix our code instead of pinning back. Run `cargo audit` and `npm audit --prefix ui` before finishing each step.
+
+Latest stable versions, read from crates.io, npm, rust-lang.org and nodejs.org on 2026-12-28. None of russh, rusqlite, axum, hyper, reqwest, keyring, tauri, moka, rust-embed, toml, @xyflow/react, react, vite, recharts, shadcn or react-router has an open OSV advisory at these versions. Treat this table as a floor:
+
+| Area | Versions |
+|---|---|
+| Toolchain | Rust 1.101.0 (the workstation has 1.100.1: run `rustup update stable`), Node LTS 26.15.1 |
+| SSH, crypto | russh 0.67.1, aws-lc-rs 1.20.0, rustls 0.23.49, rand 0.10.5, base64 0.23.1 |
+| HTTP | tokio 1.55.1, tokio-util 0.7.20, axum 0.8.9, hyper 1.13.1, hyper-util 0.1.22, http 1.6.0, http-body-util 0.1.5, tower 0.5.3, tower-http 0.7.1, reqwest 0.13.5, bytes 1.12.2, futures-util 0.3.34 |
+| Data | rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, indexmap 2.15.0, moka 0.12.16, arc-swap 1.9.5, jiff 1.1.1, toml 1.2.3 |
+| App | clap 4.6.10, directories 6.0.0, keyring 4.2.0, rust-embed 8.14.0, tracing 0.1.45, tracing-subscriber 0.3.24, thiserror 2.0.27, anyhow 1.0.105, tempfile 3.27.0 (tests) |
+| Desktop | tauri 2.13.1, tauri-build 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-single-instance 2.5.5, @tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.1, @tauri-apps/plugin-autostart 2.7.0 |
+| UI | react and react-dom 19.3.1, typescript 7.1.2, vite 8.4.6, @vitejs/plugin-react 6.4.0, tailwindcss and @tailwindcss/vite 4.3.5, shadcn 4.24.1, @xyflow/react 13.1.0, @dagrejs/dagre 3.1.5, @tanstack/react-query 5.109.0, react-router 8.5.5, recharts 3.11.3, lucide-react 1.96.0, vitest 5.1.2, @playwright/test 1.66.1 |
+
+Features: russh `default-features = false`, `["aws-lc-rs","cipher-aes-gcm","kex-mlkem-nistp","key-mldsa","key-encryption"]`; reqwest `default-features = false`, `["rustls","http2","stream"]`; rusqlite `bundled`; serde_json `raw_value`; indexmap `serde`; moka `sync`; tauri `tray-icon`. russh must never go below 0.67.1: 0.67.0 fixed pre-auth denial-of-service advisories.
+
+`gk-proto::crypto::preferred() -> russh::Preferred`, used by both client and server:
+
+| Field | Value |
+|---|---|
+| `kex` | `kex::MLKEM1024NISTP384_SHA384` plus the four `kex::EXTENSION_*` names (ext-info and strict-kex, client and server) |
+| `key` | `Algorithm::MlDsa87P384` only |
+| `cipher` | `cipher::AES_256_GCM` only |
+| `compression` | `compression::NONE` only |
+| `host_key_certificates` | empty |
+| `mac` | `Preferred::DEFAULT.mac` (unused with GCM) |
+
+There is no setting that weakens this list.
+
+Fingerprints everywhere use `HashAlg::Sha512`. Keys are created with `PrivateKey::random(rng, Algorithm::MlDsa87P384)` and stored in OpenSSH format.
+
+**If** the trimmed feature list does not compile, use russh default features with the same `Preferred`.
+
+### 2. Tunnel, storage, bootstrap, join
+
+**SSH server** (`crates/gatekeeper/src/ssh.rs`). Own accept loop calling `russh::server::start_stream`, whose future ends the session when dropped; not `run_stream`, which detaches, and not `Server::run_on_socket`, which has no pre-auth limits.
+
+- Pre-auth limits: 64 unauthenticated connections in total, 8 per IP, 20 s from accept to authenticated (including `start_stream`), then drop. A join-only connection counts as unauthenticated until it closes, with the same 20 s limit. `accept()` errors: log, sleep 100 ms, continue.
+- `server::Config`: `methods` = PublicKey only, `max_auth_attempts` 3, `max_channels` 256, `inactivity_timeout` None, `keepalive_interval` 30 s, `keepalive_max` 3, `nodelay` true, `server_id` `SSH-2.0-GateKeeper`.
+- `auth_publickey_offered` and `auth_publickey`: look up the key by fingerprint; accept only if its owner is enabled and the owner's username equals the SSH username. SSH username `join` accepts any `ssh-mldsa87-p384` key but marks the connection as join-only.
+- `channel_open_direct_tcpip`: accept only `gatekeeper:80` (normal connection) or `join:80` (join-only connection). Everything else gets `ChannelOpenFailure::AdministrativelyProhibited`. The server never opens a TCP connection on a client's behalf. Session, X11, streamlocal and reverse-forward requests are rejected.
+- An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { user_id, username, key_id, is_admin_key, conn_id }`. This is the only source of identity; no header is trusted.
+- A registry maps `conn_id` to `(user_id, key_id, CancellationToken)`. Disabling a user, deleting a key or changing its admin flag commits first, then cancels the token; the connection task tries `handle.disconnect(...)` for at most 500 ms and then drops the session future. After login the key row is read again once the connection is registered, so a disable cannot race with a login.
+
+**Local-request guard** (middleware on every route). The tunnel port is reachable by web pages and local programs, so:
+
+- `Host` must be `localhost`, `127.0.0.1` or `[::1]` (any port), or be listed in `extra_allowed_hosts`. Otherwise 403 `host_not_allowed`. This blocks DNS rebinding.
+- If `Origin` is present it must equal `http://` + `Host`. Otherwise 403 `origin_not_allowed`. No CORS headers are ever sent.
+- Non-GET requests under `/gatekeeper/api` must carry `x-gatekeeper-csrf: 1`.
+
+**Storage** (`db.rs`). SQLite in WAL mode, migrations by `PRAGMA user_version`, foreign keys on. One writer thread fed by a channel; reads through `spawn_blocking`. Times are unix milliseconds.
+
+```sql
+user(id, username UNIQUE, display_name, enabled, created_at)            -- username matches [a-z0-9._-]{1,32}, never 'join'
+user_key(id, user_id CASCADE, name, public_key, fingerprint UNIQUE, is_admin, created_at, last_used_at)
+invite(id, user_id CASCADE, code_hash UNIQUE, is_admin, expires_at, used_at)
+grp(id, name UNIQUE);  grp_member(group_id CASCADE, user_id CASCADE, PK both)
+provider(id, name UNIQUE)
+endpoint(id, provider_id CASCADE, name, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, enabled)
+discovered_model(endpoint_id CASCADE, upstream_name, last_seen, PK both)
+model(id, provider_id CASCADE, public_name UNIQUE, display_name, description, published)
+model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, price_in, price_cache_read, price_cache_write, price_out, PK(model_id, endpoint_id))
+policy(id TEXT, name UNIQUE, timezone, enabled, sort, version)
+policy_block(id TEXT, policy_id CASCADE, kind, user_id/group_id/provider_id/model_id NULL CASCADE, settings JSON, x, y)
+policy_edge(policy_id CASCADE, from_block CASCADE, to_block CASCADE, PK(from_block, to_block))
+spend(block_id, scope, period, period_start, nusd, PK(first four)) WITHOUT ROWID
+usage(id, ts, user_id, username, key_id, model_id, model_name, endpoint_id, endpoint_name, api, status, error_code,
+      duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated)   -- no foreign keys; indexes on (ts) and (user_id, ts)
+```
+
+Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
+
+**Upstream API keys** are encrypted at rest with AES-256-GCM (aws-lc-rs, random 96-bit nonce prefixed, endpoint id as associated data). The 32-byte key lives in `data_dir/master.key`. The API never returns a stored key, only `has_api_key: true`.
+
+**Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `usage_retention_days` (365, purged daily).
+
+**CLI**
+
+| Command | Effect |
+|---|---|
+| `gatekeeper init --config F --public-address H:P --admin NAME` | Creates config, database, host key, master key and the user; prints one admin invite and one everyday invite. Refuses if the database exists. Secret files 0600 on Unix |
+| `gatekeeper serve --config F` | Runs the server |
+| `gatekeeper invite NAME [--admin] --config F` | New invite on the server host; recovery path for a lost admin key |
+| `gatekeeper join INVITE [--profile P]` | Creates a key, registers it, saves a profile |
+| `gatekeeper connect [--profile P]` | Runs the tunnel in the foreground; needed for headless machines and tests |
+
+**Invite:** `gk1_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, u: username, c: 32 random bytes, a: is_admin}`. The server stores only SHA-384 of the code. Valid once, for 72 h.
+
+**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes all return 400 `invalid_invite`. Limit: 5 attempts per minute per IP, then 429.
+
+**Admin is a property of a key.** For an admin invite the client requires a passphrase, stores the profile separately (default local port 8081) and never offers to remember that passphrase.
+
+**`gk-client`:** `Profile { id, name, server_host, server_port, host_fingerprint, username, key_path, bind_addr, bind_port, is_admin, connect_on_start }` in `<config dir>/gatekeeper/client.toml`, keys in `keys/` beside it. States: `Disconnected, Connecting, Connected, Reconnecting{attempt, next_in}, Failed{reason}`.
+
+- The local listener binds first and stays bound while reconnecting. A connection arriving while the tunnel is down waits up to 30 s, then receives a plain `HTTP/1.1 503`.
+- Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and runs `copy_bidirectional`. The client never parses tunnel traffic; only the join exchange speaks HTTP.
+- Backoff 1, 2, 4 ... 30 s with jitter. Keepalive every 15 s, 2 misses means reconnect.
+- Wrong host key or rejected login: `Failed`, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
+
+### 3. Pass-through proxy
+
+Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/embeddings`, `/v1/rerank`; `GET /v1/models`, `/v1/models/{id}`; `HEAD /api/hello` returns 200 (Claude Code probe). Other `/v1/*` paths return 404 `unsupported_endpoint`. Query strings are forwarded.
+
+**Body.** Parse only the top level into `IndexMap<String, Box<RawValue>>`, then always send the re-serialised map, never the original bytes. Nested values stay byte-identical, which Claude thinking signatures and prompt caches need, and duplicate `model` keys cannot bypass the access check. Only these keys change: `model` becomes the endpoint's upstream name; for streamed chat and completions `stream_options.include_usage` is set to true. If the client had not asked for usage, drop the extra final event (empty `choices`, non-null `usage`).
+
+**Request headers.** Forward all except: `authorization`, `x-api-key`, `api-key`, `cookie`, `host`, `content-length`, `accept-encoding`, `origin`, `referer`, `openai-organization`, `openai-project`, `forwarded`, `x-forwarded-*`, `proxy-*` and hop-by-hop headers. Then add the endpoint's own credential by `auth_style`: `bearer`, `x-api-key` or `none`.
+
+**Response.** Status, headers (minus hop-by-hop and `set-cookie`) and body pass through unmodified, including upstream error bodies, `retry-after`, `x-should-retry` and SSE pings. Bytes are forwarded as they arrive while a copy feeds the usage parser. If the client disconnects, the upstream request is dropped immediately.
+
+**Upstream client:** connect timeout 10 s, read (idle) timeout 900 s, no redirects, no system proxy. TLS uses rustls defaults, which already prefer post-quantum exchange.
+
+**Responses API ownership.** All users share one upstream key, so stored responses must not leak between them. Keep `response_id -> (user_id, model_id, endpoint_id)` in memory (moka, 24 h, 100k entries). `previous_response_id` is accepted only if the entry belongs to the same user, and then forces that endpoint; otherwise 400 `previous_response_not_found`. Requests with `background: true` or `conversation` get 400 `unsupported_parameter`.
+
+**Endpoint kinds**
+
+| `kind` | Default base URL | Auth | `apis` |
+|---|---|---|---|
+| `openai` | `https://api.openai.com/v1` | bearer | chat, completions, responses, embeddings |
+| `anthropic` | `https://api.anthropic.com/v1` | x-api-key | messages |
+| `vllm`, `sglang`, `llamacpp` | none | bearer if a key is set, else none | all six: chat, completions, responses, messages, embeddings, rerank |
+| `custom` | none | chosen | chosen |
+
+`base_url` always includes `/v1`. For `anthropic`, add `anthropic-version: 2023-06-01` to discovery calls and to requests that lack it.
+
+**Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. Default `public_name` is the upstream name, or `<provider>/<name>` if that is taken.
+
+`GET /v1/models` lists published models the user has any policy path to, regardless of current time window or spent budget: `{object:"list", data:[{id, object:"model", created, owned_by: provider, display_name, description}]}`. This satisfies both OpenAI clients and Claude Code discovery.
+
+**Errors.** OpenAI shape `{"error":{"message","type","param":null,"code"}}`, or on `/v1/messages*` Anthropic shape `{"type":"error","error":{"type","message"}}`.
+
+| Case | Status | Code | Anthropic type |
+|---|---|---|---|
+| Model unknown **or** not allowed (same text) | 404 | `model_not_found` | `not_found_error` |
+| Outside time window; message names the next opening | 403 | `outside_time_window` | `permission_error` |
+| Requests per minute | 429 + `retry-after` | `rate_limit_exceeded` | `rate_limit_error` |
+| Too many running | 429 + `retry-after: 2` | `concurrency_limit_exceeded` | `rate_limit_error` |
+| USD limit; `retry-after` = seconds to period end, `x-should-retry: false` | 429 | `budget_exceeded` | `rate_limit_error` |
+| No endpoint of the model speaks this API | 400 | `unsupported_api` | `invalid_request_error` |
+| All endpoints down | 503 + `retry-after: 10` | `no_endpoint_available` | `api_error` |
+| Bad JSON or missing `model` / body too large | 400 / 413 | `invalid_request` / `request_too_large` | `invalid_request_error` / `request_too_large` |
+
+### 4. Load balancing with session pinning
+
+A **provider** is a pool of one or more endpoints. A model belongs to one provider and may be served by several of its endpoints, each with its own upstream name and prices. Failover to another vendor is done by adding that vendor's endpoint to the same pool at a lower priority. Priority 0 is tried first.
+
+**Session key**, first match wins:
+
+1. header `x-claude-code-session-id`
+2. headers `session-id`, `session_id`, `thread-id`, `conversation_id`, `x-session-id`, `x-session-affinity`, in that order (Codex, OpenCode)
+3. body `prompt_cache_key`
+4. SHA-256 over `system` or `instructions` plus every message up to and including the first user message. Chat APIs resend this prefix each turn, so it is stable.
+
+Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_id, model_id, session key) -> endpoint_id`, moka with idle expiry `session_idle_minutes`. The pin fixes endpoint and upstream model together.
+
+**Choosing:** use the pinned endpoint if it is enabled and healthy. Otherwise take the lowest priority number that has a healthy endpoint speaking this API, pick the smallest `(in_flight + 1) / weight`, break ties by rendezvous hash of the session key, and store the pin.
+
+**Failure handling, only before response headers were received:**
+
+- Connect error or 502/503/504: retry the same endpoint once after 250 ms. If it fails again, move to the next endpoint and move the pin. The session stays there and does not bounce back. At most 3 endpoints per request.
+- 429 or 529: a pinned session gets it passed through unchanged, because moving would discard its cache. An unpinned request tries another endpoint first.
+- Any other status passes through.
+- After 3 consecutive connect or 502/503/504 failures an endpoint is unhealthy for 30 s, then one trial request is allowed.
+
+### 5. Policy engine (`gk-policy`)
+
+A policy is a graph: **subject** (user or group) -> **provider** -> **model**. Block settings:
+
+```jsonc
+{ "rpm": null | "unlimited" | 60,              // null = inherit
+  "concurrency": null | "unlimited" | 4,
+  "windows": null | "any" | [{ "days": ["mon","fri"], "from": "08:00", "to": "18:00" }],
+  "usd": { "day": null, "week": null, "month": 20000000 },   // micro-USD
+  "all_models": false,                          // provider blocks only
+  "counting": "per_member" }                    // group blocks only; or "shared"
+```
+
+**Graph rules** (400 `invalid_policy` with the block id): only subject->provider and provider->model edges; a model block has at most one parent, of the model's own provider; a model appears once per provider block; a user or group appears once per policy; a subject may not link to two blocks of the same provider in one policy. Provider blocks may have several subjects. Unlinked blocks are saved but grant nothing.
+
+**Access:** a path exists if the model block is linked under the provider block, or the provider block has `all_models: true` (covers all published models, including later ones). No path means no access. There are no deny rules.
+
+**Limits on a path**
+
+- `rpm`, `concurrency`, `windows`: the value nearest the model wins. If nothing sets it, unlimited.
+- `usd`: every limit on the path applies, and spending counts toward every block on the path.
+- A counter belongs to the block that set the value and is shared by everything below it that does not override it. Its scope is `user:<id>`, or `group:<id>` when the path enters through a group with `counting: "shared"`.
+
+**Several paths for one user and model:** a path from the user's own block replaces all group paths, so an individual setting can tighten or loosen a group's. Otherwise group paths are tried in order of policy `sort`, then block id, and the first one that admits is used and charged. If all refuse, return the refusal with the shortest wait.
+
+**Time windows** use the policy's IANA timezone (default: server `timezone`). `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off. USD periods are calendar day, week (from Monday) and month in the same timezone.
+
+API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, USD, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
+
+`/v1/messages/count_tokens` needs access and an open window, but consumes no RPM, concurrency or USD.
+
+### 6. Usage and cost
+
+Normalise usage to `{input_uncached, cache_read, cache_write, output}`:
+
+| API | Source |
+|---|---|
+| chat, completions | `usage` object or final chunk; cached = `prompt_tokens_details.cached_tokens`, subtracted from `prompt_tokens` |
+| responses | `response.usage` in `response.completed` / `response.incomplete` / `response.failed`, or the JSON body; cached = `input_tokens_details.cached_tokens`, subtracted |
+| messages | `message_start.message.usage`, overwritten by the latest `message_delta.usage`; `input_tokens` already excludes cache |
+| embeddings, rerank | `usage.prompt_tokens`, else `usage.total_tokens` |
+
+`cost_nusd = ceil(sum(tokens * price) / 1000)`, using the serving endpoint's prices at the time the request completes; a missing price counts as 0 and the model is reported as unpriced (step 7), because USD limits cannot see its cost. The SSE parser buffers at most 1 MiB per event and skips larger ones.
+
+If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`. Otherwise users could dodge USD limits by aborting just before the end.
+
+On completion: update in-memory spend for every block on the path for day, week and month, **whether or not a limit is set**, so a limit added later sees past spending. Then the writer stores the `usage` row and `spend` upserts in one transaction. Startup loads current-period `spend` rows. A USD limit can be overshot by requests already running; this is accepted.
+
+### 7. Management API
+
+JSON under `/gatekeeper/api`. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`.
+
+- User: `GET /me`, `/me/models` (with effective limits and remaining amounts), `/me/usage?from&to&bucket=hour|day`, `/me/keys`.
+- Admin CRUD: `/admin/users`, `/users/{id}/keys` (including pasted public keys; only `ssh-mldsa87-p384` accepted, else 400 `unsupported_key_type`), `/users/{id}/invites`, `/groups`, `/providers`, `/endpoints` (+ `POST /{id}/test`, `POST /{id}/discover`), `/models`, `/policies`.
+- `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Block ids are client-generated UUIDs and stay stable, so spend history survives edits.
+- **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests completing from then on, without a restart; recorded costs and spend never change.
+- `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
+- The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
+
+### 8. Web UI
+
+React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, recharts, at the versions from step 1. Exact versions in `package.json`, committed lockfile, install with `npm ci --ignore-scripts`. Built with base `/gatekeeper/`, embedded by rust-embed; `gatekeeper/build.rs` fails with a clear message if `ui/web/dist` is missing (added together with the embedding, so server steps build without the UI). CSP `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`. `/` redirects to `/gatekeeper/`. `/gatekeeper/admin*` returns a 403 page explaining the admin profile when the key is not an admin key. Light and dark follow the system.
+
+- **Visual language**, as CSS variables in `ui/shared` with a dark and a light set: flat tonal layers and 1px hairlines, no shadows or gradients; system font stack, 13px body, nothing below 11px; 32px controls, 6px control and 10px card corners; one blue accent for selection, primary action and the main series; amber, red and green only for state; fixed colours for input, output, cache read and cache write; tabular figures, numeric columns right-aligned, units muted. Motion is state feedback only and stops under `prefers-reduced-motion`. No web fonts or external assets.
+- **User pages:** Overview (own requests, tokens, USD over time), Models (allowed models, limits, remaining), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
+- **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored.
+- **Admin pages:** Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints, health, discovered models, publish), Prices, Policies, Usage.
+- **Prices page:** one table over all published models and their endpoints, filter by provider and text, four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an amber "unpriced" tag here, on Providers and on its policy block when a USD limit applies to it, saying that the limit cannot count it.
+
+### 9. Visual policy editor
+
+`@xyflow/react` 13 (React Flow), chosen over Svelte Flow, Vue Flow, Rete, JointJS and X6: MIT, about 103M downloads a month (next: Vue Flow, 4.7M), v13 released November 2026, blocks are plain React components, and an official shadcn/Tailwind node kit exists. Add `base-node`, `labeled-handle` and `node-status-indicator` from `ui.reactflow.dev`. Keep the default attribution.
+
+- One canvas per policy, flowing left to right: subjects, providers, models. Toolbar: policy name, timezone, enabled, Tidy (dagre layout), Save, Discard.
+- Left palette with search: Users, Groups, Providers, each provider expanding to its published models. Drag an item onto the canvas to create a block. Items already used where only one is allowed are greyed out. Dropping a model links it automatically when exactly one block of its provider is on the canvas.
+- Connections are checked while dragging with `isValidConnection`, using the graph rules from step 5.
+- Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, time windows and USD. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
+- Blocks without a complete path show a warning state and "grants nothing".
+- Edits stay local until Save. Leaving with unsaved changes asks first. A 409 offers Reload or Overwrite. Server validation errors highlight the named block.
+
+### 10. Desktop app
+
+Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart` and `single-instance`. Rust side calls `gk-client`; the web view never touches keys or the network.
+
+- **Main window:** list of connections with status dot and local URL; Connect, Disconnect, Copy URL, Open dashboard (system browser).
+- **Add connection:** paste an invite; server, user name and fingerprint are filled in. The user picks a passphrase (required for admin), local address and port.
+- **Edit connection:** name, server address, user name, key file, local address, port, connect on start, remember passphrase (OS keychain through `keyring`; hidden for admin connections). Binding to a non-loopback address needs confirmation: "Anyone who can reach this address can use your models."
+- **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
+- Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
+- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `join`, `connect`, `disconnect`; event `tunnel-status`.
+- If the keychain is unavailable, ask for the passphrase on each connect.
+
+### 11. README
+
+`README.md`, modern and visual, written after steps 1-10 so every command, screenshot and claim is taken from the running product.
+
+- **Hero:** centred logo (own SVG in `docs/assets/`, readable on light and dark through `<picture>`), one-line pitch "Your SSH key is your API key", badges (licence, Rust version, platforms, post-quantum tunnel), then a policy editor screenshot in light and dark.
+- **Why:** three or four short feature cards: no tokens to hand out, visual per-model policies, post-quantum tunnel, one binary.
+- **How it works:** one mermaid diagram: tool -> local port -> tunnel -> policy -> provider pool.
+- **Quick start:** server (`init`, `serve`), admin (join, add provider, publish model, draw policy), user (paste invite, connect). Each block copy-ready and executed as written before commit.
+- **Use it with:** Codex, Claude Code and OpenAI SDK snippets, the same text as the Connect page.
+- **Reference:** supported providers and APIs, configuration table, CLI table, crypto profile table.
+- **Honest limits:** stock OpenSSH cannot connect and why, local programs share the user's access, costs are estimates, no FIPS validation.
+- **Development:** build prerequisites and gate commands link to `AGENTS.md`; design links to `docs/design.md`.
+
+Screenshots come from the Playwright run (`ui/e2e`) with seeded demo data, so they can be regenerated. No emoji headings, no invented numbers, no badge for a service that does not exist yet.
+
+## Architecture and resolved details
+
+`docs/architecture.md` is binding for module layout (section 1), shared seams (2), request lifecycle and guard ownership (3), hot files (4), and the resolutions B1-B8, G1-G27 (6) and P1-P8 (7) for points this document leaves open. Section 7 supersedes earlier sections where they differ on prices.
+
+## Critical files & anchors
+
+- `crates/gk-proto/src/crypto.rs`, `preferred()`: the whole crypto requirement in one place.
+- `crates/gatekeeper/src/ssh.rs`: the trust boundary. Identity is created here and nowhere else.
+- `crates/gatekeeper/src/proxy/body.rs`: top-level re-serialisation prevents access-check bypass and keeps nested bytes intact.
+- `crates/gk-policy/src/lib.rs`, `admit`: nearest-wins limits, stacking USD, path choice.
+- russh reference: `examples/client_open_direct_tcpip.rs` for the client channel; `server::run_stream` and `ChannelOpenHandle::{accept, reject}` for the server.
+
+## Verification
+
+Run from the repo root. Prerequisites: current stable Rust, Node 26 LTS, `cargo install cargo-audit`, and on Linux the Tauri packages (`libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`). Integration tests start the real server and `gk-client` on random ports with a mock upstream (axum) that records requests.
+
+```
+npm ci --ignore-scripts --prefix ui && npm run build --prefix ui
+cargo test --workspace --exclude gatekeeper-desktop
+npm test --prefix ui
+npm run e2e --prefix ui
+cargo build -p gatekeeper-desktop
+```
+
+| Step | Input | Expected |
+|---|---|---|
+| 1-2 | `ssh -p 2222 alice@127.0.0.1` with stock OpenSSH | "no matching key exchange method found", offer lists `mlkem1024nistp384-sha384` |
+| 1-2 | `gk-client` connects, `kex_done` names inspected | `mlkem1024nistp384-sha384`, `ssh-mldsa87-p384`, `aes256-gcm@openssh.com` |
+| 2 | Same invite used twice; invite with altered fingerprint | Second join 400 `invalid_invite`; client refuses before sending the code |
+| 2 | Channel to `127.0.0.1:22` or `gatekeeper:443` | Refused as administratively prohibited |
+| 2 | `Host: evil.example`; `Origin: http://evil.example` | 403 `host_not_allowed`; 403 `origin_not_allowed` |
+| 2 | Admin disables a connected user | Tunnel drops within 1 s; reconnect ends in `Failed` |
+| 3 | Body with two `model` keys, allowed then forbidden | Upstream sees one `model`; access is decided on that same value |
+| 3 | Client sends `Authorization: Bearer x` | Upstream sees only the endpoint's credential |
+| 3 | Streamed chat without `include_usage` | Client gets no usage chunk; `usage` row has the tokens |
+| 3 | Bob sends Alice's `previous_response_id` | 400 `previous_response_not_found` |
+| 4 | 20 turns with one session header, two endpoints | All reach one endpoint; after it is stopped all move to the other and stay when it returns |
+| 5 | User 60 rpm, model block 10 rpm: 11 calls to that model, then 1 to another | 11th gets 429; the other model returns 200 |
+| 5 | Provider 100 USD, model 20 USD, 20 USD spent on the model | Model: `budget_exceeded`; provider block shows 20 of 100 used |
+| 5 | Window Mon 22:00-06:00, clock Tue 05:59, then 06:00 | Admitted, then 403 `outside_time_window` |
+| 5 | Shared group limit of 2 running, two members with one each, third request | 429 `concurrency_limit_exceeded` |
+| 6 | Client aborts a stream halfway | Upstream connection closes; row has `estimated = 1` and cost above 0 |
+| 7 | Everyday key calls `/gatekeeper/api/admin/users` | 403 `admin_key_required` |
+| 9 | Playwright: drag user, provider and model, link them, set 10 rpm, save, reload | Graph is unchanged and `/v1/models` for that user now lists the model |
+
+Manual checks:
+
+- **Real clients:** Codex and Claude Code through the tunnel, one multi-turn session each, against a real endpoint.
+- **Desktop, on Windows, macOS and Linux:** join by invite, connect, `curl http://127.0.0.1:8080/v1/models`, turn the network off for 20 s, confirm automatic reconnect, check the tray icon and start on login.
+
+## Assumptions & contingencies
+
+- **Individual beats group:** a user's own path replaces group paths for that model, instead of the two adding up. Chosen so one person can be restricted below their group.
+- **Group limits count per member** unless the block is set to shared.
+- **Costs are estimates** from prices the admin enters. Provider extras such as web-search fees are not included.
+- **Provider certificates:** OpenAI, Anthropic and OpenRouter use P-256 certificates and reject P-384 post-quantum exchange (tested 2026-12-28). Accepted, because upstream encryption is not enforced.
+- **No FIPS validation:** russh takes ML-KEM and P-384 from unvalidated Rust crates. This is an internal security target, not a certification.
+- **`ssh-mldsa87-p384` is still an IETF draft.** If a russh upgrade changes the format, users re-join with new invites and the server gets a new host key.
+- **Local programs share the user's access.** Anything running on a user's computer can use the open port and spend that user's limits. The guard blocks web pages, not local processes.
+- **Licence:** source-available, commercial use needs a paid licence. The name collides with Apple Gatekeeper and OPA Gatekeeper; consider renaming before publishing.
+- **If** the russh `PublicKeyOrCertificate` variants or the RNG type for `PrivateKey::random` differ from what this plan implies (`unverified — confirm first`), follow the crate; the required behaviour is unchanged.
