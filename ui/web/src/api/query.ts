@@ -23,8 +23,12 @@ export const queryClient: QueryClient = new QueryClient({
   },
 });
 
-export const useGet = <T>(path: string) =>
-  useQuery({ queryKey: [path], queryFn: ({ signal }) => api.get<T>(path, signal) });
+export const useGet = <T>(path: string, refetchInterval?: number) =>
+  useQuery({
+    queryKey: [path],
+    queryFn: ({ signal }) => api.get<T>(path, signal),
+    refetchInterval,
+  });
 
 /** Resolves once the queries on screen show the change. */
 export const useWrite = <T, V = void>(write: (input: V) => Promise<T>) =>
