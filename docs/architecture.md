@@ -109,7 +109,7 @@ None. The pinned seams below take its place.
 | `shared/src/{theme.css,components/,api.ts}` | Visual language, shadcn primitives, wire types |
 | `web/src/api/` | fetch wrapper (CSRF header), query hooks |
 | `web/src/pages/user/`, `pages/admin/` | One file per page |
-| `web/src/charts/` | Usage range picker, series, charts and totals |
+| `web/src/charts/` | Usage range picker, series, axis ticks, charts and totals |
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
 | `desktop/src/` | Connections, add, edit |
 | `desktop/src-tauri/src/{main,commands,tray,window,secrets}.rs` | Commands, tray, close behaviour, keychain |
@@ -139,6 +139,7 @@ pub struct JoinPeer { pub key: Arc<PublicKey>, pub ip: IpAddr }
 
 pub struct Conns { /* AtomicU64, parking_lot::Mutex<HashMap<u64, Conn>> */ }
 impl Conns {
+    pub fn new(started: Timestamp) -> Self;   // ids start at unix seconds x 100,000, unique across restarts
     pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> ConnGuard; // Drop removes
     pub fn close_user(&self, user_id: i64);
     pub fn close_key(&self, key_id: i64);
@@ -157,11 +158,11 @@ impl Db {
     /// For Drop: never waits; failure is logged with `what`.
     pub fn write_detached(&self, what: &'static str,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static);
-    pub fn close(self);                       // drains and joins the writer thread
+    pub fn close(&self);                      // blocking: drains and joins the writer thread; also on drop
 }
 
 // gatekeeper: state
-pub struct AppState { pub config: Config, pub db: Db, pub conns: Arc<Conns>, pub cipher: Cipher,
+pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
     pub proxy: ProxyState }
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
@@ -557,10 +558,14 @@ pub struct Actor<'a> { pub user_id: Option<i64>, pub username: Option<&'a str>, 
 /// Inside the caller's transaction: a change and its entry commit together or not at all.
 pub fn append(t: &Transaction<'_>, now: Timestamp, e: &Event<'_>) -> rusqlite::Result<i64>;
 pub fn verify(c: &Connection) -> rusqlite::Result<Result<u64, Broken>>;            // entries checked | first broken id
+pub const REASON: &str = "reason";                                                 // key flood control groups refusals by
+pub struct Record { /* one row; its JSON is exactly what the hash covers */ }      // COLUMNS, from_row
 impl Audit {                                                                       // in AppState
+    pub fn new(db: Arc<Db>) -> Self;
     /// Everything that is not a change: returns at once, coalesces repeats, writes through the writer thread.
-    pub fn note(&self, e: Event<'_>);
-    pub fn flush(&self);                                                           // open counts, at shutdown
+    pub fn note(&self, e: &Event<'_>);
+    pub fn write_due(&self);                                                       // every few seconds: counts whose 60 s are over
+    pub fn flush(&self);                                                           // all open counts, at shutdown before Db::close
 }
 ```
 
@@ -581,8 +586,8 @@ impl Audit {                                                                    
 | `admin.denied` | `method`, `path` |
 | `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"` |
 | `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy` |
-| `audit.purged` | `entries`, `from`, `to` (ms) |
-| any refusal merged by flood control | only `reason` and `since` (ms); no target or connection id |
+| `audit.purged` | `entries`, `from`, `to` (ms), `anchor` (id of the last removed entry) |
+| any refusal merged by flood control | only `reason` and `since` (ms); no target or connection id. `reason` is `too_many_sources` when sources beyond the bound share one count |
 
 - In the access review, `windows` is text: `always`, or like `mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC`.
 - Every mutating store function takes the `Actor` and appends its entry itself, so no caller can forget it.
