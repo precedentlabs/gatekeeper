@@ -1,11 +1,39 @@
 import { X } from "lucide-react";
 import { Dialog as Primitive } from "radix-ui";
-import type { ComponentProps } from "react";
+import { type ComponentProps, createContext, useContext, useState } from "react";
 
 import { cn } from "../cn";
 import { Button } from "./button";
 
-export const Dialog = Primitive.Root;
+/*
+ * Radix returns the focus to a `Dialog.Trigger`. These dialogs open from state and have none, so
+ * each remembers what had the focus. One opened from another dialog also keeps that panel, for when
+ * the focused element is deleted, and that dialog's own way back, for when it has handed over.
+ */
+
+/** Where the focus may return to, the nearest first. */
+const ReturnPath = createContext<HTMLElement[]>([]);
+const panelPaths = new WeakMap<Element, HTMLElement[]>();
+
+function pathFromFocus(): HTMLElement[] {
+  const focused = document.activeElement;
+  if (!(focused instanceof HTMLElement)) return [];
+  const panel = focused.closest<HTMLElement>("[role=dialog], [role=alertdialog]");
+  return panel ? [focused, panel, ...(panelPaths.get(panel) ?? [])] : [focused];
+}
+
+export function Dialog(props: ComponentProps<typeof Primitive.Root>) {
+  // Read while rendering: `autoFocus` and a dialog closing in the same commit move the focus.
+  const [seen, setSeen] = useState<{ open?: boolean; path: HTMLElement[] }>({ path: [] });
+  if (props.open !== seen.open) {
+    setSeen({ open: props.open, path: props.open ? pathFromFocus() : seen.path });
+  }
+  return (
+    <ReturnPath value={seen.path}>
+      <Primitive.Root {...props} />
+    </ReturnPath>
+  );
+}
 
 /** The modal panel without a position; `DialogContent` and `SheetContent` place it. */
 export function ModalPanel({
@@ -13,6 +41,7 @@ export function ModalPanel({
   children,
   ...props
 }: ComponentProps<typeof Primitive.Content>) {
+  const path = useContext(ReturnPath);
   return (
     <Primitive.Portal>
       <Primitive.Overlay className="fixed inset-0 z-50 animate-fade-in bg-scrim" />
@@ -21,6 +50,15 @@ export function ModalPanel({
           "fixed z-50 flex flex-col gap-4 overflow-y-auto border-hairline-strong bg-surface p-5 outline-none",
           className,
         )}
+        ref={(panel) => {
+          if (panel) panelPaths.set(panel, path);
+        }}
+        onCloseAutoFocus={(event) => {
+          const back = path.find((element) => element.isConnected);
+          if (!back) return;
+          event.preventDefault();
+          back.focus();
+        }}
         {...props}
       >
         {children}

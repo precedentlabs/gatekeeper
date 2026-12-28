@@ -6,11 +6,19 @@ import {
   LayoutDashboard,
   type LucideIcon,
   Plug,
+  Server,
+  Tag,
+  UserRound,
+  UsersRound,
 } from "lucide-react";
 import type { RouteObject } from "react-router";
 
 import { Dashboard } from "./pages/admin/Dashboard";
+import { Groups } from "./pages/admin/Groups";
+import { Prices } from "./pages/admin/Prices";
+import { Providers } from "./pages/admin/Providers";
 import { Usage } from "./pages/admin/Usage";
+import { Users } from "./pages/admin/Users";
 import { Connect } from "./pages/user/Connect";
 import { Keys } from "./pages/user/Keys";
 import { Models } from "./pages/user/Models";
@@ -25,6 +33,10 @@ export const routes: RouteObject[] = [
   { path: "/connect", element: <Connect /> },
   { path: "/keys", element: <Keys /> },
   { path: "/admin/dashboard", element: <Dashboard /> },
+  { path: "/admin/users", element: <Users /> },
+  { path: "/admin/groups", element: <Groups /> },
+  { path: "/admin/providers", element: <Providers /> },
+  { path: "/admin/prices", element: <Prices /> },
   { path: "/admin/usage", element: <Usage /> },
 ];
 
@@ -38,6 +50,10 @@ export const nav: Record<"user" | "admin", NavEntry[]> = {
   ],
   admin: [
     { path: "/admin/dashboard", label: "Dashboard", icon: ChartColumn },
+    { path: "/admin/users", label: "Users", icon: UserRound },
+    { path: "/admin/groups", label: "Groups", icon: UsersRound },
+    { path: "/admin/providers", label: "Providers", icon: Server },
+    { path: "/admin/prices", label: "Prices", icon: Tag },
     { path: "/admin/usage", label: "Usage", icon: ChartLine },
   ],
 };

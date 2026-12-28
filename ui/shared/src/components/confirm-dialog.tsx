@@ -1,7 +1,7 @@
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 
-import { Button } from "./button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "./dialog";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./dialog";
+import { ActionFooter, useDialogAction } from "./dialog-action";
 
 type ConfirmDialogProps = {
   open: boolean;
@@ -24,28 +24,12 @@ export function ConfirmDialog({
   action,
   onConfirm,
 }: ConfirmDialogProps) {
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string>();
+  const { pending, error, run, reset } = useDialogAction(onConfirm, () => onOpenChange(false));
 
   function change(next: boolean) {
     if (pending) return;
-    setError(undefined);
+    reset();
     onOpenChange(next);
-  }
-
-  async function confirm() {
-    if (pending) return;
-    setPending(true);
-    setError(undefined);
-    try {
-      await onConfirm();
-      onOpenChange(false);
-    } catch (reason) {
-      // Tauri commands reject with plain text.
-      setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      setPending(false);
-    }
   }
 
   return (
@@ -53,26 +37,14 @@ export function ConfirmDialog({
       <DialogContent role="alertdialog">
         <DialogTitle>{title}</DialogTitle>
         <DialogDescription>{description}</DialogDescription>
-        {error !== undefined && (
-          <p role="alert" className="text-danger">
-            {error}
-          </p>
-        )}
-        <DialogFooter>
-          <Button disabled={pending} onClick={() => change(false)}>
-            Cancel
-          </Button>
-          {/* Not `disabled` while pending: that would drop the keyboard focus. */}
-          <Button
-            variant="danger"
-            aria-disabled={pending}
-            aria-busy={pending}
-            className="aria-disabled:opacity-45"
-            onClick={() => void confirm()}
-          >
-            {action}
-          </Button>
-        </DialogFooter>
+        <ActionFooter
+          variant="danger"
+          action={action}
+          pending={pending}
+          error={error}
+          onCancel={() => change(false)}
+          onClick={() => void run()}
+        />
       </DialogContent>
     </Dialog>
   );

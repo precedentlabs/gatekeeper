@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { golden } from "@gatekeeper/shared/fixtures";
 import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
@@ -6,7 +7,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { api } from "./client";
 import { queryClient } from "./query";
-import { useDeleteUser, useUsers } from "./users";
+import { useCreateInvite, useDeleteUser, useUsers } from "./users";
 
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
@@ -37,6 +38,14 @@ test.each([true, false])(
     await waitFor(() => expect(result.current.users.data).toEqual([]));
   },
 );
+
+test("what a write carried leaves memory with the component that sent it", async () => {
+  vi.stubGlobal("fetch", async () => Response.json(golden.invite_created));
+  const { result, unmount } = renderHook(() => useCreateInvite(2), { wrapper });
+  await act(() => result.current.mutateAsync({ is_admin: false }));
+  unmount();
+  await waitFor(() => expect(queryClient.getMutationCache().getAll()).toEqual([]));
+});
 
 test.each([
   [404, 1],

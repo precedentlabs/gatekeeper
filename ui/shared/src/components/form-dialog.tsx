@@ -1,0 +1,58 @@
+import type { ReactNode } from "react";
+
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./dialog";
+import { ActionFooter, useDialogAction } from "./dialog-action";
+
+type FormDialogProps = {
+  title: string;
+  description?: ReactNode;
+  /** The verb on the submit button. */
+  action: string;
+  /** A rejection keeps the dialog open with its message and the typed values. */
+  onSubmit: () => Promise<unknown>;
+  onClose: () => void;
+  className?: string;
+  children: ReactNode;
+};
+
+/** A form in a dialog; mount it to open it, so every opening starts from fresh values. */
+export function FormDialog({
+  title,
+  description,
+  action,
+  onSubmit,
+  onClose,
+  className,
+  children,
+}: FormDialogProps) {
+  const { pending, error, run } = useDialogAction(onSubmit, onClose);
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && !pending && onClose()}>
+      <DialogContent
+        className={className}
+        {...(description === undefined && { "aria-describedby": undefined })}
+      >
+        <DialogTitle>{title}</DialogTitle>
+        {description !== undefined && <DialogDescription>{description}</DialogDescription>}
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run();
+          }}
+          className="flex flex-col gap-4"
+        >
+          {children}
+          <ActionFooter
+            type="submit"
+            variant="primary"
+            action={action}
+            pending={pending}
+            error={error}
+            onCancel={onClose}
+          />
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
