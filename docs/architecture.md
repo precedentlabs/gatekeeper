@@ -147,7 +147,7 @@ pub struct JoinPeer { pub key: Arc<PublicKey>, pub key_fingerprint: Arc<str>, pu
 pub struct Conns { /* AtomicU64, parking_lot::Mutex<HashMap<u64, Conn>> */ }
 impl Conns {
     pub fn new(started: Timestamp) -> Self;   // ids start at unix seconds x 100,000, unique across restarts
-    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard>; // Drop removes; None at 16 connections of the user
+    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard>; // Drop removes; None at 16 connections of the key
     pub fn close_user(&self, user_id: i64);
     pub fn close_key(&self, key_id: i64);
 }
