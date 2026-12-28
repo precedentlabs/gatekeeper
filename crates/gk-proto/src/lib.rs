@@ -3,6 +3,7 @@
 
 pub mod crypto;
 pub mod invite;
+pub mod join;
 pub mod private_file;
 pub mod username;
 
