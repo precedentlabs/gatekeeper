@@ -472,7 +472,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | G10 | Estimating usage for upstream error replies would charge for failures | Estimate only for 2xx, or when the client aborts after the request was sent. Other failures cost 0 |
 | G11 | No status defined for a client abort | Row with status 499 and `client_closed` |
 | G12 | `previous_response_id` forces an endpoint that may be down or not serve the model | 503 `no_endpoint_available`; 400 `previous_response_not_found` |
-| G13 | Whether a session's first request counts as pinned on 429 is undefined | Pinned only if the pin existed before the request |
+| G13 | Whether a session's first request counts as pinned on 429 is undefined | Pinned only if the pin was set by a request that arrived earlier |
 | G14 | Session key 4 breaks if a client moves `cache_control` between turns `[INFERENCE]` | Hash role and text parts only |
 | G16 | Deleting a user could remove the last admin key | Same 409 `last_admin_key` |
 | G17 | OpenAI `type` values are not listed | 400/403/404/413 `invalid_request_error`, 429 `rate_limit_error`, 5xx `server_error` |
