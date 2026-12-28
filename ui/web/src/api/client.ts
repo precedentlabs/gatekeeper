@@ -15,13 +15,15 @@ export class ApiError extends Error {
   }
 }
 
+export const API = "/gatekeeper/api/";
+
 /** `VITE_FIXTURES=1` on the dev server answers from fixtures; builds drop the branch and its module. */
 async function send(path: string, init: RequestInit): Promise<Response> {
   if (import.meta.env.DEV && import.meta.env.VITE_FIXTURES === "1") {
     const { respond } = await import("./fixtures");
     return respond(path, init);
   }
-  return fetch(`/gatekeeper/api/${path}`, init);
+  return fetch(API + path, init);
 }
 
 async function failure(response: Response): Promise<ApiError> {
@@ -52,7 +54,7 @@ function write<T>(method: string, path: string, body?: unknown): Promise<T> {
   return request(method, path, { headers, body: JSON.stringify(body) });
 }
 
-/** The management API; paths are relative to `/gatekeeper/api/`. */
+/** The management API; paths are relative to `API`. */
 export const api = {
   get: <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, { signal }),
   post: <T>(path: string, body?: unknown) => write<T>("POST", path, body),

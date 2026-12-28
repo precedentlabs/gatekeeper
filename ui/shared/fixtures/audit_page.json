@@ -1,0 +1,432 @@
+{
+  "events": [
+    {
+      "id": 1050,
+      "ts": 1798494480000,
+      "severity": "info",
+      "kind": "login.accepted",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": null,
+      "detail": {
+        "client_version": "0.1.0",
+        "is_admin": true,
+        "new_ip": false
+      },
+      "count": 1,
+      "hash": "ef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffaef891ffa"
+    },
+    {
+      "id": 1049,
+      "ts": 1798493400000,
+      "severity": "info",
+      "kind": "connection.closed",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 405,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "reason": "keepalive",
+        "duration_ms": 7512000,
+        "bytes_in": 14320000,
+        "bytes_out": 2110000
+      },
+      "count": 1,
+      "hash": "5151a6495151a6495151a6495151a6495151a6495151a6495151a6495151a6495151a6495151a6495151a6495151a649"
+    },
+    {
+      "id": 1048,
+      "ts": 1798491600000,
+      "severity": "warning",
+      "kind": "admin.changed",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": "bob-admin",
+      "detail": {
+        "object": "key",
+        "old": null,
+        "new": {
+          "name": "bob-admin",
+          "is_admin": true
+        }
+      },
+      "count": 1,
+      "hash": "b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98b31a2c98"
+    },
+    {
+      "id": 1047,
+      "ts": 1798490160000,
+      "severity": "info",
+      "kind": "admin.changed",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": "Engineering",
+      "detail": {
+        "object": "policy",
+        "old": {
+          "rpm": 10
+        },
+        "new": {
+          "rpm": 20
+        }
+      },
+      "count": 1,
+      "hash": "14e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e714e2b2e7"
+    },
+    {
+      "id": 1046,
+      "ts": 1798484400000,
+      "severity": "info",
+      "kind": "access.refused",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": null,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "reason": "not_allowed",
+        "since": 1798484340000
+      },
+      "count": 13,
+      "hash": "76ab393676ab393676ab393676ab393676ab393676ab393676ab393676ab393676ab393676ab393676ab393676ab3936"
+    },
+    {
+      "id": 1045,
+      "ts": 1798484328000,
+      "severity": "info",
+      "kind": "access.refused",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 405,
+      "ip": "10.20.0.31",
+      "target": "gpt-5",
+      "detail": {
+        "reason": "not_allowed"
+      },
+      "count": 1,
+      "hash": "d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85d873bf85"
+    },
+    {
+      "id": 1044,
+      "ts": 1798470000000,
+      "severity": "warning",
+      "kind": "login.burst",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "203.0.113.77",
+      "target": null,
+      "detail": {
+        "by": "ip",
+        "attempts": 10
+      },
+      "count": 1,
+      "hash": "3a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d43a3c45d4"
+    },
+    {
+      "id": 1043,
+      "ts": 1798469640000,
+      "severity": "warning",
+      "kind": "login.refused",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "203.0.113.77",
+      "target": null,
+      "detail": {
+        "reason": "unknown_key",
+        "since": 1798469580000
+      },
+      "count": 36,
+      "hash": "9c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc239c04cc23"
+    },
+    {
+      "id": 1042,
+      "ts": 1798469568000,
+      "severity": "warning",
+      "kind": "login.refused",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": "SHA512:9dKfPq2xVb7mTn4hWs8cJr1zLg6yEa3uQo5iNv0tBe9wHj2kRd7fSm4lXp8aCz1oGy6nUi3qTs5vDw0bMr7eFh2j",
+      "conn_id": null,
+      "ip": "203.0.113.77",
+      "target": "root",
+      "detail": {
+        "reason": "unknown_key"
+      },
+      "count": 1,
+      "hash": "fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272fdcd5272"
+    },
+    {
+      "id": 1041,
+      "ts": 1798466400000,
+      "severity": "info",
+      "kind": "login.preauth_dropped",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "203.0.113.77",
+      "target": null,
+      "detail": {
+        "reason": "ip_limit",
+        "since": 1798466340000
+      },
+      "count": 111,
+      "hash": "5f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c15f95d8c1"
+    },
+    {
+      "id": 1040,
+      "ts": 1798466328000,
+      "severity": "info",
+      "kind": "login.preauth_dropped",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "203.0.113.77",
+      "target": null,
+      "detail": {
+        "reason": "ip_limit"
+      },
+      "count": 1,
+      "hash": "c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10c15e5f10"
+    },
+    {
+      "id": 1039,
+      "ts": 1798419600000,
+      "severity": "warning",
+      "kind": "admin.changed",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": "openai",
+      "detail": {
+        "object": "endpoint",
+        "old": {},
+        "new": {
+          "api_key": "changed"
+        }
+      },
+      "count": 1,
+      "hash": "2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f2326e55f"
+    },
+    {
+      "id": 1038,
+      "ts": 1798401600000,
+      "severity": "warning",
+      "kind": "guard.blocked",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": null,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "reason": "host",
+        "since": 1798401540000
+      },
+      "count": 2,
+      "hash": "84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae84ef6bae"
+    },
+    {
+      "id": 1037,
+      "ts": 1798401528000,
+      "severity": "warning",
+      "kind": "guard.blocked",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 405,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "reason": "host",
+        "value": "evil.example"
+      },
+      "count": 1,
+      "hash": "e6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fde6b7f1fd"
+    },
+    {
+      "id": 1036,
+      "ts": 1798398000000,
+      "severity": "warning",
+      "kind": "tunnel.refused",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 405,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "channel": "direct-tcpip",
+        "host": "10.0.0.11",
+        "port": 22
+      },
+      "count": 1,
+      "hash": "4880784c4880784c4880784c4880784c4880784c4880784c4880784c4880784c4880784c4880784c4880784c4880784c"
+    },
+    {
+      "id": 1035,
+      "ts": 1798387200000,
+      "severity": "warning",
+      "kind": "admin.denied",
+      "user_id": 2,
+      "username": "bob",
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 405,
+      "ip": "10.20.0.31",
+      "target": null,
+      "detail": {
+        "method": "GET",
+        "path": "/gatekeeper/api/admin/users"
+      },
+      "count": 1,
+      "hash": "aa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9baa48fe9b"
+    },
+    {
+      "id": 1034,
+      "ts": 1798318800000,
+      "severity": "warning",
+      "kind": "login.accepted",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:q3Nf0lTn2m5m0yqJb1r7cX8uVh4oZpW6sKdE9gYtRaLiBwMxCvPzHjUeGfTnQs1D2k3l4o5p6r7s8t9u0v1w2x",
+      "conn_id": 377,
+      "ip": "198.51.100.23",
+      "target": null,
+      "detail": {
+        "client_version": "0.1.0",
+        "is_admin": false,
+        "new_ip": true
+      },
+      "count": 1,
+      "hash": "0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea0c1184ea"
+    },
+    {
+      "id": 1033,
+      "ts": 1798236000000,
+      "severity": "info",
+      "kind": "invite.used",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": "SHA512:Lm4xQa9cRt2vEy7uBn5kHj8wSd3fGz6pXo1iCe0aUr2sTq7dWf4hJy9lKm3nPb8vZx5cAg6tDr1eFu0iOp2sLw7q",
+      "conn_id": 366,
+      "ip": "10.20.0.31",
+      "target": "bob",
+      "detail": {
+        "is_admin": false
+      },
+      "count": 1,
+      "hash": "6dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b396dda0b39"
+    },
+    {
+      "id": 1032,
+      "ts": 1798232400000,
+      "severity": "warning",
+      "kind": "invite.created",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": "bob",
+      "detail": {
+        "is_admin": true
+      },
+      "count": 1,
+      "hash": "cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188cfa29188"
+    },
+    {
+      "id": 1031,
+      "ts": 1798149600000,
+      "severity": "warning",
+      "kind": "invite.refused",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "192.0.2.8",
+      "target": "bob",
+      "detail": {
+        "reason": "used",
+        "is_admin": false
+      },
+      "count": 1,
+      "hash": "316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7316b17d7"
+    },
+    {
+      "id": 1030,
+      "ts": 1798063200000,
+      "severity": "info",
+      "kind": "audit.purged",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": null,
+      "target": null,
+      "detail": {
+        "entries": 412,
+        "from": 1766923200000,
+        "to": 1767009600000,
+        "anchor": 618
+      },
+      "count": 1,
+      "hash": "93339e2693339e2693339e2693339e2693339e2693339e2693339e2693339e2693339e2693339e2693339e2693339e26"
+    },
+    {
+      "id": 1029,
+      "ts": 1797717600000,
+      "severity": "warning",
+      "kind": "login.refused",
+      "user_id": 3,
+      "username": "carol",
+      "key_fingerprint": "SHA512:Vn5cYb8xKq2wEr7tPl4mZs9dGh3jFu6aQo1iXe0vRt5yBn8kCw2pLd7gHs4zMf9qJr3uTa6eIo1xNv0bWy5cSk8d",
+      "conn_id": null,
+      "ip": "10.20.0.40",
+      "target": "carol",
+      "detail": {
+        "reason": "user_disabled"
+      },
+      "count": 1,
+      "hash": "f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475f4fc2475"
+    },
+    {
+      "id": 1028,
+      "ts": 1797631200000,
+      "severity": "info",
+      "kind": "login.preauth_dropped",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": null,
+      "target": null,
+      "detail": {
+        "reason": "too_many_sources",
+        "since": 1797631140000
+      },
+      "count": 5210,
+      "hash": "56c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac4"
+    }
+  ],
+  "next_before": null
+}

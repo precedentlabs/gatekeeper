@@ -7,16 +7,20 @@ import {
   type LucideIcon,
   Plug,
   Server,
+  ShieldAlert,
   Tag,
+  UserCheck,
   UserRound,
   UsersRound,
 } from "lucide-react";
 import type { RouteObject } from "react-router";
 
+import { AccessReview } from "./pages/admin/AccessReview";
 import { Dashboard } from "./pages/admin/Dashboard";
 import { Groups } from "./pages/admin/Groups";
 import { Prices } from "./pages/admin/Prices";
 import { Providers } from "./pages/admin/Providers";
+import { Security } from "./pages/admin/Security";
 import { Usage } from "./pages/admin/Usage";
 import { Users } from "./pages/admin/Users";
 import { Connect } from "./pages/user/Connect";
@@ -32,6 +36,8 @@ export const routes: RouteObject[] = [
   { path: "/models", element: <Models /> },
   { path: "/connect", element: <Connect /> },
   { path: "/keys", element: <Keys /> },
+  { path: "/admin/security", element: <Security /> },
+  { path: "/admin/access-review", element: <AccessReview /> },
   { path: "/admin/dashboard", element: <Dashboard /> },
   { path: "/admin/users", element: <Users /> },
   { path: "/admin/groups", element: <Groups /> },
@@ -49,6 +55,8 @@ export const nav: Record<"user" | "admin", NavEntry[]> = {
     { path: "/keys", label: "Keys", icon: KeyRound },
   ],
   admin: [
+    { path: "/admin/security", label: "Security", icon: ShieldAlert },
+    { path: "/admin/access-review", label: "Access review", icon: UserCheck },
     { path: "/admin/dashboard", label: "Dashboard", icon: ChartColumn },
     { path: "/admin/users", label: "Users", icon: UserRound },
     { path: "/admin/groups", label: "Groups", icon: UsersRound },

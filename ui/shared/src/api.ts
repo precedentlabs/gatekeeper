@@ -244,3 +244,150 @@ export type Policy = {
 };
 
 export type PolicyCreate = Omit<Policy, "id" | "version">;
+
+// Audit log: /admin/audit, /admin/audit.jsonl
+
+export type Severity = "info" | "warning";
+
+/**
+ * Repeats of a refusal from one source are merged: an entry with `since` (ms, start of the 60 s)
+ * stands for `count` further refusals, has no `target` or `conn_id` and only `reason` and `since`
+ * in `detail`.
+ */
+export type MergedDetail = { reason: string; since: number };
+
+/** The merged entry that all further sources of a kind share once too many are being counted. */
+export type TooManySources = { reason: "too_many_sources"; since: number };
+
+/**
+ * `detail` of each event kind. Time, actor, key fingerprint, connection id and IP are fields of the
+ * event itself. `target` names what the event is about: the attempted username of `login.refused`,
+ * the username of a `login.burst` counted by username, the invited user of `invite.*`, the changed
+ * object of `admin.changed` and the requested model of `access.refused`; otherwise it is `null`.
+ */
+export type AuditDetails = {
+  "login.accepted": { client_version: string; is_admin: boolean; new_ip: boolean };
+  /** `key_fingerprint` is the offered key. */
+  "login.refused":
+    { reason: "unknown_key" | "wrong_user" | "user_disabled"; since?: number } | TooManySources;
+  "login.burst": { by: "ip" | "username"; attempts: number };
+  "login.preauth_dropped":
+    { reason: "timeout" | "ip_limit" | "total_limit"; since?: number } | TooManySources;
+  "connection.closed": {
+    reason: "client" | "keepalive" | "disabled" | "key_removed" | "shutdown";
+    duration_ms: number;
+    /** Received from and sent to the client. */
+    bytes_in: number;
+    bytes_out: number;
+  };
+  /** `channel` is the SSH channel or request type; `host` and `port` only for a TCP forward. */
+  "tunnel.refused": { channel: string; host?: string; port?: number } | MergedDetail;
+  /** The actor is the creating admin; none for `gatekeeper invite` on the server host. */
+  "invite.created": { is_admin: boolean };
+  /** `key_fingerprint` is the joining key. */
+  "invite.used": { is_admin: boolean };
+  /** `is_admin` only when the code names an invite. */
+  "invite.refused":
+    | {
+        reason: "unknown" | "used" | "expired" | "rate_limited";
+        is_admin?: boolean;
+        since?: number;
+      }
+    | TooManySources;
+  /** `value` is the refused `Host` or `Origin`. */
+  "guard.blocked":
+    { reason: "host" | "origin" | "csrf"; value?: string; since?: number } | TooManySources;
+  "admin.denied": { method: string; path: string } | MergedDetail;
+  /**
+   * The changed fields. `old` is `null` for a creation, `new` for a deletion. An API key appears
+   * only as `api_key: "changed"` in `new`.
+   */
+  "admin.changed": {
+    object:
+      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting";
+    old: Record<string, unknown> | null;
+    new: Record<string, unknown> | null;
+  };
+  "access.refused":
+    | {
+        reason:
+          "unknown_model" | "not_allowed" | "outside_window" | "rate" | "streams" | "endpoint_busy";
+        since?: number;
+      }
+    | TooManySources;
+  /** How many entries retention removed, the times of the first and last, and the id of the last. */
+  "audit.purged": { entries: number; from: number; to: number; anchor: number };
+};
+
+export type AuditKind = keyof AuditDetails;
+
+/** A newer server may send kinds and `detail` keys this build does not know. */
+export type AuditEvent = {
+  id: number;
+  ts: number;
+  severity: Severity;
+  kind: string;
+  user_id: number | null;
+  username: string | null;
+  key_fingerprint: string | null;
+  conn_id: number | null;
+  ip: string | null;
+  target: string | null;
+  detail: Record<string, unknown>;
+  /** How many occurrences the entry stands for; repeated refusals are counted together. */
+  count: number;
+  hash: string;
+};
+
+/** Newest first. `next_before` is the `before` of the next older page. */
+export type AuditPage = { events: AuditEvent[]; next_before: number | null };
+
+// Settings: /admin/settings
+
+/** Days, 30 to 3650. */
+export type SettingsUpdate = { audit_retention_days: number; usage_retention_days: number };
+
+/**
+ * `*_next_purge` counts the entries the next daily purge removes with these periods. A `GET` with
+ * both periods as query parameters previews them without saving.
+ */
+export type Settings = SettingsUpdate & { audit_next_purge: number; usage_next_purge: number };
+
+// Access review: /admin/access-review, /admin/access-review.csv
+
+export type AccessKey = {
+  name: string;
+  fingerprint: string;
+  is_admin: boolean;
+  created_at: number;
+  last_used_at: number | null;
+  /** Unused for 90 days. */
+  stale: boolean;
+};
+
+/** One reachable model with the policy and block that grant it. `null` limits are unlimited. */
+export type AccessModel = {
+  public_name: string;
+  provider: string;
+  via: "user" | "group";
+  policy: string;
+  block_id: string;
+  rpm: number | null;
+  concurrency: number | null;
+  /** The allowed hours in words, such as `always` or `mon-fri 08:00-18:00 Europe/Berlin`. */
+  windows: string;
+  qos: Qos;
+};
+
+export type AccessUser = {
+  user_id: number;
+  username: string;
+  display_name: string;
+  enabled: boolean;
+  groups: string[];
+  last_login: number | null;
+  keys: AccessKey[];
+  models: AccessModel[];
+};
+
+export type AccessReview = { generated_at: number; users: AccessUser[] };

@@ -1,0 +1,283 @@
+/** Audit events in words. Every value of an event is data from outside: it stays plain text. */
+import type { AuditDetails, AuditEvent, AuditKind } from "@gatekeeper/shared/api";
+import { formatCount, formatDate } from "@gatekeeper/shared/format";
+import { formatMicroUsd } from "@gatekeeper/shared/money";
+
+/**
+ * Listed in this order, the most alarming first. `warning` names the warning entries of a kind
+ * whose other entries are routine.
+ */
+export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
+  "login.burst": { label: "Bursts of refused sign-ins" },
+  "login.refused": { label: "Refused sign-ins" },
+  "admin.denied": { label: "Admin routes tried with an everyday key" },
+  "admin.changed": {
+    label: "Admin changes",
+    warning: "Admin keys, API keys and retention changed",
+  },
+  "invite.refused": { label: "Refused invites" },
+  "invite.used": { label: "Invites used", warning: "Admin invites used" },
+  "invite.created": { label: "Invites created", warning: "Admin invites created" },
+  "login.accepted": { label: "Sign-ins", warning: "Sign-ins from a new address" },
+  "tunnel.refused": { label: "Refused tunnel targets" },
+  "guard.blocked": { label: "Blocked web requests" },
+  "access.refused": { label: "Refused model requests" },
+  "login.preauth_dropped": { label: "Dropped before sign-in" },
+  "connection.closed": { label: "Closed connections" },
+  "audit.purged": { label: "Audit log purges" },
+};
+
+const ORDER = Object.keys(KINDS);
+
+const isKnown = (kind: string): kind is AuditKind => Object.hasOwn(KINDS, kind);
+
+export type WarningGroup = { kind: string; label: string; count: number; latest: AuditEvent };
+
+/** `events` are warnings, newest first. `count` includes the repeats an entry stands for. */
+export function groupWarnings(events: AuditEvent[]): WarningGroup[] {
+  const groups = new Map<string, WarningGroup>();
+  for (const event of events) {
+    const group = groups.get(event.kind);
+    if (group) group.count += event.count;
+    else {
+      const names = isKnown(event.kind) ? KINDS[event.kind] : { label: event.kind };
+      groups.set(event.kind, {
+        kind: event.kind,
+        label: names.warning ?? names.label,
+        count: event.count,
+        latest: event,
+      });
+    }
+  }
+  const rank = ({ kind }: WarningGroup) => (isKnown(kind) ? ORDER.indexOf(kind) : ORDER.length);
+  return [...groups.values()].sort((a, b) => rank(a) - rank(b));
+}
+
+type Words<K extends AuditKind, Key extends keyof AuditDetails[K]> = Record<
+  Exclude<AuditDetails[K][Key] & string, "too_many_sources">,
+  string
+>;
+
+const REFUSED: Words<"login.refused", "reason"> = {
+  unknown_key: "the key is not registered",
+  wrong_user: "the key belongs to another user",
+  user_disabled: "the user is disabled",
+};
+
+const DROPPED: Words<"login.preauth_dropped", "reason"> = {
+  timeout: "it did not sign in in time",
+  ip_limit: "too many pending connections from this address",
+  total_limit: "too many pending connections",
+};
+
+const CLOSED: Words<"connection.closed", "reason"> = {
+  client: "closed by the client",
+  keepalive: "the client stopped answering",
+  disabled: "the user was disabled",
+  key_removed: "the key was removed or changed",
+  shutdown: "the server shut down",
+};
+
+const INVITE: Words<"invite.refused", "reason"> = {
+  unknown: "unknown code",
+  used: "already used",
+  expired: "expired",
+  rate_limited: "too many attempts",
+};
+
+const ACCESS: Words<"access.refused", "reason"> = {
+  unknown_model: "no such model",
+  not_allowed: "not allowed for this user",
+  outside_window: "outside the allowed hours",
+  rate: "requests per minute used up",
+  streams: "too many requests running",
+  endpoint_busy: "all endpoints busy",
+};
+
+const GUARD: Words<"guard.blocked", "reason"> = {
+  host: "wrong Host header",
+  origin: "wrong Origin header",
+  csrf: "no anti-forgery header",
+};
+
+/** How merged repeats of a refusal are counted, and the words for their reasons. */
+const MERGED: Partial<
+  Record<AuditKind, [one: string, many: string, reasons?: Record<string, string>]>
+> = {
+  "login.refused": ["refused sign-in", "refused sign-ins", REFUSED],
+  "login.preauth_dropped": [
+    "connection dropped before sign-in",
+    "connections dropped before sign-in",
+    DROPPED,
+  ],
+  "tunnel.refused": ["refused tunnel request", "refused tunnel requests"],
+  "invite.refused": ["refused invite", "refused invites", INVITE],
+  "guard.blocked": ["blocked web request", "blocked web requests", GUARD],
+  "admin.denied": ["refused admin request", "refused admin requests"],
+  "access.refused": ["refused model request", "refused model requests", ACCESS],
+};
+
+const clock = new Intl.DateTimeFormat("en-US", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+
+const OBJECTS: Words<"admin.changed", "object"> = {
+  user: "user",
+  key: "key",
+  group: "group",
+  provider: "provider",
+  endpoint: "endpoint",
+  model: "model",
+  price: "prices of",
+  policy: "policy",
+  setting: "settings",
+};
+
+const UNITS = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"];
+
+/** `?` for what is not a number or, taken as a time, is outside the range of dates. */
+const number = (value: unknown, format: (n: number) => string): string =>
+  typeof value === "number" && Math.abs(value) <= 8.64e15 ? format(value) : "?";
+
+function bytes(size: number): string {
+  let unit = 0;
+  for (; size >= 1000 && unit < UNITS.length - 1; unit++) size /= 1000;
+  return new Intl.NumberFormat("en-US", {
+    style: "unit",
+    unit: UNITS[unit],
+    maximumFractionDigits: 1,
+  }).format(size);
+}
+
+function duration(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/**
+ * As JSON escapes, the characters that could pass for the text around a value: the quotes of a
+ * sentence and invisible characters, such as those that reverse the reading direction.
+ */
+export const escapeText = (text: string): string =>
+  text.replace(/[“”\p{Cf}]/gu, (char) =>
+    char
+      .split("")
+      .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+      .join(""),
+  );
+
+/** A detail value as text; what is not a plain value is shown as JSON. */
+function show(value: unknown): string {
+  if (value === null || value === undefined) return "none";
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return escapeText(text.length > 60 ? `${text.slice(0, 60)}…` : text);
+}
+
+const quote = (value: unknown) => `“${show(value)}”`;
+
+/** The words for a known value, the value itself for one of a newer server. */
+const word = (words: Record<string, string>, value: unknown): string =>
+  typeof value === "string" && Object.hasOwn(words, value) ? words[value]! : show(value);
+
+function field(key: string, value: unknown): string {
+  if (typeof value === "string") return quote(value);
+  return key.startsWith("price_") && typeof value === "number"
+    ? `$${formatMicroUsd(value)}`
+    : show(value);
+}
+
+function changed({ target, detail }: AuditEvent, actor: string): string {
+  const before = detail.old as Record<string, unknown> | null | undefined;
+  const after = detail.new as Record<string, unknown> | null | undefined;
+  const object = [word(OBJECTS, detail.object), target === null ? "" : quote(target)]
+    .filter(Boolean)
+    .join(" ");
+  if (before === null) {
+    const admin = after?.is_admin === true ? "admin " : "";
+    return `${actor} created ${admin}${object}${after?.api_key ? " with an API key" : ""}`;
+  }
+  if (after === null) return `${actor} deleted ${object}`;
+  const fields = Object.keys({ ...before, ...after }).map((key) =>
+    key === "api_key"
+      ? "API key changed"
+      : `${key} ${field(key, before?.[key])} → ${field(key, after?.[key])}`,
+  );
+  return `${actor} changed ${object}${fields.length === 0 ? "" : `: ${fields.join(", ")}`}`;
+}
+
+/** An entry for repeats of a refusal: it names only the source, the reason and since when. */
+function merged({ kind, detail, count }: AuditEvent, source: string): string {
+  const [one, many, reasons = {}] = (isKnown(kind) ? MERGED[kind] : undefined) ?? [
+    `${quote(kind)} event`,
+    `${quote(kind)} events`,
+  ];
+  const since = detail.since === undefined ? "" : ` since ${number(detail.since, clock.format)}`;
+  const words = { ...reasons, too_many_sources: "too many sources to list each" };
+  const why = detail.reason === undefined ? "" : `: ${word(words, detail.reason)}`;
+  return `${formatCount(count)} more ${count === 1 ? one : many}${source}${since}${why}`;
+}
+
+export function sentence(event: AuditEvent): string {
+  const { kind, detail, target, username, user_id, ip, count } = event;
+  const who = username ?? (user_id === null ? null : `user #${user_id}`);
+  const by = who === null ? "" : ` by ${who}`;
+  const from = ip === null ? "" : ` from ${ip}`;
+  if (count > 1 || detail.since !== undefined) return merged(event, by + from);
+  if (!isKnown(kind)) {
+    const on = target === null ? "" : ` on ${quote(target)}`;
+    return `Unrecognised event ${quote(kind)}${by}${on}${from}`;
+  }
+  const admin = detail.is_admin === true ? "admin " : "";
+  switch (kind) {
+    case "login.accepted": {
+      const key = admin && " with an admin key";
+      const seen = detail.new_ip === true ? ", an address this key had not used in 90 days" : "";
+      return `${who} signed in${key}${from}${seen}`;
+    }
+    case "login.refused":
+      return `Refused a sign-in as ${quote(target)}${from}: ${word(REFUSED, detail.reason)}`;
+    case "login.burst": {
+      const source = detail.by === "username" ? `for ${quote(target)}` : `from ${ip}`;
+      return `${number(detail.attempts, formatCount)} refused sign-ins within 10 minutes ${source}`;
+    }
+    case "login.preauth_dropped":
+      return `Dropped a connection${from} before sign-in: ${word(DROPPED, detail.reason)}`;
+    case "connection.closed":
+      return `${who} disconnected${from} after ${number(detail.duration_ms, duration)} (${number(detail.bytes_in, bytes)} received, ${number(detail.bytes_out, bytes)} sent): ${word(CLOSED, detail.reason)}`;
+    case "tunnel.refused": {
+      const asked =
+        detail.host === undefined
+          ? `a ${quote(detail.channel)} channel`
+          : `a tunnel to “${show(detail.host)}:${show(detail.port)}”`;
+      return `Refused ${who ?? "a client"}${from} ${asked}`;
+    }
+    case "invite.created":
+      return who === null
+        ? `An ${admin}invite for ${quote(target)} was created on the server host`
+        : `${who} created an ${admin}invite for ${quote(target)}`;
+    case "invite.used":
+      return `An ${admin}invite for ${quote(target)} was used${from}`;
+    case "invite.refused": {
+      const invite = target === null ? "an invite" : `the ${admin}invite for ${quote(target)}`;
+      return `Refused ${invite}${from}: ${word(INVITE, detail.reason)}`;
+    }
+    case "guard.blocked": {
+      const value = detail.value === undefined ? "" : ` ${quote(detail.value)}`;
+      return `Blocked a request${by}${from}: ${word(GUARD, detail.reason)}${value}`;
+    }
+    case "admin.denied":
+      return `${who}${from} tried an admin route with an everyday key: “${show(detail.method)} ${show(detail.path)}”`;
+    case "admin.changed":
+      return changed(event, who ?? "The server host");
+    case "access.refused":
+      return `Refused ${who}${from} the model ${quote(target)}: ${word(ACCESS, detail.reason)}`;
+    case "audit.purged":
+      return `Retention removed ${number(detail.entries, formatCount)} audit entries, up to #${number(detail.anchor, String)}, dated ${number(detail.from, formatDate)} to ${number(detail.to, formatDate)}`;
+  }
+}
