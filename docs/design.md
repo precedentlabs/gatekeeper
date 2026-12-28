@@ -63,8 +63,8 @@ Fingerprints everywhere use `HashAlg::Sha512`. Keys are created with `PrivateKey
 
 **SSH server** (`crates/gatekeeper/src/ssh.rs`). Own accept loop calling `russh::server::start_stream`, whose future ends the session when dropped; not `run_stream`, which detaches, and not `Server::run_on_socket`, which has no pre-auth limits.
 
-- Pre-auth limits: 64 unauthenticated connections in total, 8 per IP, 20 s from accept to authenticated (including `start_stream`), then drop. A join-only connection counts as unauthenticated until it closes, with the same 20 s limit. `accept()` errors: log, sleep 100 ms, continue.
-- `server::Config`: `methods` = PublicKey only, `max_auth_attempts` 3, `max_channels` 256, `inactivity_timeout` None, `keepalive_interval` 30 s, `keepalive_max` 3, `nodelay` true, `server_id` `SSH-2.0-GateKeeper`.
+- Pre-auth limits: 64 unauthenticated connections in total, 8 per IP (IPv6: per /64), 20 s from accept to authenticated (including `start_stream`), then drop. A join-only connection counts as unauthenticated until it closes, with the same 20 s limit. `accept()` errors: log, sleep 100 ms, continue.
+- `server::Config`: `methods` = PublicKey only, `max_auth_attempts` 3, `max_channels` 256 (the server counts running channel tasks itself, because russh forgets a closed channel whose task still holds data; a join-only connection gets one), at most 16 connections per user, `inactivity_timeout` None, `keepalive_interval` 30 s, `keepalive_max` 3, `nodelay` true, `server_id` `SSH-2.0-GateKeeper`.
 - `auth_publickey_offered` and `auth_publickey`: look up the key by fingerprint; accept only if its owner is enabled and the owner's username equals the SSH username. SSH username `join` accepts any `ssh-mldsa87-p384` key but marks the connection as join-only.
 - `channel_open_direct_tcpip`: accept only `gatekeeper:80` (normal connection) or `join:80` (join-only connection). Everything else gets `ChannelOpenFailure::AdministrativelyProhibited`. The server never opens a TCP connection on a client's behalf. Session, X11, streamlocal and reverse-forward requests are rejected.
 - An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { user_id, username, key_id, key_fingerprint, is_admin_key, conn_id, ip }`. This is the only source of identity; no header is trusted.
@@ -321,9 +321,9 @@ GateKeeper is a door into company systems, so it records who came in, from where
 
 | Kind | Severity | Recorded besides time, user, key fingerprint, connection id and IP |
 |---|---|---|
-| `login.accepted` | info; warning if the key was never used from this IP in the last 90 days | client version, admin key or not, `new_ip` |
-| `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled |
-| `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP or for one username |
+| `login.accepted` | info; warning if the log has no login of this key from this IP in the last 90 days, or in the retention period if that is shorter | client version, admin key or not, `new_ip` |
+| `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled, too many connections |
+| `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP or for one username; an IP over the limit no longer counts toward usernames |
 | `login.preauth_dropped` | info | limit or timeout that dropped the connection |
 | `connection.closed` | info | reason (client, keepalive, disabled, key removed, shutdown), duration, bytes in and out |
 | `tunnel.refused` | warning | requested host, port or channel type |

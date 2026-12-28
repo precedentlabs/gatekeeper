@@ -586,12 +586,12 @@ impl Audit {                                                                    
 }
 ```
 
-`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
 
 | Kind | `detail` |
 |---|---|
 | `login.accepted` | `client_version`, `is_admin`, `new_ip` |
-| `login.refused` | `reason`: `unknown_key`, `wrong_user`, `user_disabled`; the offered key is in `key_fingerprint` |
+| `login.refused` | `reason`: `unknown_key`, `wrong_user`, `user_disabled`, `too_many_connections`; the offered key is in `key_fingerprint` |
 | `login.burst` | `by`: `ip`, `username`; `attempts` |
 | `login.preauth_dropped` | `reason`: `timeout`, `ip_limit`, `total_limit` |
 | `connection.closed` | `reason`: `client`, `keepalive`, `disabled`, `key_removed`, `shutdown`; `duration_ms`, `bytes_in`, `bytes_out` as seen by the server |
