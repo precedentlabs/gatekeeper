@@ -126,6 +126,8 @@ pub struct Invite { pub host: String, pub port: u16, pub fingerprint: Fingerprin
                     pub username: String, pub code: [u8; 32], pub is_admin: bool }   // no Debug
 impl Invite { pub fn encode(&self) -> String; pub fn decode(s: &str) -> Result<Self, InviteError>; }
 pub fn code_hash(code: &[u8; 32]) -> [u8; 48];
+pub fn is_valid_address(host: &str, port: u16) -> bool;                 // invite.rs; also for `public_address`
+pub mod private_file { pub fn create(..); pub fn read(path: &Path) -> io::Result<..>; } // read refuses a file others can access (Unix)
 ```
 
 ```rust
@@ -183,6 +185,7 @@ pub struct Block { pub id: Uuid, #[serde(flatten)] pub target: Target,
 pub enum Target { User { user_id: i64 }, Group { group_id: i64 },
                   Provider { provider_id: i64 }, Model { model_id: i64 } }
 pub struct Edge { pub from: Uuid, pub to: Uuid }
+/// All four limit keys are required in JSON; `null` means inherit.
 pub struct BlockSettings { pub rpm: Option<Limit>, pub concurrency: Option<Limit>,
     pub windows: Option<Windows>, pub qos: Option<Qos>, pub all_models: bool, pub counting: Counting }
 pub enum Limit { Unlimited, Max(NonZeroU32) }     // "unlimited" | n; 0 is rejected, no access means no path

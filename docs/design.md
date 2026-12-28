@@ -258,7 +258,7 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 
 - User: `GET /me`, `/me/models` (with effective limits and current use), `/me/usage?from&to&bucket=hour|day`, `/me/keys`.
 - Admin CRUD: `/admin/users`, `/users/{id}/keys` (including pasted public keys; only `ssh-mldsa87-p384` accepted, else 400 `unsupported_key_type`), `/users/{id}/invites`, `/groups`, `/providers`, `/endpoints` (+ `POST /{id}/test`, `POST /{id}/discover`), `/models`, `/policies`.
-- `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Block ids are client-generated UUIDs and stay stable, so running counters survive edits.
+- `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Deleting a user, group, provider or model removes its blocks and raises the version of the policies that had one. Block ids are client-generated UUIDs and stay stable, so running counters survive edits.
 - **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests starting from then on, without a restart; recorded costs never change.
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
