@@ -263,7 +263,7 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 - `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12).
-- `GET /admin/settings` and `PUT /admin/settings`: `{public_address, audit_retention_days, usage_retention_days}`. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
+- `GET /admin/settings` and `PUT /admin/settings`: `{public_address, audit_retention_days, usage_retention_days}`; `PUT` changes only the fields it is sent, in one transaction. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
 
 ### 8. Web UI
 
@@ -351,7 +351,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 - `crates/gk-proto/src/crypto.rs`, `preferred()`: the whole crypto requirement in one place.
 - `crates/gatekeeper/src/ssh.rs`: the trust boundary. Identity is created here and nowhere else.
 - `crates/gatekeeper/src/proxy/body.rs`: top-level re-serialisation prevents access-check bypass and keeps nested bytes intact.
-- `crates/gk-policy/src/lib.rs`, `admit`: nearest-wins limits, path choice.
+- `crates/gk-policy/src/compile.rs`, `Link::path`: nearest-wins limits; `admit.rs`: path choice.
 - russh reference: `examples/client_open_direct_tcpip.rs` for the client channel; `server::run_stream` and `ChannelOpenHandle::{accept, reject}` for the server.
 
 ## Verification

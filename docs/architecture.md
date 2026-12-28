@@ -301,8 +301,9 @@ type AuditEvent = { id: number; ts: number; severity: 'info'|'warning'; kind: st
                     key_fingerprint: string|null; conn_id: number|null; ip: string|null; target: string|null;
                     detail: Record<string, unknown>; count: number; hash: string }
 type AuditPage = { events: AuditEvent[]; next_before: number|null }
-type SettingsUpdate = { public_address: string|null; audit_retention_days: number; usage_retention_days: number }   // null: config file's address
-type Settings = SettingsUpdate & { config_public_address: string;
+type SettingsUpdate = Partial<{ public_address: string|null;                 // null: config file's address
+                    audit_retention_days: number; usage_retention_days: number }>    // absent: unchanged
+type Settings = Required<SettingsUpdate> & { config_public_address: string;
                     audit_next_purge: number; usage_next_purge: number }     // entries the next purge removes
 type AccessReview = { generated_at: number; users: { user_id: number; username: string; display_name: string; enabled: boolean;
                     groups: string[]; last_login: number|null;
