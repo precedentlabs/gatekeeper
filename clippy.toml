@@ -1,6 +1,38 @@
-# Locks are parking_lot (AGENTS.md, "concurrency"): no poisoning paths, faster uncontended.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 20
+excessive-nesting-threshold = 4
+
 disallowed-types = [
-    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex" },
-    { path = "std::sync::RwLock", reason = "use parking_lot::RwLock" },
+    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex: no poisoning paths, faster uncontended" },
+    { path = "std::sync::RwLock", reason = "use parking_lot::RwLock: no poisoning paths, faster uncontended" },
     { path = "std::sync::Condvar", reason = "use parking_lot::Condvar" },
+    { path = "std::collections::LinkedList", reason = "terrible cache locality; use VecDeque or Vec" },
+]
+
+# Added: enforce design and AGENTS.md rules that were prose.
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks a runtime thread; use tokio::time, and poll with a deadline in tests" },
+    { path = "russh::server::run_stream", reason = "detaches the session; use start_stream, which ends when dropped" },
+    { path = "russh::server::Server::run_on_socket", reason = "no pre-auth limits; use the accept loop in ssh/accept.rs" },
+    { path = "russh::server::Server::run_on_address", reason = "no pre-auth limits; use the accept loop in ssh/accept.rs" },
+]
+
+# Upstream duplicates only; re-check for a newer release before adding one.
+allowed-duplicate-crates = [
+    "getrandom",        # 0.2: ring, an optional backend of rustls-webpki that is not built
+    "lock_api",         # 0.4: parking_lot 0.12
+    "parking_lot",      # 0.12: moka
+    "parking_lot_core", # 0.9: parking_lot 0.12
+    "redox_syscall",    # 0.5: parking_lot_core 0.9
+    "syn",              # 2: rust-embed, russh (delegate, enum_dispatch, curve25519-dalek), windows-core, jni-sys
+    "tower-http",       # 0.6: reqwest
+    "untrusted",        # 0.7: aws-lc-rs; 0.9: rustls-webpki
+    "windows-link",     # 0.2: windows-sys 0.61, windows-core; 0.100: jni; 0.101: tokio, windows-sys 0.101
+    "windows-sys",      # 0.61: mio, socket2, tempfile, russh, winapi-util; 0.101: rustix, directories, rpassword, anstyle
 ]

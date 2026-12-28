@@ -1,0 +1,54 @@
+[package]
+name = "gatekeeper"
+description = "Self-hosted LLM gateway reached only through a post-quantum SSH tunnel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+aws-lc-rs.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+gk-client.workspace = true
+gk-policy.workspace = true
+gk-proto.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+indexmap.workspace = true
+jiff.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rpassword.workspace = true
+rusqlite.workspace = true
+russh.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
