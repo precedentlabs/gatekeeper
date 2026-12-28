@@ -119,7 +119,7 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 
 **Invite:** `gk1_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, u: username, c: 32 random bytes, a: is_admin}`. The server stores only SHA-384 of the code. Valid once, for 72 h.
 
-**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes all return 400 `invalid_invite`. Limit: 5 attempts per minute per IP, then 429.
+**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes, and codes for a disabled user, all return 400 `invalid_invite`; a disabled user's code stays unused. Limit: 5 attempts per minute per IP, then 429.
 
 **Admin is a property of a key.** For an admin invite the client requires a passphrase, stores the profile separately (default local port 8081) and never offers to remember that passphrase.
 

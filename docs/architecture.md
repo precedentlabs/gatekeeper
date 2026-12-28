@@ -84,7 +84,9 @@ None. The pinned seams below take its place.
 | `conns.rs` | Live-connection registry |
 | `router.rs` | Merges routers, applies the guard |
 | `guard.rs` | Host, Origin, CSRF |
-| `join.rs` | Join router, attempt limit |
+| `join.rs` | Join router |
+| `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts |
+| `server.rs` | `create`, `start`, `Running`: owns every task and the shutdown order |
 | `seal.rs` | `master.key`, API-key encryption |
 | `store/{users,keys,invites,groups,providers,models,policies,usage}.rs` | SQL only, functions over `&Connection` |
 | `catalog.rs` | In-memory models, endpoints, prices |
@@ -139,7 +141,7 @@ pub struct Identity { pub user_id: i64, pub username: Arc<str>, pub key_id: i64,
                       pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr }
 /// Extension on join-only connections; never an Identity.
 #[derive(Clone)]
-pub struct JoinPeer { pub key: Arc<PublicKey>, pub ip: IpAddr }
+pub struct JoinPeer { pub key: Arc<PublicKey>, pub key_fingerprint: Arc<str>, pub ip: IpAddr }   // JoinPeer::new(key, ip)
 
 pub struct Conns { /* AtomicU64, parking_lot::Mutex<HashMap<u64, Conn>> */ }
 impl Conns {
@@ -470,7 +472,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | G16 | Deleting a user could remove the last admin key | Same 409 `last_admin_key` |
 | G17 | OpenAI `type` values are not listed | 400/403/404/413 `invalid_request_error`, 429 `rate_limit_error`, 5xx `server_error` |
 | G18 | Codes missing for CSRF, not found, duplicate name, join limit, internal | `csrf_header_required`, `not_found`, `name_taken`, `join_rate_limited`, `internal_error` |
-| G19 | The step 2 test disables a user, but that API is step 7 | Test through the lib: `store::users::set_enabled` plus `conns.close_user` |
+| G19 | The step 2 test disables a user, but that API is step 7 | Test through the lib: `store::users::update` plus `conns.close_user` |
 | G20 | Client keepalive 15 s with `keepalive_max` 2 fails on the third tick, about 45 s (`R:client/mod.rs:1557-1558`) | Keep it. The manual "20 s offline" check may show an uninterrupted connection instead of a reconnect |
 | G21 | Desktop needs clipboard and browser opening, but only two plugins are listed | Add the official Tauri opener and clipboard-manager plugins |
 | G22 | Passphrase prompt has no crate | `rpassword`; read one stdin line when there is no terminal |
@@ -592,7 +594,7 @@ impl Audit {                                                                    
 | `tunnel.refused` | `channel`, `host?`, `port?` |
 | `invite.created` | `is_admin`; the actor is the creator, none for the command line |
 | `invite.used` | `is_admin`; the joining key is in `key_fingerprint` |
-| `invite.refused` | `reason`: `unknown`, `used`, `expired`, `rate_limited`; `is_admin?` |
+| `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?` |
 | `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
 | `admin.denied` | `method`, `path` |
 | `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"` |
