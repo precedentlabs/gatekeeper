@@ -1,4 +1,4 @@
-import type { Settings, SettingsUpdate } from "@gatekeeper/shared/api";
+import type { Settings } from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
@@ -9,7 +9,7 @@ import { formatCount } from "@gatekeeper/shared/format";
 import { useState } from "react";
 
 import { Loaded } from "../../../api/Loaded";
-import { previewSettings, useSaveSettings, useSettings } from "../../../api/settings";
+import { type Periods, previewSettings, useSaveSettings, useSettings } from "../../../api/settings";
 
 const MIN = 30;
 const MAX = 3650;
@@ -41,18 +41,18 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
   const [busy, setBusy] = useState(false);
   const save = useSaveSettings();
 
-  const next: SettingsUpdate = {
+  const next: Periods = {
     audit_retention_days: Number(input.audit_retention_days),
     usage_retention_days: Number(input.usage_retention_days),
   };
-  const ok = (days: keyof SettingsUpdate) =>
+  const ok = (days: keyof Periods) =>
     /^\d+$/.test(input[days]) && next[days] >= MIN && next[days] <= MAX;
   const valid = PERIODS.every(({ days }) => ok(days));
   const unchanged = PERIODS.every(({ days }) => next[days] === stored[days]);
   const shortened = PERIODS.filter(({ days }) => next[days] < stored[days]);
 
   // Awaited rather than a `mutate` callback: the refetch remounts this form before it would run.
-  async function apply({ audit_retention_days, usage_retention_days }: SettingsUpdate) {
+  async function apply({ audit_retention_days, usage_retention_days }: Periods) {
     // Both periods are sent, so one that was lengthened meanwhile would be shortened unasked.
     const current = await refetch();
     if (PERIODS.some(({ days }) => current[days] !== stored[days])) {

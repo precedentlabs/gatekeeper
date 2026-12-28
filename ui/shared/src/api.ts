@@ -289,7 +289,7 @@ export type AuditDetails = {
   /** `is_admin` only when the code names an invite. */
   "invite.refused":
     | {
-        reason: "unknown" | "used" | "expired" | "rate_limited";
+        reason: "unknown" | "used" | "expired" | "user_disabled" | "rate_limited";
         is_admin?: boolean;
         since?: number;
       }
@@ -344,14 +344,25 @@ export type AuditPage = { events: AuditEvent[]; next_before: number | null };
 
 // Settings: /admin/settings
 
-/** Days, 30 to 3650. */
-export type SettingsUpdate = { audit_retention_days: number; usage_retention_days: number };
+/**
+ * `public_address` is the `host:port` written into new invites, `null` for the config file's value.
+ * The periods are days, 30 to 3650. A `PUT` changes only the fields it is sent.
+ */
+export type SettingsUpdate = Partial<{
+  public_address: string | null;
+  audit_retention_days: number;
+  usage_retention_days: number;
+}>;
 
 /**
  * `*_next_purge` counts the entries the next daily purge removes with these periods. A `GET` with
  * both periods as query parameters previews them without saving.
  */
-export type Settings = SettingsUpdate & { audit_next_purge: number; usage_next_purge: number };
+export type Settings = Required<SettingsUpdate> & {
+  config_public_address: string;
+  audit_next_purge: number;
+  usage_next_purge: number;
+};
 
 // Access review: /admin/access-review, /admin/access-review.csv
 

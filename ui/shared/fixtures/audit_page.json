@@ -426,6 +426,24 @@
       },
       "count": 5210,
       "hash": "56c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac456c4aac4"
+    },
+    {
+      "id": 1027,
+      "ts": 1797544800000,
+      "severity": "warning",
+      "kind": "invite.refused",
+      "user_id": null,
+      "username": null,
+      "key_fingerprint": null,
+      "conn_id": null,
+      "ip": "10.20.0.40",
+      "target": "carol",
+      "detail": {
+        "reason": "user_disabled",
+        "is_admin": false
+      },
+      "count": 1,
+      "hash": "b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113b88d3113"
     }
   ],
   "next_before": null
