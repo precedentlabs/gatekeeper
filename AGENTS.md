@@ -132,6 +132,11 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 
 **Disallowed unless justified:** clone-heavy ownership; unneeded boxing; blocking calls in async handlers; coarse locks on hot paths; spawned tasks without a lifecycle; new error types where an existing variant fits; a primitive reimplemented where one exists; grab-bag `util`/`helpers`/`misc` modules; formatting-only rewrites of unrelated files.
 
+## Git
+
+- Branches are always merged with `git merge --no-ff`, never fast-forwarded or squashed on merge, so the history shows each unit of work as its own branch. Rebase the branch onto `main` first; the merge commit's subject names the unit (`Merge S02: UI foundation`).
+- One focused commit per unit of work, conventional subject (`feat:`, `fix:`, `docs:`, …).
+
 ## Tests
 
 All non-trivial code **must** have test coverage before committing. Tests assert **observable behaviour**, never wiring.
