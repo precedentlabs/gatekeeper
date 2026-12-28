@@ -239,7 +239,9 @@ On completion: update in-memory spend for every block on the path for day, week 
 
 ### 7. Management API
 
-JSON under `/gatekeeper/api`. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`.
+JSON under `/gatekeeper/api`; `ui/shared/src/api.ts` with its golden fixtures is the wire contract. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`.
+
+Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DELETE` returns 204. Keys live at `/admin/users/{id}/keys/{key_id}`. A username and the provider of an endpoint or model never change after creation. The server creates a policy's id, the client its block ids. `PUT /admin/prices` returns the whole list, an endpoint test `{reachable, status, duration_ms}`, a discovery the endpoint.
 
 - User: `GET /me`, `/me/models` (with effective limits and remaining amounts), `/me/usage?from&to&bucket=hour|day`, `/me/keys`.
 - Admin CRUD: `/admin/users`, `/users/{id}/keys` (including pasted public keys; only `ssh-mldsa87-p384` accepted, else 400 `unsupported_key_type`), `/users/{id}/invites`, `/groups`, `/providers`, `/endpoints` (+ `POST /{id}/test`, `POST /{id}/discover`), `/models`, `/policies`.

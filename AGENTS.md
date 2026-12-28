@@ -19,6 +19,7 @@ resolved details of the design.
 | Format check (gate) | `cargo fmt --all --check` |
 | Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --exclude gatekeeper-desktop --all-targets -- -D warnings` |
 | UI install and build (before any `gatekeeper` build) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
+| Web UI without a server (fixtures) | `VITE_FIXTURES=1 npm run dev --prefix ui` |
 | Tests (gate) | `cargo test --workspace --exclude gatekeeper-desktop` |
 | UI tests (gate) | `npm test --prefix ui` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
