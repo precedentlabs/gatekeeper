@@ -1,0 +1,434 @@
+// @vitest-environment jsdom
+import type { ApiErrorBody, Block, Policy, PolicyCreate } from "@gatekeeper/shared/api";
+import { golden } from "@gatekeeper/shared/fixtures";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
+import { createMemoryRouter } from "react-router";
+import { RouterProvider } from "react-router/dom";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+
+import { queryClient } from "../../api/query";
+import { Policies } from "./Policies";
+
+const [engineering, night] = golden.policies as [Policy, Policy];
+const [GROUP, ANTHROPIC, CLAUDE] = engineering.blocks.map(({ id }) => id) as [string, string, string];
+
+let stored: Policy[];
+/** The bodies of all PUT requests. */
+let puts: Policy[];
+let posts: PolicyCreate[];
+/** The paths of all DELETE requests. */
+let deletes: string[];
+/** Answers a PUT or POST instead of storing it. */
+let refuse: (() => ApiErrorBody["error"]) | undefined;
+/** Keeps a PUT or POST without an answer until it resolves. */
+let hold: Promise<void> | undefined;
+/** The list that cannot be read. */
+let failing: string | undefined;
+
+const invalid = (message: string, block_id: string): ApiErrorBody["error"] => ({
+  message,
+  type: "invalid_request_error",
+  param: null,
+  code: "invalid_policy",
+  block_id,
+});
+
+beforeEach(() => {
+  stored = structuredClone([engineering, night]);
+  puts = [];
+  posts = [];
+  deletes = [];
+  refuse = undefined;
+  hold = undefined;
+  failing = undefined;
+  // As on plain HTTP under a name that is not a loopback one: without `randomUUID`.
+  const { crypto } = globalThis;
+  vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+  // jsdom has no layout: nothing is measured, and Radix scrolls and captures the pointer.
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  Element.prototype.scrollIntoView = () => {};
+  Element.prototype.hasPointerCapture = () => false;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const path = url.replace("/gatekeeper/api/admin/", "");
+    if (init.method === "DELETE") {
+      deletes.push(path);
+      stored = stored.filter(({ id }) => path !== `policies/${id}`);
+      return new Response(null, { status: 204 });
+    }
+    if (init.method === "POST") {
+      const sent = JSON.parse(init.body as string) as PolicyCreate;
+      posts.push(sent);
+      await hold;
+      if (refuse) return Response.json({ error: refuse() }, { status: 400 });
+      const created = { ...sent, id: "created", version: 1 };
+      stored = [...stored, created];
+      return Response.json(created);
+    }
+    if (init.method === "PUT") {
+      const sent = JSON.parse(init.body as string) as Policy;
+      puts.push(sent);
+      await hold;
+      const current = stored.find(({ id }) => id === sent.id)!;
+      const error =
+        refuse?.() ??
+        (sent.version === current.version
+          ? undefined
+          : { ...invalid("The policy was changed", ""), code: "policy_changed" });
+      if (error) return Response.json({ error }, { status: 400 });
+      // Another order than the one sent, as from a table keyed by id, and positions a little off.
+      const blocks = sent.blocks.map((b) => ({ ...b, x: b.x + 1e-12 })).toReversed();
+      const answer = { ...sent, version: sent.version + 1, blocks };
+      stored = stored.map((policy) => (policy.id === sent.id ? answer : policy));
+      return Response.json(answer);
+    }
+    if (path === failing) return new Response("down", { status: 503 });
+    const lists: Record<string, unknown> = { ...golden, policies: stored };
+    return Response.json(lists[path]);
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  queryClient.clear();
+  vi.unstubAllGlobals();
+});
+
+function open(path = `/admin/policies/${engineering.id}`) {
+  const router = createMemoryRouter(
+    [
+      { path: "/", element: <p>Overview</p> },
+      { path: "/admin/policies/:id?", element: <Policies /> },
+    ],
+    { initialEntries: [path] },
+  );
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { router, user: userEvent.setup({ pointerEventsCheck: 0 }) };
+}
+
+const block = (id: string) => screen.getByTestId(`rf__node-${id}`);
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const panel = (name: string) => within(screen.getByRole("complementary", { name: `Settings of ${name}` }));
+
+async function choose(user: UserEvent, select: HTMLElement, option: string) {
+  select.focus();
+  await user.keyboard("{Enter}");
+  (await screen.findByRole("option", { name: option })).focus();
+  await user.keyboard("{Enter}");
+}
+
+async function openBlock(user: UserEvent, id: string) {
+  await screen.findByLabelText("Name");
+  block(id).focus();
+  await user.keyboard("{Enter}");
+}
+
+async function rename(user: UserEvent, name: string) {
+  const input = await screen.findByLabelText("Name");
+  await user.clear(input);
+  await user.type(input, name);
+}
+
+test("a block is added, linked, limited and unlinked with the keyboard alone", async () => {
+  const { user } = open();
+  await user.type(await screen.findByRole("combobox", { name: /^Search users/ }), "bob{Enter}");
+  const settings = panel("Bob Keller");
+  expect(settings.getByText(/Link it to a provider/)).toBeTruthy();
+
+  settings.getByRole("button", { name: "Add link" }).focus();
+  await user.keyboard("{Enter}");
+  (await screen.findByRole("menuitem", { name: "local" })).focus();
+  await user.keyboard("{Enter}");
+  expect(settings.queryByText(/Grants nothing/)).toBeNull();
+
+  await choose(user, settings.getByRole("combobox", { name: "Requests per minute" }), "Value");
+  const value = settings.getByRole("spinbutton", { name: "Requests per minute, value" });
+  await user.clear(value);
+  await user.type(value, "0");
+  expect(settings.getByRole("alert").textContent).toMatch(/whole number from 1/);
+  await user.clear(value);
+  await user.type(value, "10");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  const bob = puts[0]!.blocks.find((b) => b.kind === "user" && b.user_id === 2)!;
+  expect(bob.settings.rpm).toBe(10);
+  const local = engineering.blocks[3]!.id;
+  expect(puts[0]!.edges).toEqual([...engineering.edges, { from: bob.id, to: local }]);
+  await waitFor(() => expect(screen.queryByText("unsaved changes")).toBeNull());
+
+  await user.click(settings.getByRole("button", { name: "Remove link to local" }));
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(2));
+  expect(puts[1]).toMatchObject({ version: 4, edges: engineering.edges });
+});
+
+test("a model dragged onto the canvas is added and linked to its provider", async () => {
+  const { user } = open();
+  const data = new Map<string, string>();
+  const dataTransfer = {
+    setData: (type: string, value: string) => data.set(type, value),
+    getData: (type: string) => data.get(type) ?? "",
+  };
+  const { public_name, id: model_id } = golden.models[2]!;
+  fireEvent.dragStart(await screen.findByRole("option", { name: public_name }), { dataTransfer });
+  fireEvent.drop(screen.getByTestId("rf__wrapper"), { dataTransfer });
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  const added = puts[0]!.blocks.at(-1)!;
+  expect(added).toMatchObject({ kind: "model", model_id });
+  const local = engineering.blocks[3]!.id;
+  expect(puts[0]!.edges).toEqual([...engineering.edges, { from: local, to: added.id }]);
+});
+
+test("the timezone and the settings of groups and providers are saved", async () => {
+  const { user } = open();
+  await openBlock(user, GROUP);
+  const group = panel("engineering");
+  await choose(user, group.getByRole("combobox", { name: "Count limits" }), "Shared by the group");
+  await choose(user, group.getByRole("combobox", { name: "QoS class" }), "Low");
+  await openBlock(user, ANTHROPIC);
+  await user.click(panel("anthropic").getByRole("switch", { name: /^All models/ }));
+  await choose(user, screen.getByRole("combobox", { name: /^Timezone/ }), "Asia/Tokyo");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  const [first, second, ...others] = engineering.blocks as [Block, Block, ...Block[]];
+  expect(puts[0]).toEqual({
+    ...engineering,
+    timezone: "Asia/Tokyo",
+    blocks: [
+      { ...first, settings: { ...first.settings, counting: "shared", qos: "low" } },
+      { ...second, settings: { ...second.settings, all_models: true } },
+      ...others,
+    ],
+  });
+});
+
+test.each(["2.5", "5000000000"])("the refused limit %s leaves the one before it", async (text) => {
+  const { user } = open();
+  await rename(user, "Mine");
+  await openBlock(user, GROUP);
+  const settings = panel("engineering");
+  const value = settings.getByRole("spinbutton", { name: "Requests per minute, value" });
+  await user.clear(value);
+  await user.type(value, text);
+  expect(settings.getByRole("alert").textContent).toBe(
+    "Enter a whole number from 1 to 4,294,967,295.",
+  );
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  expect(puts[0]!.blocks).toEqual(engineering.blocks);
+});
+
+test("Delete removes the selected block, but not from its settings, a list or a dialog", async () => {
+  const { user } = open();
+  await rename(user, "Mine");
+  await openBlock(user, ANTHROPIC);
+  panel("anthropic").getByRole("combobox", { name: "QoS class" }).focus();
+  await user.keyboard("{Delete}");
+  expect(block(ANTHROPIC)).toBeTruthy();
+
+  screen.getByRole("combobox", { name: /^Timezone/ }).focus();
+  await user.keyboard("{Enter}");
+  await screen.findByRole("listbox");
+  await user.keyboard("eur{Backspace}");
+  expect(block(ANTHROPIC)).toBeTruthy();
+  await user.keyboard("{Escape}");
+
+  await user.click(button("Discard"));
+  await screen.findByRole("alertdialog");
+  await user.keyboard("{Backspace}");
+  expect(block(ANTHROPIC)).toBeTruthy();
+  await user.click(button("Cancel"));
+
+  block(ANTHROPIC).focus();
+  await user.keyboard("{Delete}");
+  await waitFor(() => expect(screen.queryByTestId(`rf__node-${ANTHROPIC}`)).toBeNull());
+  expect(block(CLAUDE).textContent).toContain("grants nothing");
+});
+
+test("a refused policy names the block until the next edit and keeps the edits", async () => {
+  const { user } = open();
+  await rename(user, "Developers");
+  refuse = () => invalid("a model can be linked only to its own provider", CLAUDE);
+  await user.click(button("Save"));
+  expect((await screen.findByRole("alert")).textContent).toContain("its own provider");
+  expect(block(CLAUDE).textContent).toContain("refused by the server");
+  expect(block(GROUP).textContent).not.toContain("refused");
+  panel("claude-sonnet-4-5");
+  await rename(user, "Engineers");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(block(CLAUDE).textContent).not.toContain("refused");
+});
+
+test.each([
+  ["Overwrite", "Mine", { name: "Mine", version: 9, sort: 5 }],
+  ["Reload", "Theirs", undefined],
+  ["Keep editing", "Mine", undefined],
+])("someone else saved first: %s", async (choice, name, sent) => {
+  const { user } = open();
+  await rename(user, "Mine");
+  stored = [{ ...engineering, name: "Theirs", version: 9, sort: 5 }, night];
+  await user.click(button("Save"));
+  await user.click(await screen.findByRole("button", { name: choice }));
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  await screen.findByRole("heading", { level: 1, name });
+  await waitFor(() => expect(puts).toHaveLength(sent ? 2 : 1));
+  if (sent) expect(puts[1]).toMatchObject(sent);
+  const isDirty = choice === "Keep editing";
+  await waitFor(() => expect(screen.queryByText("unsaved changes") !== null).toBe(isDirty));
+});
+
+test("Save keeps the focus while it runs, runs once, and gets it back from the question", async () => {
+  const { user } = open();
+  await rename(user, "Mine");
+  stored = [{ ...engineering, version: 9 }, night];
+  const { promise, resolve } = Promise.withResolvers<void>();
+  hold = promise;
+  const save = button("Save");
+  save.focus();
+  await user.keyboard("{Enter}{Enter}");
+  // A browser takes the focus from a disabled button; jsdom does not.
+  expect(save).toMatchObject({ disabled: false, ariaDisabled: "true" });
+  expect(puts).toHaveLength(1);
+  resolve();
+  (await screen.findByRole("button", { name: "Keep editing" })).focus();
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(document.activeElement).toBe(save));
+  expect(save.ariaDisabled).toBe("false");
+});
+
+test.each([
+  ["policies", "list"],
+  ["policies", "editor"],
+  ["models", "editor"],
+])("a failed refresh of the %s shows above the %s, which keeps its edits", async (list, page) => {
+  const isList = page === "list";
+  const { user } = open(isList ? "/admin/policies" : undefined);
+  await screen.findByRole("heading", { level: 1, name: isList ? "Policies" : "Engineering" });
+  if (!isList) await rename(user, "Mine");
+  failing = list;
+  await queryClient.invalidateQueries();
+  expect((await screen.findByRole("alert")).textContent).toContain("is not current");
+  failing = undefined;
+  await user.click(button("Try again"));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  await screen.findByRole("heading", { level: 1, name: isList ? "Policies" : "Mine" });
+});
+
+test("a newer version replaces the shown one only while there are no edits", async () => {
+  const { user } = open();
+  await screen.findByRole("heading", { name: "Engineering" });
+  stored = [{ ...engineering, name: "Second", version: 4 }, night];
+  await queryClient.invalidateQueries();
+  await screen.findByRole("heading", { name: "Second" });
+  await rename(user, "Mine");
+  stored = [{ ...engineering, name: "Third", version: 5 }, night];
+  await queryClient.invalidateQueries();
+  await user.click(button("Save"));
+  await screen.findByText("Someone else changed this policy");
+  expect(puts).toMatchObject([{ name: "Mine", version: 4 }]);
+});
+
+test("Discard goes back to the saved policy", async () => {
+  const { user } = open();
+  await rename(user, "Mine");
+  await user.click(button("Discard"));
+  await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+  await screen.findByRole("heading", { level: 1, name: "Engineering" });
+  expect(screen.queryByText("unsaved changes")).toBeNull();
+  expect(puts).toEqual([]);
+});
+
+test("leaving asks only when edits would be lost", async () => {
+  const { router, user } = open();
+  /** Whether the browser may close or reload the page without a question. */
+  const unload = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  await rename(user, "Mine");
+  expect(unload()).toBe(false);
+  await router.navigate("/");
+  await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Mine");
+  await rename(user, "Engineering");
+  expect(unload()).toBe(true);
+  await router.navigate("/");
+  expect(await screen.findByText("Overview")).toBeTruthy();
+});
+
+test("leaving anyway drops the edits", async () => {
+  const { router, user } = open();
+  await rename(user, "Mine");
+  await router.navigate("/");
+  await user.click(await screen.findByRole("button", { name: "Leave" }));
+  expect(await screen.findByText("Overview")).toBeTruthy();
+  expect(puts).toEqual([]);
+});
+
+test("a new policy comes last and opens; a refused one keeps the form", async () => {
+  stored = [engineering, { ...night, sort: 5 }];
+  const { user } = open("/admin/policies");
+  await user.click(await screen.findByRole("button", { name: "New policy" }));
+  await user.type(screen.getByLabelText("Name"), " Weekend ");
+  await choose(user, screen.getByRole("combobox", { name: "Timezone" }), "Asia/Tokyo");
+  refuse = () => ({ ...invalid("The name is taken.", ""), code: "name_taken" });
+  await user.click(button("Create policy"));
+  expect((await screen.findByRole("alert")).textContent).toBe("The name is taken.");
+
+  refuse = undefined;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  hold = promise;
+  await user.click(button("Create policy"));
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("dialog", { name: "New policy" })).toBeTruthy();
+  resolve();
+  await screen.findByRole("heading", { level: 1, name: "Weekend" });
+  await screen.findByRole("region", { name: "Policy editor" });
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toEqual({
+    name: "Weekend",
+    timezone: "Asia/Tokyo",
+    enabled: true,
+    sort: 6,
+    blocks: [],
+    edges: [],
+  });
+});
+
+test("a policy is deleted only after a confirmation", async () => {
+  const { user } = open("/admin/policies");
+  await user.click(await screen.findByRole("button", { name: "Delete Night batch" }));
+  await user.click(await screen.findByRole("button", { name: "Cancel" }));
+  expect(deletes).toEqual([]);
+  await user.click(button("Delete Night batch"));
+  await user.click(await screen.findByRole("button", { name: "Delete policy" }));
+  await waitFor(() => expect(screen.queryByText("Night batch")).toBeNull());
+  expect(deletes).toEqual([`policies/${night.id}`]);
+});
+
+test("moving a policy numbers all of them, enabling changes one", async () => {
+  // Equal numbers can come from two admins who created a policy at the same time.
+  const third = { ...night, id: "third", name: "Weekend", sort: 1 };
+  stored = [night, third, engineering];
+  const { user } = open("/admin/policies");
+  const names = () => screen.getAllByRole("link").map((link) => link.textContent);
+  await screen.findByText("Engineering");
+  expect(names()).toEqual(["Engineering", "Night batch", "Weekend"]);
+  await user.click(button("Move Weekend up"));
+  await waitFor(() => expect(names()).toEqual(["Engineering", "Weekend", "Night batch"]));
+  expect(puts.map(({ id, sort }) => [id, sort])).toEqual([[night.id, 2]]);
+
+  await user.click(screen.getByRole("switch", { name: "Night batch enabled" }));
+  await waitFor(() => expect(puts).toHaveLength(2));
+  expect(puts[1]).toMatchObject({ id: night.id, enabled: false, sort: 2, edges: night.edges });
+});
