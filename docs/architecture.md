@@ -44,6 +44,7 @@ None. The pinned seams below take its place.
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
+| `join.rs` | Body and answer of `POST /join` |
 | `private_file.rs` | Create a file with mode 0600 on Unix. Used by the server and the client |
 | `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
 
