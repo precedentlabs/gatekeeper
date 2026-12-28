@@ -2,7 +2,7 @@
 
 ## Context
 
-Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper replaces them: a user's SSH key is their identity, and after connecting they get `http://127.0.0.1:8080/v1` locally with no token. Admins register providers (OpenAI, Anthropic, vLLM, SGLang, llama.cpp) and decide, in a visual flow editor, which user may use which **model**, when, how fast and for how much money. Target: one self-hosted server, about 50 users, source-available, no SSO.
+Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper replaces them: a user's SSH key is their identity, and after connecting they get `http://127.0.0.1:8080/v1` locally with no token. Admins register providers (OpenAI, Anthropic, vLLM, SGLang, llama.cpp) and decide, in a visual flow editor, which user may use which **model**, when, how fast and with what priority. It is an access gateway: it reports cost but never limits it; a cost limit belongs to a system behind it. Target: one self-hosted server, about 50 users, source-available, no SSO.
 
 **Prior art (researched 2026-12-28):** no project combines SSH-key identity with per-model access control in one binary. Closest: Tailscale Aperture (needs a tailnet), Octelium (needs Kubernetes, own WireGuard/QUIC client). LiteLLM and many Rust gateways still issue bearer keys. The new part is the tunnel identity and the policy editor, so the proxy itself stays a thin pass-through with no format translation.
 
@@ -84,16 +84,15 @@ user_key(id, user_id CASCADE, name, public_key, fingerprint UNIQUE, is_admin, cr
 invite(id, user_id CASCADE, code_hash UNIQUE, is_admin, expires_at, used_at)
 grp(id, name UNIQUE);  grp_member(group_id CASCADE, user_id CASCADE, PK both)
 provider(id, name UNIQUE)
-endpoint(id, provider_id CASCADE, name, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, enabled)
+endpoint(id, provider_id CASCADE, name, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, max_running NULL, enabled)
 discovered_model(endpoint_id CASCADE, upstream_name, last_seen, PK both)
 model(id, provider_id CASCADE, public_name UNIQUE, display_name, description, published)
 model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, price_in, price_cache_read, price_cache_write, price_out, PK(model_id, endpoint_id))
 policy(id TEXT, name UNIQUE, timezone, enabled, sort, version)
 policy_block(id TEXT, policy_id CASCADE, kind, user_id/group_id/provider_id/model_id NULL CASCADE, settings JSON, x, y)
 policy_edge(policy_id CASCADE, from_block CASCADE, to_block CASCADE, PK(from_block, to_block))
-spend(block_id, scope, period, period_start, nusd, PK(first four)) WITHOUT ROWID
 usage(id, ts, user_id, username, key_id, model_id, model_name, endpoint_id, endpoint_name, api, status, error_code,
-      duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated)   -- no foreign keys; indexes on (ts) and (user_id, ts)
+      queued_ms, duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated)   -- no foreign keys; indexes on (ts) and (user_id, ts)
 ```
 
 Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
@@ -152,7 +151,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 **Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. Default `public_name` is the upstream name, or `<provider>/<name>` if that is taken.
 
-`GET /v1/models` lists published models the user has any policy path to, regardless of current time window or spent budget: `{object:"list", data:[{id, object:"model", created, owned_by: provider, display_name, description}]}`. This satisfies both OpenAI clients and Claude Code discovery.
+`GET /v1/models` lists published models the user has any policy path to, regardless of the current time window: `{object:"list", data:[{id, object:"model", created, owned_by: provider, display_name, description}]}`. This satisfies both OpenAI clients and Claude Code discovery.
 
 **Errors.** OpenAI shape `{"error":{"message","type","param":null,"code"}}`, or on `/v1/messages*` Anthropic shape `{"type":"error","error":{"type","message"}}`.
 
@@ -162,7 +161,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 | Outside time window; message names the next opening | 403 | `outside_time_window` | `permission_error` |
 | Requests per minute | 429 + `retry-after` | `rate_limit_exceeded` | `rate_limit_error` |
 | Too many running | 429 + `retry-after: 2` | `concurrency_limit_exceeded` | `rate_limit_error` |
-| USD limit; `retry-after` = seconds to period end, `x-should-retry: false` | 429 | `budget_exceeded` | `rate_limit_error` |
+| Endpoints full and no slot within the queue time, or the queue is full | 429 + `retry-after: 5` | `endpoint_busy` | `rate_limit_error` |
 | No endpoint of the model speaks this API | 400 | `unsupported_api` | `invalid_request_error` |
 | All endpoints down | 503 + `retry-after: 10` | `no_endpoint_available` | `api_error` |
 | Bad JSON or missing `model` / body too large | 400 / 413 | `invalid_request` / `request_too_large` | `invalid_request_error` / `request_too_large` |
@@ -189,6 +188,15 @@ Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_
 - Any other status passes through.
 - After 3 consecutive connect or 502/503/504 failures an endpoint is unhealthy for 30 s, then one trial request is allowed.
 
+**Capacity and QoS queue.** An endpoint may have `max_running`, the number of requests it serves at once (`null` = unlimited); it suits vLLM, SGLang and llama.cpp servers. A full endpoint is not unhealthy:
+
+- A pinned session waits for its own endpoint, because moving would lose its cache. Any other request takes a free endpoint of the priority number chosen above, and waits when all of them are full. It never spills over to a higher priority number just because the lower one is busy.
+- Waiting requests are served by QoS class, `high` before `normal` before `low`, and in order of arrival within a class. A freed slot goes straight to the first waiting request that can use that endpoint.
+- A request waits at most 30 s in total, also across failover, and at most 256 requests wait per provider; beyond either limit it gets `endpoint_busy`. A client that disconnects leaves the queue.
+- A waiting request already holds its policy permit, so it counts as running for its user and one user cannot fill the queue.
+- When an unpinned request tries another endpoint after a 429 or 529, it does not wait: with no free endpoint it gets the upstream answer.
+- `count_tokens` neither takes a slot nor waits.
+
 ### 5. Policy engine (`gk-policy`)
 
 A policy is a graph: **subject** (user or group) -> **provider** -> **model**. Block settings:
@@ -197,7 +205,7 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
 { "rpm": null | "unlimited" | 60,              // null = inherit
   "concurrency": null | "unlimited" | 4,
   "windows": null | "any" | [{ "days": ["mon","fri"], "from": "08:00", "to": "18:00" }],
-  "usd": { "day": null, "week": null, "month": 20000000 },   // micro-USD
+  "qos": null | "high" | "normal" | "low",      // null = inherit; "normal" if nothing sets it
   "all_models": false,                          // provider blocks only
   "counting": "per_member" }                    // group blocks only; or "shared"
 ```
@@ -208,17 +216,16 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
 
 **Limits on a path**
 
-- `rpm`, `concurrency`, `windows`: the value nearest the model wins. If nothing sets it, unlimited.
-- `usd`: every limit on the path applies, and spending counts toward every block on the path.
+- `rpm`, `concurrency`, `windows`, `qos`: the value nearest the model wins. If nothing sets it, unlimited, or `normal` for `qos`.
 - A counter belongs to the block that set the value and is shared by everything below it that does not override it. Its scope is `user:<id>`, or `group:<id>` when the path enters through a group with `counting: "shared"`.
 
 **Several paths for one user and model:** a path from the user's own block replaces all group paths, so an individual setting can tighten or loosen a group's. Otherwise group paths are tried in order of policy `sort`, then block id, and the first one that admits is used and charged. If all refuse, return the refusal with the shortest wait.
 
-**Time windows** use the policy's IANA timezone (default: server `timezone`). `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off. USD periods are calendar day, week (from Monday) and month in the same timezone.
+**Time windows** use the policy's IANA timezone (default: server `timezone`). `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off.
 
-API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, USD, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
+API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
 
-`/v1/messages/count_tokens` needs access and an open window, but consumes no RPM, concurrency or USD.
+`/v1/messages/count_tokens` needs access and an open window, but consumes no RPM or concurrency.
 
 ### 6. Usage and cost
 
@@ -231,11 +238,11 @@ Normalise usage to `{input_uncached, cache_read, cache_write, output}`:
 | messages | `message_start.message.usage`, overwritten by the latest `message_delta.usage`; `input_tokens` already excludes cache |
 | embeddings, rerank | `usage.prompt_tokens`, else `usage.total_tokens` |
 
-`cost_nusd = ceil(sum(tokens * price) / 1000)`, using the serving endpoint's prices at the time the request completes; a missing price counts as 0 and the model is reported as unpriced (step 7), because USD limits cannot see its cost. The SSE parser buffers at most 1 MiB per event and skips larger ones.
+`cost_nusd = ceil(sum(tokens * price) / 1000)`, using the serving endpoint's prices from when the request was admitted; a missing price counts as 0 and the model is reported as unpriced (step 7), because its reported cost is incomplete. Cost is for reports only. The SSE parser buffers at most 1 MiB per event and skips larger ones.
 
-If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`. Otherwise users could dodge USD limits by aborting just before the end.
+If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`, so reports do not miss aborted requests.
 
-On completion: update in-memory spend for every block on the path for day, week and month, **whether or not a limit is set**, so a limit added later sees past spending. Then the writer stores the `usage` row and `spend` upserts in one transaction. Startup loads current-period `spend` rows. A USD limit can be overshot by requests already running; this is accepted.
+On completion the writer stores one `usage` row.
 
 ### 7. Management API
 
@@ -243,10 +250,10 @@ JSON under `/gatekeeper/api`; `ui/shared/src/api.ts` with its golden fixtures is
 
 Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DELETE` returns 204. Keys live at `/admin/users/{id}/keys/{key_id}`. A username and the provider of an endpoint or model never change after creation. The server creates a policy's id, the client its block ids. `PUT /admin/prices` returns the whole list, an endpoint test `{reachable, status, duration_ms}`, a discovery the endpoint.
 
-- User: `GET /me`, `/me/models` (with effective limits and remaining amounts), `/me/usage?from&to&bucket=hour|day`, `/me/keys`.
+- User: `GET /me`, `/me/models` (with effective limits and current use), `/me/usage?from&to&bucket=hour|day`, `/me/keys`.
 - Admin CRUD: `/admin/users`, `/users/{id}/keys` (including pasted public keys; only `ssh-mldsa87-p384` accepted, else 400 `unsupported_key_type`), `/users/{id}/invites`, `/groups`, `/providers`, `/endpoints` (+ `POST /{id}/test`, `POST /{id}/discover`), `/models`, `/policies`.
-- `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Block ids are client-generated UUIDs and stay stable, so spend history survives edits.
-- **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests completing from then on, without a restart; recorded costs and spend never change.
+- `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Block ids are client-generated UUIDs and stay stable, so running counters survive edits.
+- **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests starting from then on, without a restart; recorded costs never change.
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 
@@ -255,10 +262,10 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, recharts, at the versions from step 1. Exact versions in `package.json`, committed lockfile, install with `npm ci --ignore-scripts`. Built with base `/gatekeeper/`, embedded by rust-embed; `gatekeeper/build.rs` fails with a clear message if `ui/web/dist` is missing (added together with the embedding, so server steps build without the UI). CSP `default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`. `/` redirects to `/gatekeeper/`. `/gatekeeper/admin*` returns a 403 page explaining the admin profile when the key is not an admin key. Light and dark follow the system.
 
 - **Visual language**, as CSS variables in `ui/shared` with a dark and a light set: flat tonal layers and 1px hairlines, no shadows or gradients; system font stack, 13px body, nothing below 11px; 32px controls, 6px control and 10px card corners; one blue accent for selection, primary action and the main series; amber, red and green only for state; fixed colours for input, output, cache read and cache write; tabular figures, numeric columns right-aligned, units muted. Motion is state feedback only and stops under `prefers-reduced-motion`. No web fonts or external assets.
-- **User pages:** Overview (own requests, tokens, USD over time), Models (allowed models, limits, remaining), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
+- **User pages:** Overview (own requests, tokens, cost over time), Models (allowed models, limits, current use, QoS class), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
 - **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored.
-- **Admin pages:** Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints, health, discovered models, publish), Prices, Policies, Usage.
-- **Prices page:** one table over all published models and their endpoints, filter by provider and text, four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an amber "unpriced" tag here, on Providers and on its policy block when a USD limit applies to it, saying that the limit cannot count it.
+- **Admin pages:** Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage.
+- **Prices page:** one table over all published models and their endpoints, filter by provider and text, four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its reported cost is incomplete.
 
 ### 9. Visual policy editor
 
@@ -267,7 +274,7 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - One canvas per policy, flowing left to right: subjects, providers, models. Toolbar: policy name, timezone, enabled, Tidy (dagre layout), Save, Discard.
 - Left palette with search: Users, Groups, Providers, each provider expanding to its published models. Drag an item onto the canvas to create a block. Items already used where only one is allowed are greyed out. Dropping a model links it automatically when exactly one block of its provider is on the canvas.
 - Connections are checked while dragging with `isValidConnection`, using the graph rules from step 5.
-- Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, time windows and USD. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
+- Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, time windows and QoS class. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; QoS is Inherit / High / Normal / Low; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
 - Blocks without a complete path show a warning state and "grants nothing".
 - Edits stay local until Save. Leaving with unsaved changes asks first. A 409 offers Reload or Overwrite. Server validation errors highlight the named block.
 
@@ -293,21 +300,21 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Quick start:** server (`init`, `serve`), admin (join, add provider, publish model, draw policy), user (paste invite, connect). Each block copy-ready and executed as written before commit.
 - **Use it with:** Codex, Claude Code and OpenAI SDK snippets, the same text as the Connect page.
 - **Reference:** supported providers and APIs, configuration table, CLI table, crypto profile table.
-- **Honest limits:** stock OpenSSH cannot connect and why, local programs share the user's access, costs are estimates, no FIPS validation.
+- **Honest limits:** stock OpenSSH cannot connect and why, local programs share the user's access, costs are estimates and never limited, no FIPS validation.
 - **Development:** build prerequisites and gate commands link to `AGENTS.md`; design links to `docs/design.md`.
 
 Screenshots come from the Playwright run (`ui/e2e`) with seeded demo data, so they can be regenerated. No emoji headings, no invented numbers, no badge for a service that does not exist yet.
 
 ## Architecture and resolved details
 
-`docs/architecture.md` is binding for module layout (section 1), shared seams (2), request lifecycle and guard ownership (3), hot files (4), and the resolutions B1-B8, G1-G27 (6) and P1-P8 (7) for points this document leaves open. Section 7 supersedes earlier sections where they differ on prices.
+`docs/architecture.md` is binding for module layout (section 1), shared seams (2), request lifecycle and guard ownership (3), hot files (4), and the resolutions B1-B8, G1-G27 (6) and P1-P8 (7) for points this document leaves open. Section 7 supersedes earlier sections where they differ on prices and QoS.
 
 ## Critical files & anchors
 
 - `crates/gk-proto/src/crypto.rs`, `preferred()`: the whole crypto requirement in one place.
 - `crates/gatekeeper/src/ssh.rs`: the trust boundary. Identity is created here and nowhere else.
 - `crates/gatekeeper/src/proxy/body.rs`: top-level re-serialisation prevents access-check bypass and keeps nested bytes intact.
-- `crates/gk-policy/src/lib.rs`, `admit`: nearest-wins limits, stacking USD, path choice.
+- `crates/gk-policy/src/lib.rs`, `admit`: nearest-wins limits, path choice.
 - russh reference: `examples/client_open_direct_tcpip.rs` for the client channel; `server::run_stream` and `ChannelOpenHandle::{accept, reject}` for the server.
 
 ## Verification
@@ -336,7 +343,8 @@ cargo build -p gatekeeper-desktop
 | 3 | Bob sends Alice's `previous_response_id` | 400 `previous_response_not_found` |
 | 4 | 20 turns with one session header, two endpoints | All reach one endpoint; after it is stopped all move to the other and stay when it returns |
 | 5 | User 60 rpm, model block 10 rpm: 11 calls to that model, then 1 to another | 11th gets 429; the other model returns 200 |
-| 5 | Provider 100 USD, model 20 USD, 20 USD spent on the model | Model: `budget_exceeded`; provider block shows 20 of 100 used |
+| 4 | Endpoint with `max_running` 1 is busy; a `low`, then a `high` request arrive | When the slot frees, `high` is served first, then `low` |
+| 4 | Endpoint stays busy for 30 s | Waiting request gets 429 `endpoint_busy` |
 | 5 | Window Mon 22:00-06:00, clock Tue 05:59, then 06:00 | Admitted, then 403 `outside_time_window` |
 | 5 | Shared group limit of 2 running, two members with one each, third request | 429 `concurrency_limit_exceeded` |
 | 6 | Client aborts a stream halfway | Upstream connection closes; row has `estimated = 1` and cost above 0 |

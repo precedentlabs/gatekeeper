@@ -2,7 +2,8 @@
 
 Coding guideline for `gatekeeper`: a self-hosted LLM gateway reached only through a post-quantum
 SSH tunnel. A user's SSH key is the identity; admins decide in a visual policy editor who may use
-which model, when, how fast and for how much money. Cargo workspace plus npm workspaces.
+which model, when, how fast and with what priority. It reports cost but never limits it. Cargo
+workspace plus npm workspaces.
 **Edition 2024.**
 
 `docs/design.md` is the contract: crypto profile, trust boundary, schema, routes, error codes,

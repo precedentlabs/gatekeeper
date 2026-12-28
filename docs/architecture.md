@@ -9,7 +9,7 @@ Everything below comes from reading sources. Nothing was compiled, built or run.
 | Data / concern | Owner |
 |---|---|
 | Crypto profile, invite encoding, username rule, tunnel target names | `gk-proto` |
-| Policy document types, graph rules, limits, counters, spend periods | `gk-policy` |
+| Policy document types, graph rules, limits, counters | `gk-policy` |
 | Profiles, private keys, tunnel state | `gk-client` |
 | Identity | `gatekeeper/src/ssh.rs` |
 | SQL, HTTP, upstream traffic, usage | `gatekeeper` |
@@ -55,10 +55,9 @@ None. The pinned seams below take its place.
 | `graph.rs` | `validate` |
 | `compile.rs` | `Engine`, `Compiled`, path expansion |
 | `window.rs` | Time-window open/next-open |
-| `period.rs` | Day/week/month start and end |
-| `counters.rs` | `Counters`, `Permit`, RPM log, running slots, spend |
+| `counters.rs` | `Counters`, `Permit`, RPM log, running slots |
 | `admit.rs` | Check order and path choice |
-| `describe.rs` | Effective limits and remaining amounts |
+| `describe.rs` | Effective limits, current use, QoS class |
 
 **`crates/gk-client/src/`**
 
@@ -183,11 +182,11 @@ pub enum Target { User { user_id: i64 }, Group { group_id: i64 },
                   Provider { provider_id: i64 }, Model { model_id: i64 } }
 pub struct Edge { pub from: Uuid, pub to: Uuid }
 pub struct BlockSettings { pub rpm: Option<Limit>, pub concurrency: Option<Limit>,
-    pub windows: Option<Windows>, pub usd: UsdLimits, pub all_models: bool, pub counting: Counting }
+    pub windows: Option<Windows>, pub qos: Option<Qos>, pub all_models: bool, pub counting: Counting }
 pub enum Limit { Unlimited, Max(u32) }            // "unlimited" | n
 pub enum Windows { Any, Only(Vec<Window>) }       // "any" | [..]
 pub struct Window { pub days: Vec<Weekday>, pub from: Time, pub to: Time }
-pub struct UsdLimits { pub day: Option<i64>, pub week: Option<i64>, pub month: Option<i64> } // micro-USD
+pub enum Qos { High, Normal, Low }                // Ord: High first; default Normal
 pub enum Counting { PerMember, Shared }
 
 pub struct PolicySet { pub policies: Vec<Policy>, pub group_members: HashMap<i64, Vec<i64>>,
@@ -204,20 +203,14 @@ impl Compiled {
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
     pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess>;
 }
-pub enum Denial { NoAccess, OutsideWindow { opens: Option<Zoned> }, Budget { retry_in: Duration },
-                  Concurrency, Rate { retry_in: Duration } }
+pub enum Denial { NoAccess, OutsideWindow { opens: Option<Zoned> }, Concurrency, Rate { retry_in: Duration } }
 
 #[derive(Clone, Default)] pub struct Counters(Arc<Mutex<Inner>>);
-impl Counters { pub fn load(&self, rows: impl IntoIterator<Item = SpendRow>); }
 pub struct Permit { /* Counters, running slot, Arc<Path> */ }  // Drop frees the slot
-impl Permit { pub fn charge(&self, nusd: i64, now: Timestamp) -> Vec<SpendRow>; } // deltas
-pub struct SpendRow { pub block_id: Uuid, pub scope: Scope, pub period: Period,
-                      pub period_start: i64, pub nusd: i64 }
-pub enum Scope { User(i64), Group(i64) }          // Display/FromStr "user:1"
-pub enum Period { Day, Week, Month }
+impl Permit { pub fn qos(&self) -> Qos; }
 ```
 
-`Uuid` is `Copy`, so counter keys allocate nothing in `admit`. The DB upsert is `nusd = nusd + excluded.nusd`.
+`Uuid` is `Copy`, so counter keys allocate nothing in `admit`.
 
 ```rust
 // gatekeeper: catalog, balance
@@ -291,7 +284,7 @@ pub async fn join(invite: &Invite, new: NewProfile<'_>, passphrase: Option<&str>
 type ApiErrorBody = { error: { message: string; type: string; param: null; code: string; block_id?: string } }
 type Me = { user_id: number; username: string; display_name: string; is_admin_key: boolean; key_id: number }
 type PathLimits = { policy: string; rpm: LimitUse|null; concurrency: LimitUse|null; open_now: boolean; opens_at: number|null;
-                    usd: { block_id: string; period: 'day'|'week'|'month'; limit_nusd: number; used_nusd: number; resets_at: number }[] }
+                    qos: 'high'|'normal'|'low' }
 type LimitUse = { limit: number; used: number }
 type MyModel = { id: number; public_name: string; display_name: string; description: string; provider: string; paths: PathLimits[] }
 type UsageBucket = { ts: number; key: string|null; requests: number; tok_in: number; tok_cache_read: number;
@@ -337,7 +330,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `Permit` | `Meter` | Frees the concurrency slot |
 | `Lease` | `Meter` | `in_flight -= 1` |
 | Upstream response | `MeteredBody` | Closes the upstream request |
-| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → `permit.charge` → `db.write_detached` (usage row and spend upserts, one transaction) |
+| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → `db.write_detached` (usage row) |
 | `ConnGuard` | Connection task | Removes the registry entry |
 
 `Meter::drop` is the only completion path. Normal end, client abort, upstream error and handler cancellation all go through it.
@@ -446,14 +439,11 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | G5 | Model names may contain `/` (`<provider>/<name>`) | Route `/v1/models/{*id}` |
 | G6 | "Model block has exactly one parent" vs "unlinked blocks are saved" | At most one parent |
 | G7 | A linked model block under an `all_models` provider gives two paths | One path, through the model block |
-| G8 | A policy timezone change would orphan current spend | Store `period_start` as 00:00 UTC of the local start date, in ms |
-| G9 | Switching a group between per-member and shared changes the scope | Counting restarts; show this in the editor |
 | G10 | Estimating usage for upstream error replies would charge for failures | Estimate only for 2xx, or when the client aborts after the request was sent. Other failures cost 0 |
 | G11 | No status defined for a client abort | Row with status 499 and `client_closed` |
 | G12 | `previous_response_id` forces an endpoint that may be down or not serve the model | 503 `no_endpoint_available`; 400 `previous_response_not_found` |
 | G13 | Whether a session's first request counts as pinned on 429 is undefined | Pinned only if the pin existed before the request |
 | G14 | Session key 4 breaks if a client moves `cache_control` between turns `[INFERENCE]` | Hash role and text parts only |
-| G15 | Several USD limits exceeded at once | Use the latest reset on that path, then the shortest wait across paths |
 | G16 | Deleting a user could remove the last admin key | Same 409 `last_admin_key` |
 | G17 | OpenAI `type` values are not listed | 400/403/404/413 `invalid_request_error`, 429 `rate_limit_error`, 5xx `server_error` |
 | G18 | Codes missing for CSRF, not found, duplicate name, join limit, internal | `csrf_header_required`, `not_found`, `name_taken`, `join_rate_limited`, `internal_error` |
@@ -478,15 +468,13 @@ PATH: bolt-on
 
 ---
 
-# 7. Map amendment: admin-configurable prices
+# 7. Amendments: prices for reporting, QoS queue, no cost limits
 
-This amends the map I already delivered; anything not listed here still stands. I compared the plan with `docs/design.md`, and prices are the only change the first map did not cover. Visual language, README and reference code were already in it. Sizes are estimates, and nothing was built.
+GateKeeper reports cost and never limits it. There are no spend counters, no `spend` table and no budget error. Where this section differs from sections 1-6, this section applies.
 
-## Owner of the price snapshot
+## Prices
 
-`Snapshot` owns the prices as a third field, next to `policy` and `catalog`. There is no second `ArcSwap` or lock.
-
-**`Route.prices` from the first map is withdrawn.** A request keeps its `Route` from admission, so a price stored there would be stale by completion.
+`Prices` lives in `Route`, as in section 2. A request is priced with the route it was admitted with, so a later price change or endpoint deletion does not touch it. There is no separate price table.
 
 ```rust
 // gatekeeper/src/prices.rs: the only place that knows NULL vs 0 and the cost formula
@@ -497,85 +485,66 @@ impl Prices {
     pub const fn unpriced(&self) -> bool;          // input or output is None
     pub fn cost_nusd(&self, u: &Usage) -> i64;     // None counts as 0; i128 inside, saturates to i64
 }
-#[derive(Default)]
-pub struct PriceTable(HashMap<(i64, i64), Prices>);              // (model_id, endpoint_id)
-impl PriceTable { pub fn get(&self, model_id: i64, endpoint_id: i64) -> Option<Prices>; }
-
-// gatekeeper/src/state.rs
-pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog, pub prices: PriceTable }
-
-// gatekeeper/src/catalog.rs
-pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
 
 // gatekeeper/src/store/prices.rs
 pub struct PriceRow { pub model_id: i64, pub endpoint_id: i64, pub prices: Prices }
-pub fn load(c: &Connection) -> rusqlite::Result<PriceTable>;
 pub fn list(c: &Connection) -> rusqlite::Result<Vec<PriceListing>>;
 pub fn put(t: &Transaction<'_>, rows: &[PriceRow]) -> Result<(), ApiError>;   // all or nothing
 
-// gatekeeper/src/error.rs, new variant: 400 `invalid_price`
+// gatekeeper/src/error.rs: 400 `invalid_price`
 InvalidPrice { model_id: i64, endpoint_id: i64 }
 ```
 
-`Usage` moves into the foundation card, because `prices.rs` and `proxy/usage.rs` both need it.
+`PUT /admin/prices` runs `store::prices::put` in one write transaction, then `state.reload()`, then responds. Recorded costs are never recalculated.
 
-## Lifecycle changes
-
-| Step | Change |
-|---|---|
-| 5 | `Meter` keeps the `Arc<Snapshot>` the request was admitted with |
-| 13 | `Meter::drop` loads the **live** snapshot, looks up `(model_id, endpoint_id)`, then runs cost → `charge` → `write_detached` |
-| 13, pair deleted mid-request | Fall back to the admitted snapshot's price. Otherwise deleting an endpoint would make its running requests free |
-
-`PUT /admin/prices` runs `store::prices::put` in one write transaction, then `state.reload()`, then responds. Requests completing after the response use the new prices. Stored `usage.cost_nusd` and `spend` are never recalculated.
-
-## JSON types
-
-```ts
-type PriceFields = { price_in: number|null; price_cache_read: number|null;
-                     price_cache_write: number|null; price_out: number|null }
-type PriceListing = PriceFields & { model_id: number; endpoint_id: number; public_name: string; published: boolean;
-                     provider_id: number; provider: string; endpoint_name: string; upstream_name: string; unpriced: boolean }
-type PriceUpdate = PriceFields & { model_id: number; endpoint_id: number }       // PUT takes PriceUpdate[]
-// replaces Model.endpoints
-type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boolean }
-// ApiErrorBody.error gains: model_id?: number; endpoint_id?: number
-```
-
-## Files and cards
-
-| Card | Added | New estimate, code / tests |
-|---|---|---|
-| **F** | `Usage`, `InvalidPrice`, price types and fixtures | 1,130 / 360 |
-| **G** | `prices.rs`, `store/prices.rs`, `PriceTable` in `reload` | 730 / 370 |
-| **H** | Completion-time lookup and fallback | 810 / 840 |
-| **A** | `api/prices.rs` | 1,060 / 650 |
-| **U** | `ui/shared/src/money.ts`: exact decimal USD ↔ integer micro-USD | 930 / 130 |
-| **W** | `pages/admin/Prices.tsx`, price fields in the publish form, "unpriced" tag | 2,830 / 340 |
-| **E** | "unpriced" tag on blocks | 1,930 / 420 |
-
-- **Total change:** about +370 code and +260 test lines. Added concepts: `Prices`, `PriceTable`, one route file, one page.
-- **DAG:** no new edges. The longest chain stays at 6 cards.
-- **`money.ts`** also serves the policy editor's USD limits, so decimal parsing exists once.
-
-## Spec check additions
-
-| # | Issue | Conservative resolution |
+| # | Issue | Resolution |
 |---|---|---|
 | P1 | "Publishing a model asks for its prices in the same form" suggests a second way to write prices | `/admin/prices` is the only price writer. The form creates the model unpublished, puts its prices, then publishes. A failure midway leaves it unpublished |
 | P2 | Saving a model by deleting and reinserting `model_endpoint` rows would erase prices | `PUT /admin/models/{id}` updates existing pairs, inserts new ones and deletes only removed ones |
 | P3 | A non-integer price must name its row, but typed `i64` parsing fails before the row is known | Read each price as `Option<serde_json::Number>`, then validate per row |
 | P4 | A missing price key would silently become `null` and clear the price | All four keys are required; a missing one is 400 `invalid_request` |
 | P5 | Unknown or repeated pairs in one `PUT` are undefined | 400 `invalid_price` naming the row; nothing is applied |
-| P6 | "The model is unpriced" is undefined when only some endpoints have prices | Unpriced if any of its endpoints is, because failover can reach it |
-| P7 | A provider block with `all_models` has no model block to tag | Tag the provider block when a USD limit applies and any published model of that provider is unpriced |
+| P6 | "The model is unpriced" is undefined when only some endpoints have prices | Unpriced if any of its endpoints is |
 | P8 | Embeddings and rerank have no output tokens, but an empty output price still flags them | Follow the spec; the page hints to enter `0` |
 
-**Tests to require**
-- **H:** change a price while a stream is running. The row uses the new price, and earlier rows are unchanged.
-- **H:** delete the endpoint while a stream is running. The cost stays above 0.
-- **A:** one bad row in a `PUT` leaves every price unchanged.
-- **A:** editing a model's upstream name keeps its prices.
-- **U:** `0.000001` and `0` round-trip exactly, and an empty field becomes `null`.
+## QoS queue
 
-PATH: bolt-on
+The queue is part of the balancer, because both decide which endpoint a request gets, under one lock.
+
+```rust
+// gatekeeper/src/catalog.rs: Endpoint gains
+pub max_running: Option<u32>
+
+// gatekeeper/src/proxy/balance.rs: replaces `pick` of section 2
+pub enum NoSlot { NoEndpoint, Busy }               // 503 no_endpoint_available, 429 endpoint_busy
+impl Balancer {
+    /// Waits for a slot by class, then arrival. Dropping the future leaves the queue.
+    pub async fn acquire(self: &Arc<Self>, w: &Want<'_>, qos: Qos, deadline: Instant) -> Result<Pick, NoSlot>;
+    /// Never waits: `count_tokens` (takes no slot) and the retry after 429/529.
+    pub fn try_pick(self: &Arc<Self>, w: &Want<'_>, slot: bool) -> Result<Pick, NoSlot>;
+    pub fn load(&self, endpoint: i64) -> Load;     // running, health
+    pub fn waiting(&self, provider: i64) -> usize;
+    /// After a catalog reload: a raised limit or a removed endpoint wakes or fails waiting requests.
+    pub fn refresh(&self, catalog: &Catalog);
+}
+```
+
+- `Lease::drop` hands the slot to the first waiting request that can use the endpoint. If that request is gone, its lease drops and the next one gets it, so no slot is lost.
+- The handler computes one deadline (30 s) and passes it to every `acquire` of the request. `queued_ms` is the summed waiting time.
+- In lifecycle step 8, `acquire` replaces `pick`. The `Permit` is taken before and held while waiting.
+
+## JSON types
+
+```ts
+type Qos = 'high' | 'normal' | 'low'
+type PriceFields = { price_in: number|null; price_cache_read: number|null;
+                     price_cache_write: number|null; price_out: number|null }
+type PriceListing = PriceFields & { model_id: number; endpoint_id: number; public_name: string; published: boolean;
+                     provider_id: number; provider: string; endpoint_name: string; upstream_name: string; unpriced: boolean }
+type PriceUpdate = PriceFields & { model_id: number; endpoint_id: number }       // PUT takes PriceUpdate[]
+type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boolean }   // replaces Model.endpoints
+// Endpoint gains:  max_running: number|null; running: number
+// Provider gains:  waiting: number
+// UsageBucket gains: queued_ms: number (sum)
+// ApiErrorBody.error gains: model_id?: number; endpoint_id?: number
+```
