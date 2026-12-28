@@ -119,7 +119,7 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 
 **Invite:** `gk1_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, u: username, c: 32 random bytes, a: is_admin}`. The server stores only SHA-384 of the code. Valid once, for 72 h.
 
-**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes, and codes for a disabled user, all return 400 `invalid_invite`; a disabled user's code stays unused. Limit: 5 attempts per minute per IP, then 429.
+**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes, and codes for a disabled user, all return 400 `invalid_invite`; a disabled user's code stays unused. Limit: 5 attempts per minute per IP (IPv6: per /64), then 429.
 
 **Admin is a property of a key.** For an admin invite the client requires a passphrase, stores the profile separately (default local port 8081) and never offers to remember that passphrase.
 
@@ -323,7 +323,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 |---|---|---|
 | `login.accepted` | info; warning if the log has no login of this key from this IP in the last 90 days, or in the retention period if that is shorter | client version, admin key or not, `new_ip` |
 | `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled, too many connections |
-| `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP or for one username; an IP over the limit no longer counts toward usernames |
+| `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP (IPv6: per /64) or for one username; an IP over the limit no longer counts toward usernames |
 | `login.preauth_dropped` | info | limit or timeout that dropped the connection |
 | `connection.closed` | info | reason (client, keepalive, disabled, key removed, shutdown), duration, bytes in and out |
 | `tunnel.refused` | warning | requested host, port or channel type |

@@ -86,8 +86,8 @@ None. The pinned seams below take its place.
 | `router.rs` | Merges routers, applies the guard |
 | `guard.rs` | Host, Origin, CSRF |
 | `join.rs` | Join router |
-| `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts |
-| `server.rs` | `create`, `start`, `Running`: owns every task and the shutdown order |
+| `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts; `network`, the source all per-IP limits count by (IPv6: per /64) |
+| `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
 | `seal.rs` | `master.key`, API-key encryption |
 | `store/{users,keys,invites,groups,providers,models,policies,usage}.rs` | SQL only, functions over `&Connection` |
 | `catalog.rs` | In-memory models, endpoints, prices |
@@ -147,7 +147,7 @@ pub struct JoinPeer { pub key: Arc<PublicKey>, pub key_fingerprint: Arc<str>, pu
 pub struct Conns { /* AtomicU64, parking_lot::Mutex<HashMap<u64, Conn>> */ }
 impl Conns {
     pub fn new(started: Timestamp) -> Self;   // ids start at unix seconds x 100,000, unique across restarts
-    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> ConnGuard; // Drop removes
+    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard>; // Drop removes; None at 16 connections of the user
     pub fn close_user(&self, user_id: i64);
     pub fn close_key(&self, key_id: i64);
 }
