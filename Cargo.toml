@@ -1,0 +1,107 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95" # set by parking_lot
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[workspace.dependencies]
+gk-client = { path = "crates/gk-client" }
+gk-policy = { path = "crates/gk-policy" }
+gk-proto = { path = "crates/gk-proto" }
+
+anyhow = "1.0.105"
+arc-swap = "1.9.5"
+# `prebuilt-nasm`: Windows builds work without NASM installed; no effect on other platforms.
+aws-lc-rs = { version = "1.20.0", features = ["prebuilt-nasm"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
+futures-util = "0.3.34"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+keyring = "4.2.0"
+moka = { version = "0.12.16", features = ["sync"] }
+parking_lot = "0.13.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls", "stream"] }
+rpassword = "8.0.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+# Never below 0.67.1: 0.67.0 fixed pre-auth denial-of-service advisories.
+russh = { version = "0.67.1", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-gcm",
+    "kex-mlkem-nistp",
+    "key-encryption",
+    "key-mldsa",
+] }
+rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+rustls = "0.23.49"
+serde = { version = "1.0.230", features = ["derive"] }
+# `raw_value` changes how `serde_json::Value` parses: an object with serde_json's private RawValue
+# key is parsed again with a fresh recursion limit. Never parse client data into `Value`.
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+tempfile = "3.27.0"
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = "1.2.3"
+tower = { version = "0.5.3", features = ["util"] }
+tower-http = { version = "0.7.1", features = ["limit", "set-header"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unreachable_pub = "warn"
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+unsafe_code = "warn" # the workspace is unsafe-free; an exception is an #[expect] with a reason
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+exit = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+rc_mutex = "warn"
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+needless_pass_by_ref_mut = "warn"
+str_to_string = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+large_stack_arrays = "warn"
+rc_buffer = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+print_stdout = "warn" # libraries never print; CLI commands write to a passed `impl Write`
+print_stderr = "warn" # diagnostics go through tracing
+mem_forget = "warn" # permits, leases and meters do their work in Drop

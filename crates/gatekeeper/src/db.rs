@@ -1,0 +1,396 @@
+//! The SQLite database: one writer thread, pooled readers, migrations.
+
+use std::{
+    io,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use anyhow::Context as _;
+use gk_proto::private_file;
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, ffi};
+use tokio::{sync::oneshot, task::spawn_blocking};
+
+/// Entry `n` takes a database from `user_version` n to n + 1.
+const MIGRATIONS: [&str; 1] = [include_str!("schema.sql")];
+
+/// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_IDLE_READERS: usize = 8;
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Dropping it, like [`Db::close`], runs every queued write and then ends the writer thread.
+pub struct Db {
+    /// `None` once closed. The thread ends when the sender is gone and its queue is empty.
+    writer: Mutex<Option<(mpsc::Sender<Job>, JoinHandle<()>)>>,
+    readers: Arc<Readers>,
+}
+
+struct Readers {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl Db {
+    /// Opens the database at `path`, creating and migrating it as needed.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        match private_file::create(path, &[]) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            created => created.with_context(|| format!("creating {}", path.display()))?,
+        }
+        let mut conn = connect(path)
+            .and_then(|conn| {
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+                conn.pragma_update(None, "foreign_keys", true)?;
+                Ok(conn)
+            })
+            .with_context(|| format!("opening the database {}", path.display()))?;
+        migrate(&mut conn)?;
+
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let writer = thread::Builder::new()
+            .name("db-writer".to_owned())
+            .spawn(move || {
+                for job in queue {
+                    job(&mut conn);
+                }
+            })
+            .context("starting the database writer")?;
+        Ok(Self {
+            writer: Mutex::new(Some((jobs, writer))),
+            readers: Arc::new(Readers {
+                path: path.to_owned(),
+                idle: Mutex::default(),
+            }),
+        })
+    }
+
+    /// Runs `f` on the blocking pool. All its queries see the same state of the database, and
+    /// SQLite refuses to change anything.
+    pub async fn read<T, E>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<rusqlite::Error> + Send + 'static,
+    {
+        let readers = Arc::clone(&self.readers);
+        match spawn_blocking(move || readers.run(f)).await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
+            Err(_) => Err(interrupted().into()),
+        }
+    }
+
+    /// Runs `f` in one `BEGIN IMMEDIATE` transaction, committed only when `f` succeeds. It runs
+    /// even if the caller stops waiting.
+    pub async fn write<T, E>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<rusqlite::Error> + Send + 'static,
+    {
+        let (answer, result) = oneshot::channel();
+        self.queue(move |conn| {
+            let result = catch_unwind(AssertUnwindSafe(|| transact(conn, f)));
+            // The caller may have stopped waiting.
+            let _ = answer.send(result);
+        });
+        match result.await {
+            Ok(Ok(result)) => result,
+            Ok(Err(panic)) => resume_unwind(panic),
+            Err(_) => Err(interrupted().into()),
+        }
+    }
+
+    /// Like [`Db::write`] for a `Drop`: never waits; a failure is logged with `what`.
+    pub fn write_detached(
+        &self,
+        what: &'static str,
+        f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
+    ) {
+        let is_queued =
+            self.queue(
+                move |conn| match catch_unwind(AssertUnwindSafe(|| transact(conn, f))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::error!(what, %error, "database write failed"),
+                    Err(_) => tracing::error!(what, "database write panicked"),
+                },
+            );
+        if !is_queued {
+            tracing::error!(what, "database write refused: the database is closed");
+        }
+    }
+
+    /// Runs every queued write, then ends the writer thread; later writes fail. Blocks.
+    pub fn close(&self) {
+        let writer = self.writer.lock().take();
+        let Some((jobs, writer)) = writer else { return };
+        drop(jobs);
+        if writer.join().is_err() {
+            tracing::error!("the database writer panicked");
+        }
+    }
+
+    /// Whether `job` will run; if not, it is dropped.
+    fn queue(&self, job: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+        let jobs = self.writer.lock().as_ref().map(|(jobs, _)| jobs.clone());
+        jobs.is_some_and(|jobs| jobs.send(Box::new(job)).is_ok())
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Readers {
+    fn run<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let idle = self.idle.lock().pop();
+        let mut conn = if let Some(conn) = idle {
+            conn
+        } else {
+            let conn = connect(&self.path)?;
+            conn.pragma_update(None, "query_only", true)?;
+            conn
+        };
+        let result = f(&*conn.transaction()?);
+        let mut idle = self.idle.lock();
+        if idle.len() < MAX_IDLE_READERS {
+            idle.push(conn);
+        }
+        drop(idle);
+        result
+    }
+}
+
+fn connect(path: &Path) -> rusqlite::Result<Connection> {
+    // Without SQLITE_OPEN_CREATE: only `Db::open` creates the file, with private permissions.
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+fn transact<T, E: From<rusqlite::Error>>(
+    conn: &mut Connection,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
+) -> Result<T, E> {
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = f(&transaction)?;
+    transaction.commit()?;
+    Ok(value)
+}
+
+fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
+    transact(conn, |transaction| -> anyhow::Result<()> {
+        let version: u32 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let pending = usize::try_from(version)
+            .ok()
+            .and_then(|done| MIGRATIONS.get(done..))
+            .context("it was written by a newer version of GateKeeper")?;
+        for (migration, version) in pending.iter().zip(version + 1..) {
+            transaction.execute_batch(migration)?;
+            transaction.pragma_update(None, "user_version", version)?;
+        }
+        Ok(())
+    })
+    .context("migrating the database")
+}
+
+/// The runtime is shutting down and dropped the work.
+fn interrupted() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_INTERRUPT), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::{self, File},
+        time::Instant,
+    };
+
+    use super::*;
+
+    const ADD_GROUP: &str = "INSERT INTO grp (name) VALUES (?1)";
+    const ADD_USER: &str =
+        "INSERT INTO user (username, display_name, enabled, created_at) VALUES (?1, '', 1, 0)";
+
+    fn add_group(n: u8) -> impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send {
+        move |transaction| transaction.execute(ADD_GROUP, [n.to_string()]).map(drop)
+    }
+
+    async fn groups(db: &Db) -> Vec<String> {
+        db.read(|conn| {
+            conn.prepare("SELECT name FROM grp ORDER BY name")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .await
+        .expect("a valid query")
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let failed: anyhow::Result<()> = db
+            .write(|transaction| {
+                transaction.execute(ADD_GROUP, ["a"])?;
+                anyhow::bail!("refused")
+            })
+            .await;
+        assert_eq!(failed.expect_err("refused").to_string(), "refused");
+        db.write_detached("test", |transaction| {
+            transaction.execute(ADD_GROUP, ["b"])?;
+            panic!("the writer must survive this")
+        });
+        db.write(|transaction| transaction.execute(ADD_GROUP, ["c"]))
+            .await
+            .expect("the writer still works");
+        assert_eq!(groups(&db).await, ["c"]);
+    }
+
+    #[tokio::test]
+    async fn foreign_keys_are_enforced_and_user_ids_are_never_reused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(&dir.path().join("db")).expect("opens");
+        db.write(|transaction| transaction.execute("INSERT INTO grp_member VALUES (1, 1)", []))
+            .await
+            .expect_err("neither the group nor the user exists");
+        let ids = db
+            .write(|transaction| {
+                transaction.execute(ADD_USER, ["old"])?;
+                let old = transaction.last_insert_rowid();
+                transaction.execute("DELETE FROM user", [])?;
+                transaction.execute(ADD_USER, ["new"])?;
+                Ok::<_, rusqlite::Error>((old, transaction.last_insert_rowid()))
+            })
+            .await
+            .expect("valid statements");
+        assert_ne!(ids.0, ids.1);
+    }
+
+    #[tokio::test]
+    async fn close_runs_queued_writes_and_the_data_survives_reopening() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let db = Arc::new(Db::open(&path).expect("opens"));
+        for n in 0..100 {
+            db.write_detached("test", add_group(n));
+        }
+        let log = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(File::create(&log).expect("new file"))
+            .finish();
+        let (release, is_released) = mpsc::channel::<()>();
+        db.write_detached("test", move |_| {
+            let _ = is_released.recv();
+            Ok(())
+        });
+        let closing = thread::spawn({
+            let db = Arc::clone(&db);
+            move || db.close()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.writer.lock().is_some() {
+            assert!(Instant::now() < deadline, "close has not started");
+            thread::yield_now();
+        }
+        tracing::subscriber::with_default(subscriber, || {
+            db.write_detached("too late", add_group(101));
+        });
+        drop(release);
+        closing.join().expect("closes");
+        let log = fs::read_to_string(log).expect("readable");
+        assert!(log.contains("too late"), "lost without a trace: {log:?}");
+
+        let reopened = Db::open(&path).expect("opens again");
+        assert_eq!(groups(&reopened).await.len(), 100);
+        db.write(add_group(100))
+            .await
+            .expect_err("nothing would run it");
+    }
+
+    #[tokio::test]
+    async fn a_read_sees_one_state_and_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let (reading, is_reading) = oneshot::channel();
+        let (written, is_written) = mpsc::channel();
+        let read = db.read(move |conn| {
+            let count = || conn.query_row("SELECT count(*) FROM grp", [], |row| row.get(0));
+            let before: i64 = count()?;
+            let _ = reading.send(());
+            is_written.recv().expect("the write runs meanwhile");
+            Ok::<_, rusqlite::Error>((before, count()?))
+        });
+        let write = async {
+            is_reading.await.expect("the first query runs");
+            db.write(add_group(1)).await.expect("a valid statement");
+            written.send(()).expect("the read is waiting");
+        };
+        assert_eq!(tokio::join!(read, write).0, Ok((0, 0)));
+
+        db.read(|conn| conn.execute(ADD_GROUP, ["lost"]))
+            .await
+            .expect_err("a write through `read` would be lost");
+        assert_eq!(groups(&db).await, ["1"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_connection_waits_for_the_first_to_finish_writing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let first = Db::open(&path).expect("opens");
+        let second = Db::open(&path).expect("opens beside the first");
+        let (locked, is_locked) = oneshot::channel();
+        let (_hold, held) = mpsc::channel::<()>();
+        first.write_detached("test", move |transaction| {
+            transaction.execute(ADD_GROUP, ["first"])?;
+            let _ = locked.send(());
+            // Nothing is ever sent: the lock is held for the whole time.
+            let _ = held.recv_timeout(Duration::from_millis(100));
+            Ok(())
+        });
+        is_locked.await.expect("the first write runs");
+        let seen: i64 = second
+            .write(|transaction| {
+                let seen =
+                    transaction.query_row("SELECT count(*) FROM grp", [], |row| row.get(0))?;
+                transaction.execute(ADD_GROUP, ["second"])?;
+                Ok::<_, rusqlite::Error>(seen)
+            })
+            .await
+            .expect("waits instead of failing as busy");
+        assert_eq!(seen, 1, "it reads what the first one wrote");
+        assert_eq!(groups(&first).await, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_newer_database_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        Db::open(&path).expect("opens").close();
+        connect(&path)
+            .and_then(|conn| conn.pragma_update(None, "user_version", 1000))
+            .expect("raises the version");
+        assert!(Db::open(&path).is_err());
+    }
+}
