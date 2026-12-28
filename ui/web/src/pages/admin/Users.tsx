@@ -1,0 +1,151 @@
+import type { Group, User } from "@gatekeeper/shared/api";
+import { Badge } from "@gatekeeper/shared/components/badge";
+import { Button } from "@gatekeeper/shared/components/button";
+import { Card } from "@gatekeeper/shared/components/card";
+import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
+import { Page } from "@gatekeeper/shared/components/page";
+import { Switch } from "@gatekeeper/shared/components/switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@gatekeeper/shared/components/table";
+import { toast } from "@gatekeeper/shared/components/toast";
+import { formatDate } from "@gatekeeper/shared/format";
+import { useState } from "react";
+
+import { Loaded } from "../../api/Loaded";
+import { useGroups } from "../../api/groups";
+import { useUpdateUser, useUsers } from "../../api/users";
+import { InviteDialog } from "./users/InviteDialog";
+import { NewUserDialog } from "./users/NewUserDialog";
+import { UserSheet } from "./users/UserSheet";
+
+function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
+  const update = useUpdateUser();
+  const [creating, setCreating] = useState(false);
+  const [openId, setOpenId] = useState<number>();
+  const [invite, setInvite] = useState<{ id: number; username: string; isAdmin: boolean }>();
+  const [disabling, setDisabling] = useState<User>();
+  const open = users.find((user) => user.id === openId);
+  const groupName = new Map(groups.map((group) => [group.id, group.name]));
+
+  const enabling = (user: User, enabled: boolean) => ({
+    id: user.id,
+    display_name: user.display_name,
+    group_ids: user.group_ids,
+    enabled,
+  });
+
+  return (
+    <Page
+      title="Users"
+      actions={
+        <Button variant="primary" onClick={() => setCreating(true)}>
+          New user
+        </Button>
+      }
+    >
+      <Card flush>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>User</TableHead>
+              <TableHead>Groups</TableHead>
+              <TableHead>Created</TableHead>
+              <TableHead>Enabled</TableHead>
+              <TableHead>
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {users.map((user) => (
+              <TableRow key={user.id}>
+                <TableCell>
+                  <p className="font-medium">{user.display_name || user.username}</p>
+                  <p className="text-label text-muted">{user.username}</p>
+                </TableCell>
+                <TableCell className="whitespace-normal">
+                  <div className="flex flex-wrap gap-1">
+                    {user.group_ids.map((id) => (
+                      <Badge key={id}>{groupName.get(id)}</Badge>
+                    ))}
+                  </div>
+                </TableCell>
+                <TableCell>{formatDate(user.created_at)}</TableCell>
+                <TableCell>
+                  <Switch
+                    aria-label={`${user.username} enabled`}
+                    checked={user.enabled}
+                    onCheckedChange={(enabled) =>
+                      enabled
+                        ? update.mutate(enabling(user, true), {
+                            onError: (error) => toast.error(error.message),
+                          })
+                        : setDisabling(user)
+                    }
+                  />
+                </TableCell>
+                <TableCell numeric>
+                  <Button
+                    size="small"
+                    aria-label={`Keys and invites of ${user.username}`}
+                    onClick={() => setOpenId(user.id)}
+                  >
+                    Keys and invites
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </Card>
+
+      {open && (
+        <UserSheet
+          key={open.id}
+          user={open}
+          groups={groups}
+          onInvite={(isAdmin) => setInvite({ id: open.id, username: open.username, isAdmin })}
+          onClose={() => setOpenId(undefined)}
+        />
+      )}
+      {creating && (
+        <NewUserDialog
+          groups={groups}
+          onClose={() => setCreating(false)}
+          onCreated={(user, isAdmin) =>
+            setInvite({ id: user.id, username: user.username, isAdmin })
+          }
+        />
+      )}
+      {invite && (
+        <InviteDialog user={invite} isAdmin={invite.isAdmin} onClose={() => setInvite(undefined)} />
+      )}
+      <ConfirmDialog
+        open={disabling !== undefined}
+        onOpenChange={(next) => !next && setDisabling(undefined)}
+        title="Disable user"
+        description={`${disabling?.username} cannot connect until enabled again. Open tunnels drop at once.`}
+        action="Disable user"
+        onConfirm={() => update.mutateAsync(enabling(disabling!, false))}
+      />
+    </Page>
+  );
+}
+
+export function Users() {
+  const users = useUsers();
+  const groups = useGroups();
+  return (
+    <Loaded query={users}>
+      {(list) => (
+        <Loaded query={groups}>{(known) => <UserTable users={list} groups={known} />}</Loaded>
+      )}
+    </Loaded>
+  );
+}

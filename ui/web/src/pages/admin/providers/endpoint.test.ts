@@ -1,0 +1,60 @@
+import type { Api, AuthStyle, Kind } from "@gatekeeper/shared/api";
+import { golden } from "@gatekeeper/shared/fixtures";
+import { expect, test } from "vitest";
+
+import { formOf, newForm, toUpdate, withKey, withKind } from "./endpoint";
+
+const all: Api[] = ["chat", "completions", "responses", "messages", "embeddings", "rerank"];
+
+test.each<[Kind, string, AuthStyle, AuthStyle, Api[]]>([
+  ["openai", "https://api.openai.com/v1", "bearer", "bearer", ["chat", "completions", "responses", "embeddings"]],
+  ["anthropic", "https://api.anthropic.com/v1", "x-api-key", "x-api-key", ["messages"]],
+  ["vllm", "", "none", "bearer", all],
+  ["sglang", "", "none", "bearer", all],
+  ["llamacpp", "", "none", "bearer", all],
+  ["custom", "", "none", "none", []],
+])("%s: defaults without and with a key", (kind, base_url, auth, keyed, apis) => {
+  // Reached from another kind, as in the dialog, and opened directly.
+  for (const form of [newForm(kind, "e"), withKind(newForm("openai", "e"), kind, false)]) {
+    expect(toUpdate(form), kind).toStrictEqual({
+      name: "e",
+      kind,
+      base_url,
+      auth_style: auth,
+      apis,
+      priority: 0,
+      weight: 1,
+      max_running: null,
+      enabled: true,
+    });
+    expect(withKey(form, { api_key: "sk" }, false).auth_style, kind).toBe(keyed);
+  }
+});
+
+test("a change of kind keeps a typed address", () => {
+  const typed = { ...newForm("vllm", "e"), base_url: "http://gpu:8000/v1" };
+  expect(withKind(typed, "sglang", false).base_url).toBe("http://gpu:8000/v1");
+  expect(withKind(typed, "openai", false).base_url).toBe("https://api.openai.com/v1");
+});
+
+test("a stored key is kept, replaced or removed, and a self-hosted server follows", () => {
+  const [, , local] = golden.providers;
+  const form = formOf({ ...local!.endpoints[0]!, has_api_key: true, auth_style: "bearer" });
+  expect(form.max_running).toBe("8");
+
+  const kept = toUpdate(form);
+  expect("api_key" in kept).toBe(false);
+  expect(kept).toMatchObject({ auth_style: "bearer", max_running: 8, weight: 2 });
+
+  expect(toUpdate(withKey(form, { api_key: "new" }, true))).toMatchObject({
+    api_key: "new",
+    auth_style: "bearer",
+  });
+  expect(toUpdate(withKey(form, { remove_key: true }, true))).toMatchObject({
+    api_key: null,
+    auth_style: "none",
+  });
+  // A chosen header, as a proxy in front of the server wants it, outlives a new key.
+  const proxied = { ...form, auth_style: "x-api-key" as const };
+  expect(withKey(proxied, { api_key: "new" }, true).auth_style).toBe("x-api-key");
+});

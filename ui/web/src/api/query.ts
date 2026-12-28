@@ -19,7 +19,8 @@ export const queryClient: QueryClient = new QueryClient({
       retry: (failures, { status }) =>
         failures < 2 && (status === 0 || (status >= 500 && status !== 503)),
     },
-    mutations: { networkMode: "always" },
+    // `gcTime`: a write carries invite texts and API keys, which leave memory with their dialog.
+    mutations: { networkMode: "always", gcTime: 0 },
   },
 });
 
