@@ -1,0 +1,98 @@
+/* React Flow in the visual language. Unlayered, so it wins over the package's `xyflow` layer. */
+.policy-flow {
+  /* The theme's hues that carry neither state nor selection, here one per kind of block. */
+  --block-subject: var(--kind-cache-write);
+  --block-provider: var(--kind-output);
+  --block-model: var(--kind-cache-read);
+
+  --xy-background-color: transparent;
+  --xy-background-pattern-color: var(--hairline-strong);
+  --xy-edge-stroke: var(--offline);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--accent);
+  --xy-connectionline-stroke: var(--accent);
+  --xy-connectionline-stroke-width: 1.5;
+  --xy-selection-background-color: color-mix(in srgb, var(--accent) 8%, transparent);
+  --xy-selection-border: 1px solid var(--accent);
+  --xy-attribution-background-color: transparent;
+}
+
+.policy-flow .react-flow__node {
+  border-radius: 10px;
+}
+
+.policy-flow .react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--muted);
+}
+
+.policy-flow .react-flow__edge.selected .react-flow__edge-path,
+.policy-flow .react-flow__edge:focus-visible .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.policy-flow .react-flow__handle {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--muted);
+  border-radius: 50%;
+  background: var(--surface);
+  transition: border-color 150ms, background-color 150ms;
+}
+
+/* A larger target than the dot. */
+.policy-flow .react-flow__handle::after {
+  position: absolute;
+  inset: -9px;
+  content: "";
+}
+
+.policy-flow .react-flow__handle.connectionindicator:hover,
+.policy-flow .react-flow__handle.connectingfrom,
+.policy-flow .react-flow__handle.clickconnecting,
+.policy-flow .react-flow__handle.valid {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.policy-flow .react-flow__handle.connectingto:not(.valid),
+.policy-flow .react-flow__handle.connectingto:not(.valid):hover {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+.policy-flow .react-flow__controls {
+  overflow: hidden;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.policy-flow .react-flow__controls-button {
+  width: 28px;
+  height: 28px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.policy-flow .react-flow__controls-button + .react-flow__controls-button {
+  border-left: 1px solid var(--hairline);
+}
+
+.policy-flow .react-flow__controls-button:hover:enabled {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.policy-flow .react-flow__controls-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.policy-flow .react-flow__attribution {
+  font-size: 11px;
+}
+
+.policy-flow .react-flow__attribution a {
+  color: var(--muted);
+}

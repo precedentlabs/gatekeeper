@@ -12,12 +12,14 @@ import {
   UserCheck,
   UserRound,
   UsersRound,
+  Workflow,
 } from "lucide-react";
 import type { RouteObject } from "react-router";
 
 import { AccessReview } from "./pages/admin/AccessReview";
 import { Dashboard } from "./pages/admin/Dashboard";
 import { Groups } from "./pages/admin/Groups";
+import { Policies } from "./pages/admin/Policies";
 import { Prices } from "./pages/admin/Prices";
 import { Providers } from "./pages/admin/Providers";
 import { Security } from "./pages/admin/Security";
@@ -43,6 +45,7 @@ export const routes: RouteObject[] = [
   { path: "/admin/groups", element: <Groups /> },
   { path: "/admin/providers", element: <Providers /> },
   { path: "/admin/prices", element: <Prices /> },
+  { path: "/admin/policies/:id?", element: <Policies /> },
   { path: "/admin/usage", element: <Usage /> },
 ];
 
@@ -62,6 +65,7 @@ export const nav: Record<"user" | "admin", NavEntry[]> = {
     { path: "/admin/groups", label: "Groups", icon: UsersRound },
     { path: "/admin/providers", label: "Providers", icon: Server },
     { path: "/admin/prices", label: "Prices", icon: Tag },
+    { path: "/admin/policies", label: "Policies", icon: Workflow },
     { path: "/admin/usage", label: "Usage", icon: ChartLine },
   ],
 };

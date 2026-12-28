@@ -1,4 +1,4 @@
-import type { LimitUse, MyModel, Qos } from "@gatekeeper/shared/api";
+import type { LimitUse, MyModel } from "@gatekeeper/shared/api";
 import { cn } from "@gatekeeper/shared/cn";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
@@ -15,9 +15,8 @@ import {
 
 import { Loaded } from "../../api/Loaded";
 import { useMyModels } from "../../api/me";
+import { QOS_NAMES } from "../../policy/describe";
 import { limitView, windowText } from "./limits";
-
-const QOS: Record<Qos, string> = { high: "High", normal: "Normal", low: "Low" };
 
 const FILL = { neutral: "bg-accent", warning: "bg-warning", danger: "bg-danger" };
 const INK = { neutral: "", warning: "text-warning", danger: "text-danger" };
@@ -70,7 +69,7 @@ function ModelCard({ model }: { model: MyModel }) {
                 </Badge>
               </TableCell>
               <TableCell>
-                <Badge>{QOS[path.qos]}</Badge>
+                <Badge>{QOS_NAMES[path.qos]}</Badge>
               </TableCell>
             </TableRow>
           ))}
