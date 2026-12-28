@@ -97,14 +97,14 @@ usage(id, ts, user_id, username, key_id, model_id, model_name, provider_name, en
 audit_event(id, ts, severity, kind, user_id, username, key_fingerprint, conn_id, ip, target, detail JSON, count, hash)   -- step 12; no foreign keys; never updated
 audit_anchor(id, hash)      -- one row: last entry removed by retention
 export_cursor(stream, last_id)
-setting(key PRIMARY KEY, value JSON)   -- set in the web UI: audit_retention_days, usage_retention_days
+setting(key PRIMARY KEY, value JSON)   -- set in the web UI: public_address, audit_retention_days, usage_retention_days
 ```
 
 Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
 
 **Upstream API keys** are encrypted at rest with AES-256-GCM (aws-lc-rs, random 96-bit nonce prefixed, endpoint id as associated data). The 32-byte key lives in `data_dir/master.key`. The API never returns a stored key, only `has_api_key: true`.
 
-**Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `audit_file` (`<data_dir>/audit.jsonl`, empty = off), `audit_file_max_mib` (100), `audit_file_keep` (10).
+**Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required; host and port that clients reach, written into invites; a value saved in the web UI wins over it), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `audit_file` (`<data_dir>/audit.jsonl`, empty = off), `audit_file_max_mib` (100), `audit_file_keep` (10).
 
 **CLI**
 
@@ -263,7 +263,7 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 - `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12).
-- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days}`, whole numbers from 30 to 3650, else 400 `invalid_request`; the answer adds how many entries each value would remove at the next purge. `GET` with both values as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
+- `GET /admin/settings` and `PUT /admin/settings`: `{public_address, audit_retention_days, usage_retention_days}`. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
 
 ### 8. Web UI
 
@@ -272,7 +272,8 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - **Visual language**, as CSS variables in `ui/shared` with a dark and a light set: flat tonal layers and 1px hairlines, no shadows or gradients; system font stack, 13px body, nothing below 11px; 32px controls, 6px control and 10px card corners; one blue accent for selection, primary action and the main series; amber, red and green only for state; fixed colours for input, output, cache read and cache write; tabular figures, numeric columns right-aligned, units muted. Motion is state feedback only and stops under `prefers-reduced-motion`. No web fonts or external assets.
 - **User pages:** Overview (own requests, tokens, cost over time), Models (allowed models, limits, current use, QoS class), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
 - **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored.
-- **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage.
+- **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage, Settings.
+- **Settings page:** public address and retention (step 12). Public address: the effective value, whether it comes from the config file or from here, and "Use the config file's value". It is written into invites created from then on; the page says that existing invites and connections already set up keep the old address, which users change in their client. A change is audited with severity warning.
 - **Prices page:** one table over all published models and their endpoints, filter by provider and text (rows with unsaved edits stay listed whatever the filter), four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its reported cost is incomplete.
 
 ### 9. Visual policy editor
@@ -338,7 +339,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 - **Tamper evidence:** `hash` = SHA-384 over the previous entry's hash and this entry's canonical JSON. `gatekeeper audit verify` walks the chain from the anchor. Retention removes the oldest entries, moves the anchor and writes an `audit.purged` entry with the number, time range and new anchor; `verify` also fails when the anchor has no matching purge entry. The chain proves edits and gaps; someone who controls the server could rebuild it or cut off its end, which only an exported copy reveals.
 - **Export:** a JSON lines file for log collectors, one line per audit entry (with its hash) and per request, stream name in `stream`. A background task follows the tables with a stored cursor, so a restart loses nothing and at most repeats the last lines; it rotates at `audit_file_max_mib` and keeps `audit_file_keep` files. A full disk stops the export, logs an error and never blocks requests; it catches up later.
 - **Security page:** warnings of the last 7 days first, then the filterable log with download. **Access review page:** for every user: enabled, groups, keys (admin, created, last used, unused for 90 days), last login, and every reachable model with the policy and block that grants it, limits, windows and class; CSV for ISO 27001 or SOC 2 reviews. CSV cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
-- **Retention** is set on the Security page, in days, separately for audit entries and request records (default 365 each) and purged daily. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
+- **Retention** is set on the Settings page (the Security page shows the current periods and links there), in days, separately for audit entries and request records (default 365 each) and purged daily. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
 - IP addresses and usage per person are personal data: only admin keys see them.
 
 ## Architecture and resolved details
