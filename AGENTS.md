@@ -17,19 +17,22 @@ resolved details of the design.
 |---|---|
 | Format | `cargo +nightly fmt --all` |
 | Format check (gate) | `cargo fmt --all --check` |
-| Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --exclude gatekeeper-desktop --all-targets -- -W clippy::all -W clippy::pedantic -W clippy::nursery -W clippy::cargo` |
+| Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --exclude gatekeeper-desktop --all-targets -- -D warnings` |
 | UI install and build (before any `gatekeeper` build) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
 | Tests (gate) | `cargo test --workspace --exclude gatekeeper-desktop` |
 | UI tests (gate) | `npm test --prefix ui` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
-| Desktop build (gate) | `cargo build -p gatekeeper-desktop` |
+| Desktop build and lint (gate) | `cargo build -p gatekeeper-desktop && CARGO_TARGET_DIR=target/nightly cargo +nightly clippy -p gatekeeper-desktop --all-targets -- -D warnings` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |
 | Duplicate check (gate) | `precedent index && precedent report` (must report nothing) |
 
-The clippy run may only show `multiple_crate_versions` warnings that come from upstream crates;
-check that a newer release does not clear one before accepting it. Fix lints in code;
-`#[expect(lint, reason = "…")]` only on the narrowest item when a fix makes the code worse, never a
-crate- or module-level allow.
+Lints are configured in `[workspace.lints]` (root `Cargo.toml`, inherited by every crate with
+`[lints] workspace = true`) and `clippy.toml`; both are the statement of the rules they enforce, so
+this file does not repeat them. Never pass `-W clippy::…` group flags: they override the `allow`
+entries. The run must be clean. A duplicate crate version goes into `allowed-duplicate-crates` only
+when no newer upstream release clears it. Fix lints in code; `#[expect(lint, reason = "…")]` only on
+the narrowest item when a fix makes the code worse, never on a crate or module. A new rule a lint can
+enforce goes into that configuration, not here.
 
 Iterate with `cargo check -p <crate>` or a filtered `cargo test -p <crate> <name>`; run the full
 gate once before you finish. Parallel agents build with their own `CARGO_TARGET_DIR=target/<name>`.
@@ -44,7 +47,7 @@ Layer boundaries, not an index: open the crate's `//!` header for detail.
 | `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, shared constants |
 | `crates/gk-policy` | policy engine: compile, admit, counters. Pure: no I/O, no clock, time is passed in |
 | `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses tunnel traffic; only the join exchange speaks HTTP |
-| `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL and the only one that writes to stdout |
+| `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL |
 | `ui/shared`, `ui/web`, `ui/desktop` | shared components and API types, web UI, Tauri front end |
 | `ui/desktop/src-tauri` | `gatekeeper-desktop`: calls `gk-client`; the web view never touches keys or the network |
 
@@ -76,12 +79,11 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 **Rust — edition 2024 semantics** (write to these, don't port 2021 habits):
 - **Temporary scopes shrank.** Tail expressions and `if let` scrutinees drop temporaries earlier; `if let Some(x) = lock.lock().get(k)` no longer holds the guard through `else`. Restructure with a `let` binding rather than widening the scope.
 - **RPIT captures all in-scope lifetimes.** When a returned `impl Trait` must not borrow an argument, say so with `+ use<>`; don't reach for `Box<dyn …>` to shed a lifetime.
-- `unsafe_op_in_unsafe_fn` is warn-by-default and `extern` blocks are `unsafe extern`; `gen` is reserved.
+- `extern` blocks are `unsafe extern`; `gen` is reserved.
 
 **Dependencies:**
 - **Always the newest stable release, checked online, never from memory.** Rust: `cargo add <crate>`, declared once in `[workspace.dependencies]` and inherited with `{ workspace = true }`. npm: `npm install --save-exact --ignore-scripts <pkg>@latest`. No alpha, beta, rc or dev releases. If an upgrade breaks the build, fix our code instead of pinning back.
 - Prefer a crate already in the workspace (or already in `Cargo.lock`) over a second one doing the same job.
-- `russh` never goes below 0.67.1 (pre-auth denial-of-service fixes in 0.67.0).
 
 **Rust — errors:**
 - Libraries own one error type at their boundary (`thiserror`). In `gatekeeper` every variant of the HTTP error type maps to one status and code from the design's error table, rendered in the OpenAI or Anthropic shape in one place. Extend the enum with a variant instead of inventing a parallel type; never degrade to `Result<T, String>`.
@@ -89,25 +91,21 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 - Internal detail belongs in the variant and the log, not the response: the boundary decides what a caller sees.
 
 **Rust — panics, ownership, allocation:**
-- No `unwrap`/`expect` outside `#[cfg(test)]` unless the invariant is unrecoverable **and** the message or a comment says why it cannot fail. Request paths stay free of both.
-- Prefer borrowing (`&str`, `&[T]`, `&Path`) in params; owned only when ownership is required. No needless `String`↔`&str` conversions.
+- Panicking calls outside tests need an `#[expect]` whose reason says why they cannot fail. Request paths have none, not even with a reason.
+- Prefer borrowing (`&str`, `&[T]`, `&Path`) in params; owned only when ownership is required.
 - **Zero-copy first.** Prefer borrowing, ownership transfer, slices and shared buffers over deep-copying data. Deep-copy only when those approaches cannot satisfy the required ownership, lifetime or memory bounds.
-- **Cloning is a last resort, and every surviving `.clone()` must be load-bearing.** Try borrow, then move, then restructure. A value used once after its last read needs a move, not a copy. Never clone to silence the borrow checker, into an existing binding (`clone_from`), a `Copy` type, or a collection you only iterate. Tests are not exempt.
-- `Arc::clone(&x)` for refcount bumps, never bare `x.clone()` on an `Arc` (review-enforced).
-- Request and response bodies are `bytes::Bytes`: share, don't copy. Prefer iterators over index loops; never collect into a `Vec` just to iterate it once; `Vec::with_capacity` when the size is known.
+- **Cloning is a last resort, and every surviving `.clone()` must be load-bearing.** Try borrow, then move, then restructure. Never clone to silence the borrow checker or to iterate a collection. Tests are not exempt.
+- Request and response bodies are `bytes::Bytes`: share, don't copy. `Vec::with_capacity` when the size is known.
 - Avoid `Box<dyn Trait>` where generics work. No unnecessary `Arc`/locks/async primitives.
 - Minimise temporary allocations in hot paths: the proxy body rewrite, the SSE usage parser, `gk_policy` `admit`, and endpoint selection.
 
 **Rust — concurrency, async and SQLite:**
-- **Locks are `parking_lot`** (`Mutex`, `RwLock`), never `std::sync::Mutex`/`RwLock` (enforced by `clippy.toml`): no poisoning paths, faster uncontended. Prefer fine-grained or lock-free structures on hot paths (atomics, immutable snapshots in `ArcSwap`, moka caches) over one coarse lock; a lock's critical section never does I/O.
-- Never hold a guard across `.await` (`await_holding_lock`); acquire and drop inside a synchronous block.
+- Prefer fine-grained or lock-free structures on hot paths (atomics, immutable snapshots in `ArcSwap`, moka caches) over one coarse lock; a lock's critical section never does I/O.
+- Acquire and drop a lock guard inside a synchronous block.
 - `tokio` multi-threaded runtime. SQLite, filesystem walks, key derivation and other blocking work run on the blocking pool or the writer thread, never directly in an async handler.
 - Every `tokio::spawn` has a documented lifecycle: joined by its owner, or detached on purpose with the reason stated.
 - Work that must happen when a request ends (freeing a concurrency slot, recording usage) hangs on a guard's `Drop`, so a client disconnect cannot skip it.
 - SQL lives only in `crates/gatekeeper` and is parameterised; a value never reaches a statement by string formatting. WAL mode; writes go through the one writer thread in a `BEGIN IMMEDIATE` transaction. Writes that belong together share one transaction.
-
-**Rust — unsafe:**
-- The workspace is `unsafe`-free and should stay that way. Any `unsafe` block needs a `// SAFETY:` comment stating the invariant and why no safe API fits.
 
 **Idioms:** idiomatic Rust over clever abstractions; preserve existing module/naming conventions. Split a module by concern when it has several `pub` surfaces or a long private helper section.
 
@@ -130,7 +128,7 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 - **Rename or move → grep the old** name and wording across `crates/`, `ui/`, `docs/` and `README.md` and update every comment that still uses it.
 - **Change a rule → grep what restates it.** Better: state a rule once, on the type or function that implements it, and point there.
 
-**Disallowed unless justified:** clone-heavy ownership; owned `String`/`Vec` params where borrows suffice; collecting only to iterate once; unneeded boxing; blocking calls in async handlers; `std::sync` locks; coarse locks on hot paths; spawned tasks without a lifecycle; new error types where an existing variant fits; a primitive reimplemented where one exists; grab-bag `util`/`helpers`/`misc` modules; formatting-only rewrites of unrelated files.
+**Disallowed unless justified:** clone-heavy ownership; unneeded boxing; blocking calls in async handlers; coarse locks on hot paths; spawned tasks without a lifecycle; new error types where an existing variant fits; a primitive reimplemented where one exists; grab-bag `util`/`helpers`/`misc` modules; formatting-only rewrites of unrelated files.
 
 ## Tests
 
@@ -139,6 +137,7 @@ All non-trivial code **must** have test coverage before committing. Tests assert
 - Pure/logic functions get a `#[cfg(test)] mod tests` block in the same file.
 - Behaviour across the tunnel gets a test in `crates/gatekeeper/tests/`: the real server and `gk-client` on random ports with a mock upstream that records requests. The harness lives there once.
 - Fixtures live once: grep the test harness before writing one; a second copy is a finding.
+- Helpers of an integration-test file live in a `#[cfg(test)] mod`, otherwise the test exemptions in `clippy.toml` do not apply to them.
 - Every bug fix lands with a regression test that fails before the fix.
 - **Never make a failing test pass by weakening, constraining or reshaping the test when it exercises a valid corner case.** Fix the production code instead, and expand the test so the corner case is hit deterministically rather than by chance.
 - Tests that differ only in inputs and expected outputs are one table-driven test with the case in every assertion message.
