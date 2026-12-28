@@ -6,9 +6,11 @@ import type { ApiError } from "./client";
 
 type LoadedProps<T> = { query: UseQueryResult<T, ApiError>; children: (data: T) => ReactNode };
 
-/** Shows the data once it is there, a placeholder before, or the failure with a retry. */
+/**
+ * Shows the data once it is there and a placeholder before. A failure shows with a retry, above
+ * the data of an earlier answer if there is one, which keeps its place and so its state.
+ */
 export function Loaded<T>({ query, children }: LoadedProps<T>) {
-  if (query.data !== undefined) return children(query.data);
   if (query.isPending) {
     return (
       <div role="status" className="h-24 animate-pulse rounded-xl bg-hairline-faint">
@@ -17,11 +19,19 @@ export function Loaded<T>({ query, children }: LoadedProps<T>) {
     );
   }
   return (
-    <div role="alert" className="flex items-center gap-3 rounded-xl border border-danger/35 bg-danger/8 px-5 py-3">
-      <span className="text-danger">{query.error?.message}</span>
-      <Button size="small" className="ml-auto" onClick={() => void query.refetch()}>
-        Try again
-      </Button>
+    <div className="flex flex-col gap-5">
+      {query.isError && (
+        <div role="alert" className="flex items-center gap-3 rounded-xl border border-danger/35 bg-danger/8 px-5 py-3">
+          <p>
+            <span className="text-danger">{query.error.message}</span>
+            {query.data !== undefined && " What is shown below is not current."}
+          </p>
+          <Button size="small" className="ml-auto" onClick={() => void query.refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {query.data !== undefined && children(query.data)}
     </div>
   );
 }

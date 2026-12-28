@@ -1,0 +1,64 @@
+// @vitest-environment jsdom
+import type { MyModel, UsageBucket } from "@gatekeeper/shared/api";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactElement } from "react";
+import { afterEach, expect, test, vi } from "vitest";
+
+import { api } from "../api/client";
+import { queryClient } from "../api/query";
+import { Usage } from "./admin/Usage";
+import { Models } from "./user/Models";
+
+afterEach(() => {
+  cleanup();
+  queryClient.clear();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+const open = (page: ReactElement) =>
+  render(<QueryClientProvider client={queryClient}>{page}</QueryClientProvider>);
+
+test("an open Models page drops a path that is gone, also one of two of the same policy", async () => {
+  vi.useFakeTimers();
+  const path = { policy: "Engineering", rpm: null, concurrency: null, open_now: true, opens_at: null };
+  const model = (paths: MyModel["paths"]): MyModel[] => [
+    { id: 1, public_name: "m", display_name: "M", description: "", provider: "p", paths },
+  ];
+  const get = vi.spyOn(api, "get");
+  get.mockResolvedValue(model([{ ...path, qos: "high" }, { ...path, qos: "low" }]));
+  const { container } = open(<Models />);
+  const rows = () => [...container.querySelectorAll("tbody tr")].map((row) => row.textContent);
+  await act(() => vi.advanceTimersByTimeAsync(100));
+  expect(rows()).toEqual([
+    "EngineeringUnlimitedUnlimitedOpenHigh",
+    "EngineeringUnlimitedUnlimitedOpenLow",
+  ]);
+  get.mockResolvedValue(model([{ ...path, policy: "Other", qos: "normal" }]));
+  await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(rows()).toEqual(["OtherUnlimitedUnlimitedOpenNormal"]);
+});
+
+test("usage without a name can be chosen like any other row", async () => {
+  const bucket = (key: string | null, requests: number): UsageBucket => ({
+    ts: new Date().setHours(0, 0, 0, 0),
+    key,
+    requests,
+    tok_in: requests,
+    tok_cache_read: 0,
+    tok_cache_write: 0,
+    tok_out: 0,
+    cost_nusd: 0,
+    queued_ms: 0,
+  });
+  vi.spyOn(api, "get").mockResolvedValue([bucket("vllm", 5), bucket(null, 3)]);
+  open(<Usage />);
+  const requests = () => screen.getAllByRole("heading", { name: "Requests" })[0]!.nextSibling;
+  const unknown = await screen.findByRole("button", { name: "Unknown", pressed: false });
+  expect(requests()?.textContent).toBe("8");
+  fireEvent.click(unknown);
+  expect(requests()?.textContent).toBe("3");
+  fireEvent.click(screen.getByRole("button", { name: "Unknown", pressed: true }));
+  expect(requests()?.textContent).toBe("8");
+});
