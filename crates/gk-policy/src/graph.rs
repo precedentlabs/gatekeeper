@@ -95,25 +95,25 @@ fn broken(block: Option<&Block>, rule: GraphRule) -> Result<(), GraphError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::document::{BlockSettings, Edge};
 
-    const ALICE: Target = Target::User { user_id: 1 };
-    const BOB: Target = Target::User { user_id: 2 };
-    const TEAM: Target = Target::Group { group_id: 1 };
-    const OPENAI: Target = Target::Provider { provider_id: 10 };
-    const VLLM: Target = Target::Provider { provider_id: 20 };
-    const GPT: Target = Target::Model { model_id: 100 };
-    const GPT_MINI: Target = Target::Model { model_id: 101 };
-    const LLAMA: Target = Target::Model { model_id: 200 };
+    pub const ALICE: Target = Target::User { user_id: 1 };
+    pub const BOB: Target = Target::User { user_id: 2 };
+    pub const TEAM: Target = Target::Group { group_id: 1 };
+    pub const OPENAI: Target = Target::Provider { provider_id: 10 };
+    pub const VLLM: Target = Target::Provider { provider_id: 20 };
+    pub const GPT: Target = Target::Model { model_id: 100 };
+    pub const GPT_MINI: Target = Target::Model { model_id: 101 };
+    pub const LLAMA: Target = Target::Model { model_id: 200 };
     const UNKNOWN: Target = Target::Model { model_id: 999 };
 
-    type Links<'a> = &'a [(u128, u128)];
+    pub type Links<'a> = &'a [(u128, u128)];
     type Broken = (Option<u128>, GraphRule);
 
     /// Blocks get their position as id; an edge may name a position that has no block.
-    fn policy(targets: &[Target], edges: Links<'_>) -> Policy {
+    pub fn policy(targets: &[Target], edges: Links<'_>) -> Policy {
         Policy {
             id: Uuid::from_u128(1000),
             name: "test".to_owned(),

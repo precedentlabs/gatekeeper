@@ -2,17 +2,29 @@
 //!
 //! Pure: no I/O and no clock, the current time is passed in.
 
+mod admit;
+pub mod compile;
+pub mod counters;
+mod describe;
 mod document;
-mod graph;
+pub mod graph;
+mod window;
 
 use std::time::Duration;
 
+pub use compile::{Compiled, Engine};
+pub use counters::{Counters, Permit};
+pub use describe::{LimitUse, ModelAccess, PathAccess, Via};
 pub use document::{
     Block, BlockSettings, Counting, Edge, Limit, Policy, PolicySet, Qos, Target, Weekday, Window,
     Windows,
 };
 pub use graph::{GraphError, GraphRule, validate};
 use jiff::ZonedDateTime;
+pub use window::Schedule;
+
+/// When to try again after [`Denial::Concurrency`]: nobody knows when a running request ends.
+pub const CONCURRENCY_RETRY: Duration = Duration::from_secs(2);
 
 /// Why a request is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
