@@ -127,6 +127,8 @@ pub struct Invite { pub host: String, pub port: u16, pub fingerprint: Fingerprin
 impl Invite { pub fn encode(&self) -> String; pub fn decode(s: &str) -> Result<Self, InviteError>; }
 pub fn code_hash(code: &[u8; 32]) -> [u8; 48];
 pub fn is_valid_address(host: &str, port: u16) -> bool;                 // invite.rs; also for `public_address`
+pub struct JoinRequest { pub code: [u8; 32], pub key_name: String }     // join.rs, body of POST /join; no Debug
+pub struct JoinReply { pub username: String, pub is_admin: bool }
 pub mod private_file { pub fn create(..); pub fn read(path: &Path) -> io::Result<..>; } // read refuses a file others can access (Unix)
 ```
 
@@ -165,6 +167,7 @@ impl Db {
 
 // gatekeeper: state
 pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
+    pub host_fingerprint: Fingerprint,        // goes into every invite
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
     pub proxy: ProxyState }
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
