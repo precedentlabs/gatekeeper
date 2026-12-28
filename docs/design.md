@@ -123,11 +123,11 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 
 **Admin is a property of a key.** For an admin invite the client requires a passphrase, stores the profile separately (default local port 8081) and never offers to remember that passphrase.
 
-**`gk-client`:** `Profile { id, name, server_host, server_port, host_fingerprint, username, key_path, bind_addr, bind_port, is_admin, connect_on_start }` in `<config dir>/gatekeeper/client.toml`, keys in `keys/` beside it. States: `Disconnected, Connecting, Connected, Reconnecting{attempt, next_in}, Failed{reason}`.
+**`gk-client`:** `Profile { id, name, server_host, server_port, host_fingerprint, username, key_path, bind_addr, bind_port, is_admin, connect_on_start }` in `<config dir>/gatekeeper/client.toml`, keys in `keys/` beside it; `client.lock` guards changes to the file. States: `Disconnected, Connecting, Connected, Reconnecting{attempt, next_in}, Failed{reason}`.
 
 - The local listener binds first and stays bound while reconnecting. A connection arriving while the tunnel is down waits up to 30 s, then receives a plain `HTTP/1.1 503`.
 - Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and copies both ways; when the server has answered and closed, the rest of an upload is drained so that the answer is readable. At most 256 local connections at once; more wait in the listen backlog. The client never parses tunnel traffic; only the join exchange speaks HTTP.
-- Backoff 1, 2, 4 ... 30 s with jitter; it starts over only after a session of at least 30 s. Keepalive every 15 s, 2 misses means reconnect.
+- Backoff 1, 2, 4 ... 30 s with jitter; it starts over only after a session of at least 30 s. Keepalive every 15 s, 2 misses means reconnect. A connection that takes no data for 60 s, or a server that sends more than 64 MiB while it takes none, also means reconnect.
 - Wrong host key, rejected login or a server without the required algorithms (such as a plain OpenSSH server): `Failed` with the reason, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
 
 ### 3. Pass-through proxy
