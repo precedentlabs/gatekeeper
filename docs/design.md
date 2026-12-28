@@ -91,7 +91,7 @@ model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, price_in, p
 policy(id TEXT, name UNIQUE, timezone, enabled, sort, version)
 policy_block(id TEXT, policy_id CASCADE, kind, user_id/group_id/provider_id/model_id NULL CASCADE, settings JSON, x, y)
 policy_edge(policy_id CASCADE, from_block CASCADE, to_block CASCADE, PK(from_block, to_block))
-usage(id, ts, user_id, username, key_id, model_id, model_name, endpoint_id, endpoint_name, api, status, error_code,
+usage(id, ts, user_id, username, key_id, model_id, model_name, provider_name, endpoint_id, endpoint_name, api, status, error_code,
       queued_ms, duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated,
       conn_id, ip, user_agent, bytes_in, bytes_out)   -- no foreign keys; indexes on (ts) and (user_id, ts)
 audit_event(id, ts, severity, kind, user_id, username, key_fingerprint, conn_id, ip, target, detail JSON, count, hash)   -- step 12; no foreign keys; never updated

@@ -109,6 +109,7 @@ None. The pinned seams below take its place.
 | `shared/src/{theme.css,components/,api.ts}` | Visual language, shadcn primitives, wire types |
 | `web/src/api/` | fetch wrapper (CSRF header), query hooks |
 | `web/src/pages/user/`, `pages/admin/` | One file per page |
+| `web/src/charts/` | Usage range picker, series, charts and totals |
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
 | `desktop/src/` | Connections, add, edit |
 | `desktop/src-tauri/src/{main,commands,tray,window,secrets}.rs` | Commands, tray, close behaviour, keychain |
@@ -563,6 +564,27 @@ impl Audit {                                                                    
 }
 ```
 
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+
+| Kind | `detail` |
+|---|---|
+| `login.accepted` | `client_version`, `is_admin`, `new_ip` |
+| `login.refused` | `reason`: `unknown_key`, `wrong_user`, `user_disabled`; the offered key is in `key_fingerprint` |
+| `login.burst` | `by`: `ip`, `username`; `attempts` |
+| `login.preauth_dropped` | `reason`: `timeout`, `ip_limit`, `total_limit` |
+| `connection.closed` | `reason`: `client`, `keepalive`, `disabled`, `key_removed`, `shutdown`; `duration_ms`, `bytes_in`, `bytes_out` as seen by the server |
+| `tunnel.refused` | `channel`, `host?`, `port?` |
+| `invite.created` | `is_admin`; the actor is the creator, none for the command line |
+| `invite.used` | `is_admin`; the joining key is in `key_fingerprint` |
+| `invite.refused` | `reason`: `unknown`, `used`, `expired`, `rate_limited`; `is_admin?` |
+| `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
+| `admin.denied` | `method`, `path` |
+| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"` |
+| `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy` |
+| `audit.purged` | `entries`, `from`, `to` (ms) |
+| any refusal merged by flood control | only `reason` and `since` (ms); no target or connection id |
+
+- In the access review, `windows` is text: `always`, or like `mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC`.
 - Every mutating store function takes the `Actor` and appends its entry itself, so no caller can forget it.
 - `gatekeeper/src/export.rs` follows `audit_event` and `usage` by id; `gatekeeper/src/retention.rs` purges both daily, reading the periods from `gatekeeper/src/store/settings.rs` at each run. An entry not yet exported is not purged while the export is on.
 - `gatekeeper/src/store/audit.rs` holds the filtered page query, `gatekeeper/src/api/{audit,access_review}.rs` the routes.
