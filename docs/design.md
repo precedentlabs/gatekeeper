@@ -227,7 +227,7 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
 
 **Several paths for one user and model:** a path from the user's own block replaces all group paths, so an individual setting can tighten or loosen a group's. Otherwise group paths are tried in order of policy `sort`, then block id, and the first one that admits is used and charged. If all refuse, return the refusal with the shortest wait.
 
-**Time windows** use the policy's IANA timezone (default: server `timezone`). `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off.
+**Time windows** use the policy's IANA timezone (required; the editor preselects the browser's zone). The server's `timezone` is for usage reports. `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off.
 
 API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
 
@@ -263,7 +263,7 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 - `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12).
-- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days}`, whole numbers from 30 to 3650, else 400 `invalid_request`; the answer adds how many entries each value would remove at the next purge.
+- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days}`, whole numbers from 30 to 3650, else 400 `invalid_request`; the answer adds how many entries each value would remove at the next purge. `GET` with both values as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
 
 ### 8. Web UI
 
