@@ -209,12 +209,13 @@ impl Compiled {
     pub fn check_open(&self, user: i64, model: i64, now: Timestamp) -> Result<(), Denial>; // count_tokens
     pub fn can_use(&self, user: i64, model: i64) -> bool;
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
-    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess>;
+    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess<'_>>;   // borrows windows and names
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
 #[derive(Clone, Default)] pub struct Counters(Arc<Mutex<Inner>>);
-pub struct Permit { /* Counters, running slot, Arc<Path> */ }  // Drop frees the slot
+pub struct Permit { /* class, running slot (Counters + key) */ }  // Drop frees the slot
+pub const CONCURRENCY_RETRY: Duration;            // the `retry-after` of a full concurrency limit
 impl Permit { pub fn qos(&self) -> Qos; }
 ```
 

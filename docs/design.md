@@ -227,7 +227,7 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
 
 **Several paths for one user and model:** a path from the user's own block replaces all group paths, so an individual setting can tighten or loosen a group's. Otherwise group paths are tried in order of policy `sort`, then block id, and the first one that admits is used and charged. If all refuse, return the refusal with the shortest wait.
 
-**Time windows** use the policy's IANA timezone (required; the editor preselects the browser's zone). The server's `timezone` is for usage reports. `to <= from` crosses midnight and belongs to the start day. Requests already running are not cut off.
+**Time windows** use the policy's IANA timezone (required; the editor preselects the browser's zone). The server's `timezone` is for usage reports. `to <= from` crosses midnight and belongs to the start day. Where a clock change skips a window's start or end, the jump takes its place; a repeated hour counts the first time. An unknown timezone is refused when a policy is saved. Requests already running are not cut off.
 
 API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
 
