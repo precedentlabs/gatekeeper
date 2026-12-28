@@ -1,0 +1,202 @@
+//! `POST /join`: redeems an invite for the key that authenticated the connection. It is the only
+//! route a join-only connection reaches.
+
+use std::{net::IpAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Extension, Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
+    routing::post,
+};
+use gk_proto::join::{JoinReply, JoinRequest};
+use jiff::Timestamp;
+use serde_json::Map;
+use tokio::time::Instant;
+
+use crate::{
+    attempts::{Attempts, network},
+    audit::{Event, Kind, REASON, Severity},
+    error::ApiError,
+    router,
+    ssh::JoinPeer,
+    state::AppState,
+    store::invites::{self, Redeemed, Redemption},
+};
+
+const MAX_BODY: usize = 4 * 1024;
+
+#[derive(Clone)]
+struct Joining {
+    state: Arc<AppState>,
+    /// By [`network`].
+    attempts: Arc<Attempts<IpAddr>>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let routes = Router::new()
+        .route("/join", post(join))
+        .layer(DefaultBodyLimit::max(MAX_BODY));
+    router::guarded(routes, Arc::clone(&state)).with_state(Joining {
+        state,
+        attempts: Arc::new(Attempts::new(5, Duration::from_mins(1))),
+    })
+}
+
+async fn join(
+    State(joining): State<Joining>,
+    Extension(peer): Extension<JoinPeer>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<JoinReply>, ApiError> {
+    if !joining.attempts.allow(&network(peer.ip), Instant::now()) {
+        joining.refused(&peer, "rate_limited", None);
+        return Err(ApiError::JoinRateLimited);
+    }
+    let body = body.map_err(|_| ApiError::TooLarge)?;
+    // The parser's own message could quote the code.
+    let request: JoinRequest = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::InvalidRequest("The body must be {\"code\", \"key_name\"}."))?;
+    let redeemed = joining.state.db.write({
+        let peer = peer.clone();
+        move |transaction| {
+            let redemption = Redemption {
+                code: &request.code,
+                key_name: &request.key_name,
+                public_key: &peer.key,
+            };
+            invites::redeem(transaction, Timestamp::now(), (&peer).into(), &redemption)
+        }
+    });
+    match redeemed.await? {
+        Redeemed::Joined { username, is_admin } => Ok(Json(JoinReply { username, is_admin })),
+        Redeemed::Refused { reason, invite } => {
+            joining.refused(&peer, reason, invite);
+            Err(ApiError::InvalidInvite)
+        }
+    }
+}
+
+impl Joining {
+    fn refused(&self, peer: &JoinPeer, reason: &'static str, invite: Option<(String, bool)>) {
+        let mut detail = Map::from_iter([(REASON.to_owned(), reason.into())]);
+        let target = invite.map(|(username, is_admin)| {
+            detail.insert("is_admin".to_owned(), is_admin.into());
+            username.into()
+        });
+        self.state.audit.note(&Event {
+            kind: Kind::InviteRefused,
+            severity: Severity::Warning,
+            actor: peer.into(),
+            target,
+            detail,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use jiff::ToSpan as _;
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::{server::testing, store::testing::key};
+
+    async fn invite(state: &AppState, created_at: Timestamp) -> [u8; 32] {
+        let created = crate::store::testing::invite(&state.db, created_at, false).await;
+        created.expect("creates").invite.code
+    }
+
+    fn peer(last: u8) -> JoinPeer {
+        JoinPeer::new(key(), [192, 0, 2, last].into())
+    }
+
+    async fn post(router: &Router, peer: &JoinPeer, body: String) -> (StatusCode, String) {
+        let request = Request::post("/join")
+            .header("host", "localhost")
+            .extension(peer.clone())
+            .body(Body::from(body))
+            .expect("a valid request");
+        let response = router.clone().oneshot(request).await.expect("infallible");
+        let status = response.status();
+        let body = response.into_body().collect().await.expect("a short body");
+        let body = String::from_utf8(body.to_bytes().to_vec()).expect("JSON");
+        (status, body)
+    }
+
+    fn body(code: [u8; 32]) -> String {
+        let key_name = "laptop".to_owned();
+        serde_json::to_string(&JoinRequest { code, key_name }).expect("serialises")
+    }
+
+    #[tokio::test]
+    async fn an_invite_registers_the_key_of_the_connection_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = testing::state(&dir);
+        let router = router(Arc::clone(&state));
+        let code = invite(&state, Timestamp::now()).await;
+        let (first, second) = (peer(1), peer(2));
+        let answers = tokio::join!(
+            post(&router, &first, body(code)),
+            post(&router, &second, body(code))
+        );
+        let joined = r#"{"username":"bob","is_admin":false}"#.to_owned();
+        let (winner, refused) = match answers {
+            ((StatusCode::OK, reply), refused) if reply == joined => (first, refused),
+            (refused, (StatusCode::OK, reply)) if reply == joined => (second, refused),
+            answers => panic!("{answers:?}"),
+        };
+        let unknown = post(&router, &peer(3), body([0; 32])).await;
+        assert_eq!(refused, unknown, "the answers must not tell them apart");
+        assert_eq!(unknown.0, StatusCode::BAD_REQUEST);
+        assert!(unknown.1.contains("invalid_invite"), "{}", unknown.1);
+
+        let code = invite(&state, Timestamp::now() - 96.hours()).await;
+        let expired = post(&router, &peer(4), body(code)).await;
+        assert_eq!(expired, unknown, "expired");
+
+        let owner = state
+            .db
+            .read(move |conn| crate::store::keys::owner(conn, &winner.key_fingerprint))
+            .await
+            .expect("a valid query");
+        assert_eq!(owner.expect("registered").username, "bob");
+    }
+
+    #[tokio::test]
+    async fn the_sixth_attempt_in_a_minute_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = testing::state(&dir);
+        let router = router(Arc::clone(&state));
+        let code = invite(&state, Timestamp::now()).await;
+        let mut peer = peer(1);
+        for (body, code) in [
+            (String::new(), "invalid_request"),
+            ("{}".to_owned(), "invalid_request"),
+            (" ".repeat(MAX_BODY + 1), "request_too_large"),
+            (body([0; 32]), "invalid_invite"),
+            (body([1; 32]), "invalid_invite"),
+            (body(code), "join_rate_limited"),
+        ] {
+            let answer = post(&router, &peer, body).await.1;
+            assert!(answer.contains(code), "{answer} instead of {code}");
+        }
+        for (ip, expected) in [
+            ("2001:db8::1", StatusCode::BAD_REQUEST),
+            ("2001:db8::2", StatusCode::BAD_REQUEST),
+            ("2001:db8::3", StatusCode::BAD_REQUEST),
+            ("2001:db8::4", StatusCode::BAD_REQUEST),
+            ("2001:db8::5", StatusCode::BAD_REQUEST),
+            ("2001:db8::6", StatusCode::TOO_MANY_REQUESTS),
+            ("2001:db8:0:1::1", StatusCode::BAD_REQUEST),
+        ] {
+            peer.ip = ip.parse().expect("an IP");
+            let status = post(&router, &peer, body([0; 32])).await.0;
+            assert_eq!(status, expected, "{ip}");
+        }
+        peer.ip = [192, 0, 2, 9].into();
+        assert_eq!(post(&router, &peer, body(code)).await.0, StatusCode::OK);
+    }
+}

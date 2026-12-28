@@ -1,13 +1,20 @@
 //! `GateKeeper`: an LLM gateway reached only through a post-quantum SSH tunnel. This crate is the SSH
 //! server, the HTTP routes, the proxy, the database and the command line.
 
+pub mod attempts;
 pub mod audit;
 pub mod catalog;
+pub mod cli;
 pub mod config;
 pub mod conns;
 pub mod db;
 pub mod error;
+pub mod guard;
+pub mod join;
 pub mod prices;
+pub mod router;
 pub mod seal;
+pub mod server;
+pub mod ssh;
 pub mod state;
 pub mod store;

@@ -53,7 +53,7 @@ test("every kind of the fixtures reads as a sentence", () => {
     "login.accepted": "alice signed in with an admin key from 10.20.0.14",
     "connection.closed":
       "bob disconnected from 10.20.0.31 after 2 h 5 min (14.3 MB received, 2.1 MB sent): the client stopped answering",
-    "admin.changed": "alice created admin key “bob-admin”",
+    "admin.changed": "alice created admin key “bob/bob-admin”",
     "access.refused": "Refused bob from 10.20.0.31 the model “gpt-5”: not allowed for this user",
     "login.burst": "10 refused sign-ins within 10 minutes from 203.0.113.77",
     "login.refused": "Refused a sign-in as “root” from 203.0.113.77: the key is not registered",

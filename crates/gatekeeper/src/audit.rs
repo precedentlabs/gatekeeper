@@ -19,7 +19,7 @@ use self::flood::{Flood, Source};
 use crate::db::Db;
 
 /// The key in [`Event::detail`] that says why something was refused. Repeated refusals are counted
-/// per kind, IP, user and this value.
+/// per kind, IP (IPv6: /64), user and this value.
 pub const REASON: &str = "reason";
 
 /// Longest text of an entry, in characters.
@@ -234,7 +234,7 @@ impl Audit {
         let source = event.kind.is_refusal().then(|| Source::of(event));
         let mut flood = self.flood.lock();
         let mut records = flood.take_due(now);
-        let is_written = source.is_none_or(|source| flood.is_first(source, now));
+        let is_written = source.is_none_or(|source| flood.is_first(source, event.actor.ip, now));
         drop(flood);
         if is_written {
             records.push(Record::new(now, event, 1));
@@ -260,17 +260,22 @@ impl Audit {
     }
 }
 
-/// Cuts to [`MAX_TEXT`] characters and escapes control characters and those that reorder or break
-/// a displayed line. Apply once: the escaped text may be longer.
+/// Control characters and those that reorder or break a displayed line.
+pub fn is_unsafe_to_display(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Cuts to [`MAX_TEXT`] characters and escapes those that are unsafe to display. Apply once: the
+/// escaped text may be longer.
 fn clean(text: &str) -> String {
     let text = cut(text);
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {
-        let reorders = matches!(
-            c,
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        );
-        if reorders || c.is_control() {
+        if is_unsafe_to_display(c) {
             clean.extend(c.escape_default());
         } else {
             clean.push(c);
@@ -528,6 +533,7 @@ mod tests {
     #[test]
     fn only_equal_refusals_are_counted_together() {
         let ip = |last| IpAddr::from([192, 0, 2, last]);
+        let ipv6 = |ip: &str| ip.parse().expect("an IP");
         let mut other_reason = refusal(Kind::LoginRefused, ip(1));
         other_reason.detail = detail("user_disabled");
         let mut other_user = refusal(Kind::LoginRefused, ip(1));
@@ -538,9 +544,19 @@ mod tests {
             refusal(Kind::TunnelRefused, ip(1)),
             other_reason,
             other_user,
+            refusal(Kind::LoginRefused, ipv6("2001:db8:0:1::1")),
+            refusal(Kind::LoginRefused, ipv6("2001:db8::1")),
         ];
-        let records = written(|audit| events.iter().for_each(|event| audit.note_at(NOW, event)));
-        assert_eq!(records.len(), events.len());
+        let same_network = refusal(Kind::LoginRefused, ipv6("2001:db8::2"));
+        let records = written(|audit| {
+            for event in events.iter().chain([&same_network]) {
+                audit.note_at(NOW, event);
+            }
+            audit.flush();
+        });
+        let ips: Vec<_> = records.iter().map(|r| r.ip.as_deref()).collect();
+        assert_eq!(ips.len(), events.len() + 1);
+        assert_eq!(ips[events.len() - 1..], [Some("2001:db8::1"); 2]);
     }
 
     #[test]
@@ -569,13 +585,16 @@ mod tests {
 
     #[test]
     fn the_table_of_counts_is_bounded_and_loses_nothing() {
-        let source = |kind, n: u32| Source::of(&refusal(kind, IpAddr::from(n.to_be_bytes())));
+        let is_first = |flood: &mut Flood, kind, n: u32| {
+            let ip = IpAddr::from(n.to_be_bytes());
+            flood.is_first(Source::of(&refusal(kind, ip)), Some(ip), NOW)
+        };
         let mut flood = Flood::default();
-        let first = (0..20_000).filter(|&n| flood.is_first(source(Kind::LoginRefused, n), NOW));
+        let first = (0..20_000).filter(|&n| is_first(&mut flood, Kind::LoginRefused, n));
         assert_eq!(first.count(), 10_000);
-        assert!(!flood.is_first(source(Kind::GuardBlocked, 1), NOW));
+        assert!(!is_first(&mut flood, Kind::GuardBlocked, 1));
         assert!(
-            !flood.is_first(source(Kind::LoginRefused, 1), NOW),
+            !is_first(&mut flood, Kind::LoginRefused, 1),
             "still counted on its own"
         );
         assert_eq!(

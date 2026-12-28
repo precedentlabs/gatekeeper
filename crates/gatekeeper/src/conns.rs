@@ -12,6 +12,10 @@ use jiff::Timestamp;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+/// Connections of one key at once. Not per user: a stolen key must not lock its owner out of the
+/// others.
+pub const MAX_PER_KEY: usize = 16;
+
 /// How many connection ids each second between two server starts provides.
 const IDS_PER_SECOND: u64 = 100_000;
 
@@ -45,11 +49,16 @@ impl Conns {
         }
     }
 
-    /// Read the key's row again after this: a change committed before it did not see the entry.
-    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> ConnGuard {
+    /// `None` when the key has [`MAX_PER_KEY`] connections already. Otherwise read the key's row
+    /// again after this: a change committed before it did not see the entry.
+    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard> {
+        let mut open = self.open.lock();
+        if open.values().filter(|conn| conn.key_id == key_id).count() >= MAX_PER_KEY {
+            return None;
+        }
         let conn_id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let close = CancellationToken::new();
-        self.open.lock().insert(
+        open.insert(
             conn_id,
             Conn {
                 user_id,
@@ -57,11 +66,12 @@ impl Conns {
                 close: close.clone(),
             },
         );
-        ConnGuard {
+        drop(open);
+        Some(ConnGuard {
             conn_id,
             close,
             conns: Arc::clone(self),
-        }
+        })
     }
 
     /// Call after the change is committed.
@@ -93,12 +103,17 @@ mod tests {
 
     const STARTED: Timestamp = Timestamp::constant(1_800_000_000, 0);
 
+    fn register(conns: &Arc<Conns>, user_id: i64, key_id: i64) -> ConnGuard {
+        let conn = conns.register(user_id, key_id);
+        conn.expect("below the limit")
+    }
+
     #[test]
     fn closes_only_the_connections_of_the_user_or_key() {
         let conns = Arc::new(Conns::new(STARTED));
-        let laptop = conns.register(1, 10);
-        let desktop = conns.register(1, 11);
-        let other = conns.register(2, 20);
+        let laptop = register(&conns, 1, 10);
+        let desktop = register(&conns, 1, 11);
+        let other = register(&conns, 2, 20);
         let closed = || [&laptop, &desktop, &other].map(|conn| conn.close.is_cancelled());
 
         conns.close_key(11);
@@ -111,7 +126,7 @@ mod tests {
     fn ids_do_not_repeat_after_a_restart() {
         let first_ids = |second| {
             let conns = Arc::new(Conns::new(Timestamp::constant(second, 0)));
-            [(); 2].map(|()| conns.register(1, 10).conn_id)
+            [(); 2].map(|()| register(&conns, 1, 10).conn_id)
         };
         let [first, second] = first_ids(1_800_000_000);
         assert_eq!(second, first + 1);
@@ -121,14 +136,17 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_connection_leaves_the_registry() {
+    fn a_key_has_at_most_16_connections_until_one_is_dropped() {
         let conns = Arc::new(Conns::new(STARTED));
-        let first = conns.register(1, 10);
-        let second = conns.register(1, 10);
-        drop(first);
+        let mut open: Vec<_> = (0..16).map(|_| register(&conns, 1, 10)).collect();
+        assert!(conns.register(1, 10).is_none(), "one too many");
+        let other = register(&conns, 1, 11);
+        open.pop();
+        open.push(register(&conns, 1, 10));
+        drop(open);
         assert_eq!(
             conns.open.lock().keys().copied().collect::<Vec<_>>(),
-            [second.conn_id]
+            [other.conn_id]
         );
     }
 }

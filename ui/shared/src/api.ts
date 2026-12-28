@@ -269,7 +269,7 @@ export type AuditDetails = {
   "login.accepted": { client_version: string; is_admin: boolean; new_ip: boolean };
   /** `key_fingerprint` is the offered key. */
   "login.refused":
-    { reason: "unknown_key" | "wrong_user" | "user_disabled"; since?: number } | TooManySources;
+    { reason: "unknown_key" | "wrong_user" | "user_disabled" | "too_many_connections"; since?: number } | TooManySources;
   "login.burst": { by: "ip" | "username"; attempts: number };
   "login.preauth_dropped":
     { reason: "timeout" | "ip_limit" | "total_limit"; since?: number } | TooManySources;
