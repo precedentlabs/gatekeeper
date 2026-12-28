@@ -65,7 +65,8 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 - Secrets (invite codes, API keys, passphrases, private keys, `master.key`) and prompt or response
   text never reach a log line, an error message, a table or an API response. Types holding a
   secret do not derive `Debug`.
-- "Model unknown" and "model not allowed" are indistinguishable to the caller.
+- "Model unknown" and "model not allowed" are indistinguishable to the caller; the audit log tells them apart.
+- **Every security-relevant event is audited** (`docs/design.md` step 12). A change to users, keys, invites, groups, providers, models, prices or policies writes its audit entry in the same transaction.
 - Security decisions are made on the value that is sent upstream, never on a separately parsed copy.
 
 ## Code style

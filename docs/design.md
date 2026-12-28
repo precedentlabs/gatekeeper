@@ -16,7 +16,7 @@ Steps are ordered. Each ends with a building tree and its own passing tests. Ste
 
 ### 1. Workspace and crypto profile
 
-`git init`. Cargo workspace, edition 2024, `rust-version = "1.92"` (highest minimum among the dependencies, set by Tauri), `rust-toolchain.toml` with `channel = "stable"`, `license = "PolyForm-Noncommercial-1.0.0"`, `publish = false` (the crates.io name `gatekeeper` is taken by a SOCKS proxy).
+`git init`. Cargo workspace, edition 2024, `rust-version = "1.95"` (highest minimum among the dependencies, set by parking_lot), `rust-toolchain.toml` with `channel = "stable"`, `license = "PolyForm-Noncommercial-1.0.0"`, `publish = false` (the crates.io name `gatekeeper` is taken by a SOCKS proxy).
 
 ```
 crates/gk-proto/     crypto profile, invite format, constants
@@ -67,7 +67,7 @@ Fingerprints everywhere use `HashAlg::Sha512`. Keys are created with `PrivateKey
 - `server::Config`: `methods` = PublicKey only, `max_auth_attempts` 3, `max_channels` 256, `inactivity_timeout` None, `keepalive_interval` 30 s, `keepalive_max` 3, `nodelay` true, `server_id` `SSH-2.0-GateKeeper`.
 - `auth_publickey_offered` and `auth_publickey`: look up the key by fingerprint; accept only if its owner is enabled and the owner's username equals the SSH username. SSH username `join` accepts any `ssh-mldsa87-p384` key but marks the connection as join-only.
 - `channel_open_direct_tcpip`: accept only `gatekeeper:80` (normal connection) or `join:80` (join-only connection). Everything else gets `ChannelOpenFailure::AdministrativelyProhibited`. The server never opens a TCP connection on a client's behalf. Session, X11, streamlocal and reverse-forward requests are rejected.
-- An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { user_id, username, key_id, is_admin_key, conn_id }`. This is the only source of identity; no header is trusted.
+- An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { user_id, username, key_id, key_fingerprint, is_admin_key, conn_id, ip }`. This is the only source of identity; no header is trusted.
 - A registry maps `conn_id` to `(user_id, key_id, CancellationToken)`. Disabling a user, deleting a key or changing its admin flag commits first, then cancels the token; the connection task tries `handle.disconnect(...)` for at most 500 ms and then drops the session future. After login the key row is read again once the connection is registered, so a disable cannot race with a login.
 
 **Local-request guard** (middleware on every route). The tunnel port is reachable by web pages and local programs, so:
@@ -92,14 +92,19 @@ policy(id TEXT, name UNIQUE, timezone, enabled, sort, version)
 policy_block(id TEXT, policy_id CASCADE, kind, user_id/group_id/provider_id/model_id NULL CASCADE, settings JSON, x, y)
 policy_edge(policy_id CASCADE, from_block CASCADE, to_block CASCADE, PK(from_block, to_block))
 usage(id, ts, user_id, username, key_id, model_id, model_name, endpoint_id, endpoint_name, api, status, error_code,
-      queued_ms, duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated)   -- no foreign keys; indexes on (ts) and (user_id, ts)
+      queued_ms, duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated,
+      conn_id, ip, user_agent, bytes_in, bytes_out)   -- no foreign keys; indexes on (ts) and (user_id, ts)
+audit_event(id, ts, severity, kind, user_id, username, key_fingerprint, conn_id, ip, target, detail JSON, count, hash)   -- step 12; no foreign keys; never updated
+audit_anchor(id, hash)      -- one row: last entry removed by retention
+export_cursor(stream, last_id)
+setting(key PRIMARY KEY, value JSON)   -- set in the web UI: audit_retention_days, usage_retention_days
 ```
 
 Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
 
 **Upstream API keys** are encrypted at rest with AES-256-GCM (aws-lc-rs, random 96-bit nonce prefixed, endpoint id as associated data). The 32-byte key lives in `data_dir/master.key`. The API never returns a stored key, only `has_api_key: true`.
 
-**Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `usage_retention_days` (365, purged daily).
+**Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `audit_file` (`<data_dir>/audit.jsonl`, empty = off), `audit_file_max_mib` (100), `audit_file_keep` (10).
 
 **CLI**
 
@@ -108,6 +113,7 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 | `gatekeeper init --config F --public-address H:P --admin NAME` | Creates config, database, host key, master key and the user; prints one admin invite and one everyday invite. Refuses if the database exists. Secret files 0600 on Unix |
 | `gatekeeper serve --config F` | Runs the server |
 | `gatekeeper invite NAME [--admin] --config F` | New invite on the server host; recovery path for a lost admin key |
+| `gatekeeper audit verify --config F` | Checks the audit log's hash chain; names the first broken entry and exits non-zero |
 | `gatekeeper join INVITE [--profile P]` | Creates a key, registers it, saves a profile |
 | `gatekeeper connect [--profile P]` | Runs the tunnel in the foreground; needed for headless machines and tests |
 
@@ -256,6 +262,8 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 - **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests starting from then on, without a restart; recorded costs never change.
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
+- `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12).
+- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days}`, whole numbers from 30 to 3650, else 400 `invalid_request`; the answer adds how many entries each value would remove at the next purge.
 
 ### 8. Web UI
 
@@ -264,7 +272,7 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - **Visual language**, as CSS variables in `ui/shared` with a dark and a light set: flat tonal layers and 1px hairlines, no shadows or gradients; system font stack, 13px body, nothing below 11px; 32px controls, 6px control and 10px card corners; one blue accent for selection, primary action and the main series; amber, red and green only for state; fixed colours for input, output, cache read and cache write; tabular figures, numeric columns right-aligned, units muted. Motion is state feedback only and stops under `prefers-reduced-motion`. No web fonts or external assets.
 - **User pages:** Overview (own requests, tokens, cost over time), Models (allowed models, limits, current use, QoS class), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
 - **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored.
-- **Admin pages:** Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage.
+- **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage.
 - **Prices page:** one table over all published models and their endpoints, filter by provider and text, four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its reported cost is incomplete.
 
 ### 9. Visual policy editor
@@ -304,6 +312,34 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Development:** build prerequisites and gate commands link to `AGENTS.md`; design links to `docs/design.md`.
 
 Screenshots come from the Playwright run (`ui/e2e`) with seeded demo data, so they can be regenerated. No emoji headings, no invented numbers, no badge for a service that does not exist yet.
+
+### 12. Security audit log
+
+GateKeeper is a door into company systems, so it records who came in, from where, what they reached and who changed the rules. **Metadata only:** never prompt or response text, API keys, invite codes or passphrases.
+
+| Kind | Severity | Recorded besides time, user, key fingerprint, connection id and IP |
+|---|---|---|
+| `login.accepted` | info; warning if the key was never used from this IP in the last 90 days | client version, admin key or not, `new_ip` |
+| `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled |
+| `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP or for one username |
+| `login.preauth_dropped` | info | limit or timeout that dropped the connection |
+| `connection.closed` | info | reason (client, keepalive, disabled, key removed, shutdown), duration, bytes in and out |
+| `tunnel.refused` | warning | requested host, port or channel type |
+| `invite.created`, `invite.used`, `invite.refused` | info; warning for admin invites and refusals | for whom, admin or not, created by, joining key |
+| `guard.blocked` | warning | which check failed, the Host or Origin value |
+| `admin.denied` | warning | everyday key on an admin route: method and path |
+| `admin.changed` | info; warning when it creates an admin key, an admin invite or changes an API key | object, old and new values; an API key only as "changed" |
+| `access.refused` | info | requested model, reason: unknown model, not allowed, outside window, rate, streams, endpoint busy |
+
+- **Same transaction:** an admin change, an invite and its audit entry are written in one transaction; if the entry cannot be written, the change does not happen. All other events go through the writer without delaying the caller.
+- **Requests** are audited by their `usage` row, which carries connection id, IP, client program (`User-Agent`, cut to 200 characters) and sizes. `access.refused` tells unknown models from forbidden ones; the answer to the client does not.
+- **Flood control** for refusals only (`login.refused`, `login.preauth_dropped`, `tunnel.refused`, `invite.refused`, `guard.blocked`, `admin.denied`, `access.refused`); accepted logins, closed connections and changes are always written one by one. The first refusal of a kind from one source (IP, user, reason) is written at once; repeats within 60 s are counted and written as one entry with `count`. The table of open counts is bounded (10,000; beyond it one shared overflow entry per kind).
+- Client-controlled text (usernames, hosts, models, versions) is cut to 200 characters and control characters are escaped.
+- **Tamper evidence:** `hash` = SHA-384 over the previous entry's hash and this entry's canonical JSON. `gatekeeper audit verify` walks the chain from the anchor. Retention removes the oldest entries, moves the anchor and writes an `audit.purged` entry with the number and time range removed. The chain proves edits and gaps; someone who controls the server could rebuild it or cut off its end, which only an exported copy reveals.
+- **Export:** a JSON lines file for log collectors, one line per audit entry (with its hash) and per request, stream name in `stream`. A background task follows the tables with a stored cursor, so a restart loses nothing and at most repeats the last lines; it rotates at `audit_file_max_mib` and keeps `audit_file_keep` files. A full disk stops the export, logs an error and never blocks requests; it catches up later.
+- **Security page:** warnings of the last 7 days first, then the filterable log with download. **Access review page:** for every user: enabled, groups, keys (admin, created, last used, unused for 90 days), last login, and every reachable model with the policy and block that grants it, limits, windows and class; CSV for ISO 27001 or SOC 2 reviews. CSV cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
+- **Retention** is set on the Security page, in days, separately for audit entries and request records (default 365 each) and purged daily. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
+- IP addresses and usage per person are personal data: only admin keys see them.
 
 ## Architecture and resolved details
 
@@ -348,7 +384,12 @@ cargo build -p gatekeeper-desktop
 | 5 | Window Mon 22:00-06:00, clock Tue 05:59, then 06:00 | Admitted, then 403 `outside_time_window` |
 | 5 | Shared group limit of 2 running, two members with one each, third request | 429 `concurrency_limit_exceeded` |
 | 6 | Client aborts a stream halfway | Upstream connection closes; row has `estimated = 1` and cost above 0 |
-| 7 | Everyday key calls `/gatekeeper/api/admin/users` | 403 `admin_key_required` |
+| 7 | Everyday key calls `/gatekeeper/api/admin/users` | 403 `admin_key_required`; audit entry `admin.denied` |
+| 12 | Admin changes a model block's rpm from 10 to 20 | One `admin.changed` entry with admin, IP, old and new value |
+| 12 | One audit row is edited, another deleted, in the database file | `gatekeeper audit verify` names the first broken entry, exits non-zero |
+| 12 | 5,000 refused logins from one IP in a minute | A handful of entries whose counts add up to 5,000, plus `login.burst` |
+| 12 | Server killed during export, restarted | The file holds every entry at least once |
+| 12 | Audit retention set from 365 to 30 days in the web UI, then the daily purge | Entries older than 30 days are gone, `audit verify` still passes, `admin.changed` (warning) and `audit.purged` exist |
 | 9 | Playwright: drag user, provider and model, link them, set 10 rpm, save, reload | Graph is unchanged and `/v1/models` for that user now lists the model |
 
 Manual checks:

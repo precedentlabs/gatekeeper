@@ -131,7 +131,7 @@ pub fn code_hash(code: &[u8; 32]) -> [u8; 48];
 // gatekeeper: identity, connections
 #[derive(Clone)]
 pub struct Identity { pub user_id: i64, pub username: Arc<str>, pub key_id: i64,
-                      pub is_admin_key: bool, pub conn_id: u64 }
+                      pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr }
 /// Extension on join-only connections; never an Identity.
 #[derive(Clone)]
 pub struct JoinPeer { pub key: Arc<PublicKey>, pub ip: IpAddr }
@@ -183,7 +183,7 @@ pub enum Target { User { user_id: i64 }, Group { group_id: i64 },
 pub struct Edge { pub from: Uuid, pub to: Uuid }
 pub struct BlockSettings { pub rpm: Option<Limit>, pub concurrency: Option<Limit>,
     pub windows: Option<Windows>, pub qos: Option<Qos>, pub all_models: bool, pub counting: Counting }
-pub enum Limit { Unlimited, Max(u32) }            // "unlimited" | n
+pub enum Limit { Unlimited, Max(NonZeroU32) }     // "unlimited" | n; 0 is rejected, no access means no path
 pub enum Windows { Any, Only(Vec<Window>) }       // "any" | [..]
 pub struct Window { pub days: Vec<Weekday>, pub from: Time, pub to: Time }
 pub enum Qos { High, Normal, Low }                // Ord: High first; default Normal
@@ -203,7 +203,7 @@ impl Compiled {
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
     pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess>;
 }
-pub enum Denial { NoAccess, OutsideWindow { opens: Option<Zoned> }, Concurrency, Rate { retry_in: Duration } }
+pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
 #[derive(Clone, Default)] pub struct Counters(Arc<Mutex<Inner>>);
 pub struct Permit { /* Counters, running slot, Arc<Path> */ }  // Drop frees the slot
@@ -287,6 +287,17 @@ type PathLimits = { policy: string; rpm: LimitUse|null; concurrency: LimitUse|nu
                     qos: 'high'|'normal'|'low' }
 type LimitUse = { limit: number; used: number }
 type MyModel = { id: number; public_name: string; display_name: string; description: string; provider: string; paths: PathLimits[] }
+type AuditEvent = { id: number; ts: number; severity: 'info'|'warning'; kind: string; user_id: number|null; username: string|null;
+                    key_fingerprint: string|null; conn_id: number|null; ip: string|null; target: string|null;
+                    detail: Record<string, unknown>; count: number; hash: string }
+type AuditPage = { events: AuditEvent[]; next_before: number|null }
+type SettingsUpdate = { audit_retention_days: number; usage_retention_days: number }
+type Settings = SettingsUpdate & { audit_next_purge: number; usage_next_purge: number }     // entries the next purge removes
+type AccessReview = { generated_at: number; users: { user_id: number; username: string; display_name: string; enabled: boolean;
+                    groups: string[]; last_login: number|null;
+                    keys: { name: string; fingerprint: string; is_admin: boolean; created_at: number; last_used_at: number|null; stale: boolean }[];
+                    models: { public_name: string; provider: string; via: 'user'|'group'; policy: string; block_id: string;
+                              rpm: number|null; concurrency: number|null; windows: string; qos: Qos }[] }[] }
 type UsageBucket = { ts: number; key: string|null; requests: number; tok_in: number; tok_cache_read: number;
                      tok_cache_write: number; tok_out: number; cost_nusd: number }
 type User = { id: number; username: string; display_name: string; enabled: boolean; created_at: number; group_ids: number[] }
@@ -513,7 +524,7 @@ The queue is part of the balancer, because both decide which endpoint a request 
 
 ```rust
 // gatekeeper/src/catalog.rs: Endpoint gains
-pub max_running: Option<u32>
+pub max_running: Option<NonZeroU32>
 
 // gatekeeper/src/proxy/balance.rs: replaces `pick` of section 2
 pub enum NoSlot { NoEndpoint, Busy }               // 503 no_endpoint_available, 429 endpoint_busy
@@ -532,6 +543,29 @@ impl Balancer {
 - `Lease::drop` hands the slot to the first waiting request that can use the endpoint. If that request is gone, its lease drops and the next one gets it, so no slot is lost.
 - The handler computes one deadline (30 s) and passes it to every `acquire` of the request. `queued_ms` is the summed waiting time.
 - In lifecycle step 8, `acquire` replaces `pick`. The `Permit` is taken before and held while waiting.
+
+## Audit log
+
+```rust
+// gatekeeper/src/audit.rs: event types, canonical JSON, hash chain, flood control
+pub struct Event<'a> { pub kind: Kind, pub severity: Severity, pub actor: Actor<'a>, pub target: Option<Cow<'a, str>>,
+                       pub detail: serde_json::Map<String, serde_json::Value> }   // built by the server, never parsed client data
+#[derive(Clone, Default)]
+pub struct Actor<'a> { pub user_id: Option<i64>, pub username: Option<&'a str>, pub key_fingerprint: Option<&'a str>,
+                       pub conn_id: Option<u64>, pub ip: Option<IpAddr> }          // From<&Identity>
+/// Inside the caller's transaction: a change and its entry commit together or not at all.
+pub fn append(t: &Transaction<'_>, now: Timestamp, e: &Event<'_>) -> rusqlite::Result<i64>;
+pub fn verify(c: &Connection) -> rusqlite::Result<Result<u64, Broken>>;            // entries checked | first broken id
+impl Audit {                                                                       // in AppState
+    /// Everything that is not a change: returns at once, coalesces repeats, writes through the writer thread.
+    pub fn note(&self, e: Event<'_>);
+    pub fn flush(&self);                                                           // open counts, at shutdown
+}
+```
+
+- Every mutating store function takes the `Actor` and appends its entry itself, so no caller can forget it.
+- `gatekeeper/src/export.rs` follows `audit_event` and `usage` by id; `gatekeeper/src/retention.rs` purges both daily, reading the periods from `gatekeeper/src/store/settings.rs` at each run. An entry not yet exported is not purged while the export is on.
+- `gatekeeper/src/store/audit.rs` holds the filtered page query, `gatekeeper/src/api/{audit,access_review}.rs` the routes.
 
 ## JSON types
 
