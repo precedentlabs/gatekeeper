@@ -970,7 +970,7 @@ type BlockSettings   // gains budget, tokens_in, tokens_out: Limit | null
 type TenantUpdate = { name: string; company: string; contact: string; email: string; note: string; suspended: boolean; ends_at: number | null;
                       max_users: Limit; max_connections: Limit; max_providers: Limit; public_only: boolean }
 type TenantCreate = Omit<TenantUpdate, 'suspended'> & { slug: string }
-type Tenant = TenantUpdate & { id: number; slug: string; created_at: number; status: 'active' | 'suspended' | 'ended';
+type Tenant = TenantUpdate & { id: number; slug: string; created_at: number; status: 'active' | 'suspended' | 'ended' | 'unavailable';
                                users: number; connections: number; providers: number }
 
 // GET /service/tenants/{slug}/assignments; PUT, DELETE …/assignments/{provider_id}. budget is micro-USD
