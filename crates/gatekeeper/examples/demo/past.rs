@@ -6,6 +6,7 @@ use anyhow::Context as _;
 use gatekeeper::{
     catalog::{Catalog, Model},
     prices::Usage,
+    realm::Realm,
     ssh::Identity,
     store::usage::Completion,
 };
@@ -174,6 +175,7 @@ fn completion(
     Ok(Completion {
         ts,
         identity: Identity {
+            realm: Realm::Tenant(1), // the first one
             user_id: who.user_id,
             username: who.username.into(),
             key_id: who.key_id,

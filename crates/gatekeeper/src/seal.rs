@@ -1,22 +1,31 @@
 //! Upstream API keys and user tokens at rest: `v1:` + base64url(nonce || ciphertext || tag),
-//! AES-256-GCM with the [`Owner`] as associated data. There is no plaintext form.
+//! AES-256-GCM with the [`Realm`] and the [`Owner`] as associated data. There is no plaintext form.
 
-use std::{fmt, path::Path};
+use std::{fmt, path::Path, sync::Arc};
 
 use anyhow::Context as _;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gk_proto::private_file;
 
+use crate::realm::Realm;
+
 const PREFIX: &str = "v1:";
 
-/// Seals and opens API keys and user tokens with the key in `master.key`.
-pub struct Cipher(RandomizedNonceKey);
+/// The key in `master.key`.
+pub struct MasterKey(Arc<RandomizedNonceKey>);
 
-impl Cipher {
+/// Seals and opens the API keys and user tokens of one realm with the [`MasterKey`]. What it seals
+/// is of no use in the database of another realm.
+pub struct Cipher {
+    key: Arc<RandomizedNonceKey>,
+    realm: Realm,
+}
+
+impl MasterKey {
     /// Writes a new random key to `path`. Refuses to replace one: everything sealed with it would
     /// be lost.
-    pub fn create_key(path: &Path) -> anyhow::Result<()> {
+    pub fn create(path: &Path) -> anyhow::Result<()> {
         private_file::create(path, &rand::random::<[u8; 32]>())
             .with_context(|| format!("creating the master key {}", path.display()))
     }
@@ -26,15 +35,24 @@ impl Cipher {
         let context = || format!("loading the master key {}", path.display());
         let key = private_file::read(path).with_context(context)?;
         RandomizedNonceKey::new(&AES_256_GCM, &key)
-            .map(Self)
+            .map(|key| Self(Arc::new(key)))
             .with_context(|| format!("{}: it must be 32 bytes", context()))
     }
 
+    pub fn cipher(&self, realm: Realm) -> Cipher {
+        Cipher {
+            key: Arc::clone(&self.0),
+            realm,
+        }
+    }
+}
+
+impl Cipher {
     pub fn seal(&self, owner: Owner, plain: &str) -> anyhow::Result<String> {
         let mut ciphertext = plain.as_bytes().to_vec();
         let nonce = self
-            .0
-            .seal_in_place_append_tag(owner.aad(), &mut ciphertext)
+            .key
+            .seal_in_place_append_tag(self.aad(owner), &mut ciphertext)
             .with_context(|| format!("sealing the {owner}"))?;
         let mut sealed = PREFIX.to_owned();
         URL_SAFE_NO_PAD.encode_string(
@@ -54,8 +72,28 @@ impl Cipher {
         let mut bytes = URL_SAFE_NO_PAD.decode(sealed.strip_prefix(PREFIX)?).ok()?;
         let (nonce, ciphertext) = bytes.split_at_mut_checked(NONCE_LEN)?;
         let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-        let plain = self.0.open_in_place(nonce, owner.aad(), ciphertext).ok()?;
+        let aad = self.aad(owner);
+        let plain = self.key.open_in_place(nonce, aad, ciphertext).ok()?;
         String::from_utf8(plain.to_vec()).ok()
+    }
+
+    fn aad(&self, owner: Owner) -> Aad<Vec<u8>> {
+        let mut aad = match self.realm {
+            Realm::Service => b"service".to_vec(),
+            Realm::Tenant(id) => [b"tenant".as_slice(), &id.to_be_bytes()].concat(),
+        };
+        match owner {
+            Owner::Endpoint(id) => aad.extend(id.to_be_bytes()),
+            Owner::UserToken {
+                user_id,
+                provider_id,
+            } => {
+                aad.extend(b"user-token");
+                aad.extend(user_id.to_be_bytes());
+                aad.extend(provider_id.to_be_bytes());
+            }
+        }
+        Aad::from(aad)
     }
 }
 
@@ -68,23 +106,6 @@ pub enum Owner {
         user_id: i64,
         provider_id: i64,
     },
-}
-
-impl Owner {
-    fn aad(self) -> Aad<Vec<u8>> {
-        Aad::from(match self {
-            Self::Endpoint(id) => id.to_be_bytes().to_vec(),
-            Self::UserToken {
-                user_id,
-                provider_id,
-            } => [
-                b"user-token".as_slice(),
-                &user_id.to_be_bytes(),
-                &provider_id.to_be_bytes(),
-            ]
-            .concat(),
-        })
-    }
 }
 
 /// Ids only: what a log line may say about a secret.
@@ -111,11 +132,17 @@ mod tests {
         provider_id: 7,
     };
 
-    fn cipher() -> Cipher {
+    const TENANT: Realm = Realm::Tenant(7);
+
+    fn master_key() -> MasterKey {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("master.key");
-        Cipher::create_key(&path).expect("new key");
-        Cipher::load(&path).expect("loads the new key")
+        MasterKey::create(&path).expect("new key");
+        MasterKey::load(&path).expect("loads the new key")
+    }
+
+    fn cipher() -> Cipher {
+        master_key().cipher(TENANT)
     }
 
     #[test]
@@ -137,13 +164,35 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("master.key");
         private_file::create(&path, &[7; 32]).expect("new file");
-        let cipher = Cipher::load(&path).expect("a valid key");
+        let key = MasterKey::load(&path).expect("a valid key");
         let token = Owner::UserToken {
             user_id: 7,
             provider_id: 8,
         };
-        let sealed = "v1:vlJ4FhoekixkDybMKf5H1ruiI2Ac_ohynr0XRit3lvC92QMv2uwr";
-        assert_eq!(cipher.open(token, sealed).expect("a user token"), API_KEY);
+        // Made with another implementation of AES-GCM.
+        for (realm, owner, sealed) in [
+            (
+                TENANT,
+                ENDPOINT,
+                "v1:AQEBAQEBAQEBAQEBBYqkwuDMmHy0tbHANGXdFfE8o2BJpXSmygIy",
+            ),
+            (
+                TENANT,
+                token,
+                "v1:AgICAgICAgICAgICad_EciuYwVV_MetRx9b_6FzUtbIU-J-HCjJ6",
+            ),
+            (
+                Realm::Service,
+                ENDPOINT,
+                "v1:AwMDAwMDAwMDAwMDVpWOdipbKjAfIS5RCK8LyW1CbiD9HR3LGEBC",
+            ),
+        ] {
+            let opened = key
+                .cipher(realm)
+                .open(owner, sealed)
+                .expect("stored before");
+            assert_eq!(opened, API_KEY, "{realm:?}: {owner}");
+        }
     }
 
     #[test]
@@ -163,6 +212,14 @@ mod tests {
         ] {
             let sealed = cipher.seal(sealed_for, API_KEY).expect("seals");
             cipher.open(opened_as, &sealed).expect_err(case);
+        }
+        let key = master_key();
+        for owner in [ENDPOINT, TOKEN] {
+            let sealed = key.cipher(TENANT).seal(owner, API_KEY).expect("seals");
+            for realm in [Realm::Tenant(8), Realm::Service] {
+                let opened = key.cipher(realm).open(owner, &sealed);
+                opened.expect_err("another realm");
+            }
         }
         let sealed = cipher.seal(ENDPOINT, API_KEY).expect("seals");
         self::cipher()
@@ -195,18 +252,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("master.key");
         assert!(
-            Cipher::load(&path).is_err(),
+            MasterKey::load(&path).is_err(),
             "a missing key is not replaced"
         );
-        Cipher::create_key(&path).expect("new key");
-        assert!(
-            Cipher::create_key(&path).is_err(),
-            "an existing key is kept"
-        );
+        MasterKey::create(&path).expect("new key");
+        assert!(MasterKey::create(&path).is_err(), "an existing key is kept");
         for length in [0, 16, 31, 33] {
             let path = dir.path().join(format!("{length}.key"));
             private_file::create(&path, &vec![1; length]).expect("new file");
-            assert!(Cipher::load(&path).is_err(), "{length} bytes");
+            assert!(MasterKey::load(&path).is_err(), "{length} bytes");
         }
     }
 }

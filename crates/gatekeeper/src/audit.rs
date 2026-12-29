@@ -368,7 +368,8 @@ mod tests {
 
     fn open(dir: &Path) -> (Arc<Db>, Connection) {
         let path = dir.join("db");
-        let db = Arc::new(Db::open(&path, Schema::Tenant).expect("opens"));
+        Db::create(&path, Schema::Tenant, |_| Ok(())).expect("a new file");
+        let db = Arc::new(Db::open(&path).expect("opens"));
         (db, Connection::open(path).expect("opens beside it"))
     }
 

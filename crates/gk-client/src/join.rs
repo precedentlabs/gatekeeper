@@ -4,8 +4,9 @@ use std::{net::IpAddr, path::Path};
 
 use gk_proto::{
     JOIN_HOST, JOIN_USER,
-    invite::Invite,
+    invite::{Invite, InviteFor},
     join::{JoinReply, JoinRequest},
+    login,
 };
 use http::Method;
 use uuid::Uuid;
@@ -38,7 +39,8 @@ pub async fn join(
     passphrase: Option<&str>,
 ) -> Result<Profile, ClientError> {
     let passphrase = passphrase.filter(|passphrase| !passphrase.is_empty());
-    if invite.is_admin && passphrase.is_none() {
+    let InviteFor::Person { username, is_admin } = &invite.kind;
+    if *is_admin && passphrase.is_none() {
         return Err(ClientError::PassphraseRequired);
     }
     let id = Uuid::new_v4().to_string();
@@ -58,12 +60,13 @@ pub async fn join(
     };
     let session = Session::connect(server, JOIN_USER, key).await?;
     let request = JoinRequest {
+        tenant: invite.tenant.clone(),
         code: invite.code,
         key_name: new.key_name.to_owned(),
     };
     let reply: JoinReply =
         exchange(&session, JOIN_HOST, Method::POST, "/join", Some(&request)).await?;
-    if reply.username != invite.username || reply.is_admin != invite.is_admin {
+    if reply.login != login::format(&invite.tenant, username) || reply.is_admin != *is_admin {
         return Err(ClientError::UnexpectedReply);
     }
 
@@ -74,7 +77,7 @@ pub async fn join(
         server_host: invite.host.clone(),
         server_port: invite.port,
         host_fingerprint: invite.fingerprint,
-        username: reply.username,
+        username: reply.login,
         key_path: path,
         bind_addr: new.bind_addr,
         bind_port: new.bind_port,

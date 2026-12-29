@@ -282,8 +282,8 @@ mod tests {
             ]
         );
         assert!(entries.iter().all(|entry| !entry.contains("sk-alice")));
-        for file in ["gatekeeper.db", "gatekeeper.db-wal", "gatekeeper.db-shm"] {
-            let path = state.config.data_dir.join(file);
+        for file in ["tenant.db", "tenant.db-wal", "tenant.db-shm"] {
+            let path = state.shared.config.data_dir.join("tenants/1").join(file);
             let bytes = tokio::fs::read(&path).await.expect(file);
             let is_plain = bytes.windows(8).any(|at| at == b"sk-alice");
             assert!(!is_plain, "{file}");

@@ -19,7 +19,10 @@ use gatekeeper::{
 };
 use gk_client::tunnel::TunnelState;
 use gk_policy::{BlockSettings, Qos};
-use gk_proto::{crypto, invite::Invite};
+use gk_proto::{
+    crypto,
+    invite::{Invite, InviteFor},
+};
 use harness::{
     Server, detail,
     gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
@@ -32,6 +35,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::subscriber::NoSubscriber;
 
 /// Whether an audit event passes a filter.
 type Matches = Box<dyn Fn(&Value) -> bool>;
@@ -675,7 +679,11 @@ async fn accounts_look_like_the_fixtures() {
     let before = Timestamp::now();
     let created = post(&admin, "admin/users/2/invites", &json!({"is_admin": false})).await;
     let invite = Invite::decode(created["invite"].as_str().expect("an invite")).expect("valid");
-    assert_eq!((invite.username.as_str(), invite.is_admin), ("bob", false));
+    let InviteFor::Person { username, is_admin } = &invite.kind;
+    assert_eq!(
+        (&*invite.tenant, &**username, *is_admin),
+        ("a", "bob", false)
+    );
     let expires = created["expires_at"].as_i64().expect("a time");
     let valid_for = SignedDuration::from_hours(72);
     assert!(expires >= (before + valid_for).as_millisecond());
@@ -903,6 +911,8 @@ async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_ha
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("log");
     let file = tokio::fs::File::create(&path).await.expect("a new file");
+    // Else a thread of another test, which has no log, could turn a span off for all threads.
+    let _ = tracing::subscriber::set_global_default(NoSubscriber::default());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(file.into_std().await)
@@ -926,8 +936,11 @@ async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_ha
     change_and_leave(&server, &admin, change, is_done).await;
     until("a line in the log", async || {
         let log = tokio::fs::read_to_string(&path).await.expect("readable");
-        log.contains("a change is stored but not in force")
-            .then_some(())
+        let line = log
+            .lines()
+            .find(|line| line.contains("a change is stored but not in force"))?;
+        assert!(line.contains("realm{name=a}"), "{line}");
+        Some(())
     })
     .await;
     server.stop().await;
@@ -1466,7 +1479,7 @@ async fn a_policy_is_saved_over_the_version_that_was_edited() {
         "edges": [link(1, 2), link(2, 3)],
     });
     // The provider of this model requires user tokens.
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     let created = post(&admin, "admin/policies", &new).await;
     // In force for the next request.
     assert_eq!(get(&admin, "me/models").await[0]["public_name"], "gpt-5");
@@ -1777,11 +1790,15 @@ async fn settings_change_only_what_they_are_sent() {
     .await;
     let address = json!({"public_address": "gate.example.com:2222"});
     put(&admin, "admin/settings", &address).await;
+    let service = server.connect("service/anna", true).await;
     let invite = async || {
         let created = post(&admin, "admin/users/1/invites", &json!({"is_admin": false})).await;
         let invite = Invite::decode(created["invite"].as_str().expect("text")).expect("valid");
         (invite.host, invite.port)
     };
+    let config_address = ("10.20.0.5".to_owned(), 2222);
+    assert_eq!(invite().await, config_address, "not the service's setting");
+    put(&service, "admin/settings", &address).await;
     assert_eq!(invite().await, ("gate.example.com".to_owned(), 2222));
 
     let old = api::now() - 400 * 86_400_000;
@@ -1841,7 +1858,9 @@ async fn settings_change_only_what_they_are_sent() {
     let cleared = put(&admin, "admin/settings", &json!({"public_address": null})).await;
     assert_eq!(cleared["public_address"], Value::Null);
     assert_eq!(cleared["audit_retention_days"], 100);
-    assert_eq!(invite().await, ("10.20.0.5".to_owned(), 2222));
+    let cleared = json!({"public_address": null});
+    put(&service, "admin/settings", &cleared).await;
+    assert_eq!(invite().await, config_address);
     server.stop().await;
 }
 
@@ -1994,7 +2013,7 @@ async fn a_token_that_cannot_be_kept_or_used_is_refused() {
 
     // While the switch is off a token can only be removed.
     put(&alice, &own, &json!({"token": "sk-1"})).await;
-    require_tokens(server, provider, false).await;
+    require_tokens(server.state(), provider, false).await;
     assert_eq!(get(&alice, "me/tokens").await, json!([]));
     for (client, path) in [(&alice, &own), (&admin, &users)] {
         for (method, path) in [
@@ -2225,7 +2244,7 @@ async fn providers_and_the_review_name_users_without_a_token() {
     let admin = server.connect("alice", true).await;
     seed_accounts(&server).await;
     seed_catalog(&server).await;
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     sql(&server, "UPDATE user_token SET set_at = 1798455600000").await;
     let tokens = fixture("provider_tokens");
     assert_eq!(get(&admin, "admin/users/1/tokens").await, tokens);
@@ -2261,7 +2280,7 @@ async fn providers_and_the_review_name_users_without_a_token() {
         [names(without), names(rest)]
     };
     assert_eq!(missing().await, json!([alice, bob]));
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     assert_eq!(missing().await, json!([bob]));
     assert_eq!(reviewed(0).await, ["", "anthropic local openai"]);
     assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);

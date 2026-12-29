@@ -8,6 +8,7 @@ use gatekeeper::{
     config::Config,
     prices::Prices,
     ssh::Timing,
+    state::AppState,
     store::{
         audit::Stream,
         models::{self, ModelUpdate, ServedBy},
@@ -21,6 +22,7 @@ use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
 use http::Method;
 use jiff::Timestamp;
 use reqwest::RequestBuilder;
+use rusqlite::Transaction;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -28,6 +30,7 @@ use uuid::Uuid;
 use super::{
     Client, Server, until,
     upstream::{Gate, Reply, Upstream, gate},
+    write,
 };
 
 /// The head of an event stream.
@@ -35,6 +38,8 @@ pub const STREAM: &[(&str, &str)] = &[("content-type", "text/event-stream")];
 
 pub struct Gateway {
     pub server: Server,
+    /// The realm of the endpoints, models and policies.
+    pub state: Arc<AppState>,
     pub provider: i64,
 }
 
@@ -45,10 +50,21 @@ impl Gateway {
 
     pub async fn start_with(change: impl FnOnce(&mut Config)) -> Self {
         let server = Server::start_with(Timing::default(), change).await;
-        let provider =
-            server.write(|t| providers::create(t, Timestamp::now(), Actor::default(), "pool"));
-        let provider = provider.await;
-        Self { server, provider }
+        let state = Arc::clone(server.state());
+        Self::in_realm(server, state, "pool").await
+    }
+
+    /// A new provider in a realm of the server.
+    pub async fn in_realm(server: Server, state: Arc<AppState>, provider: &'static str) -> Self {
+        let create = |t: &Transaction<'_>| {
+            providers::create(t, Timestamp::now(), Actor::default(), provider)
+        };
+        let provider = write(&state, create).await;
+        Self {
+            server,
+            state,
+            provider,
+        }
     }
 
     pub async fn stop(self) {
@@ -57,7 +73,7 @@ impl Gateway {
 
     /// Call it after a write that changes what requests may do.
     pub async fn reload(&self) {
-        self.server.state().reload().await.expect("reloads");
+        self.state.reload().await.expect("reloads");
     }
 
     /// An endpoint that speaks every API and wants the key `sk-own`.
@@ -67,8 +83,8 @@ impl Gateway {
         address: SocketAddr,
         change: impl FnOnce(&mut EndpointUpdate<'_>) + Send + 'static,
     ) -> i64 {
-        let (provider, cipher) = (self.provider, Arc::clone(&self.server.state().cipher));
-        let id = self.server.write(move |t| {
+        let (provider, cipher) = (self.provider, Arc::clone(&self.state.cipher));
+        let id = write(&self.state, move |t| {
             let base_url = format!("http://{address}/v1");
             let api_key = ApiKeyUpdate::Set {
                 api_key: "sk-own",
@@ -83,14 +99,13 @@ impl Gateway {
 
     /// Takes one endpoint out of use.
     pub async fn disable(&self, name: &'static str, address: SocketAddr, id: i64) {
-        self.server
-            .write(move |t| {
-                let base_url = format!("http://{address}/v1");
-                let mut update = endpoint_update(name, &base_url, ApiKeyUpdate::Keep);
-                update.enabled = false;
-                providers::update_endpoint(t, Timestamp::now(), Actor::default(), id, &update)
-            })
-            .await;
+        write(&self.state, move |t| {
+            let base_url = format!("http://{address}/v1");
+            let mut update = endpoint_update(name, &base_url, ApiKeyUpdate::Keep);
+            update.enabled = false;
+            providers::update_endpoint(t, Timestamp::now(), Actor::default(), id, &update)
+        })
+        .await;
         self.reload().await;
     }
 
@@ -103,7 +118,7 @@ impl Gateway {
             upstream_name: format!("up/{name}"),
         };
         let served_by = endpoints.iter().map(served_by).collect();
-        let model = self.server.write(move |t| {
+        let model = write(&self.state, move |t| {
             let model = ModelUpdate {
                 public_name: name.to_owned(),
                 display_name: format!("{name} (shown)"),
@@ -126,9 +141,10 @@ impl Gateway {
             output: Some(output),
         };
         let row = PriceRow { model_id, prices };
-        self.server
-            .write(move |t| prices::put(t, Timestamp::now(), Actor::default(), &[row]))
-            .await;
+        write(&self.state, move |t| {
+            prices::put(t, Timestamp::now(), Actor::default(), &[row])
+        })
+        .await;
         self.reload().await;
     }
 
@@ -162,10 +178,10 @@ impl Gateway {
             edges: links.iter().map(link).collect(),
             blocks,
         };
-        let id = self
-            .server
-            .write(move |t| policies::create(t, Timestamp::now(), Actor::default(), policy))
-            .await;
+        let id = write(&self.state, move |t| {
+            policies::create(t, Timestamp::now(), Actor::default(), policy)
+        })
+        .await;
         self.reload().await;
         id
     }
@@ -191,9 +207,12 @@ impl Gateway {
     /// The usage records, once there are `count`. They are stored in the order of the requests' ends.
     pub async fn usage(&self, count: usize) -> Vec<Value> {
         until("a usage record", async || {
-            let lines = self
-                .server
-                .write(|t| Ok(Stream::Usage.lines_after(t, 0)?.map(|chunk| chunk.lines)));
+            let tenant = self.state.tenant();
+            let lines = write(&self.state, move |t| {
+                Ok(Stream::Usage
+                    .lines_after(t, tenant.as_deref(), 0)?
+                    .map(|chunk| chunk.lines))
+            });
             let lines = lines.await.unwrap_or_default();
             let lines = lines.split(|&byte| byte == b'\n').filter(|l| !l.is_empty());
             let rows: Vec<Value> = lines
@@ -213,7 +232,7 @@ impl Gateway {
 
     /// Requests running at the endpoint, and those that count for the user.
     pub fn running(&self, endpoint: i64, user: i64) -> (u32, usize) {
-        let state = self.server.state();
+        let state = &self.state;
         let live = state.live.load();
         let access = live
             .policy
@@ -224,7 +243,7 @@ impl Gateway {
     }
 
     pub async fn waiting(&self, count: usize) {
-        let balancer = &self.server.state().balancer;
+        let balancer = &self.state.balancer;
         until("a waiting request", async || {
             (balancer.waiting(self.provider) == count).then_some(())
         })
@@ -276,18 +295,17 @@ pub fn list(names: &[&str]) -> Reply {
 }
 
 /// Turns the per-user token switch of the provider on or off.
-pub async fn require_tokens(server: &Server, provider_id: i64, per_user_token: bool) {
+pub async fn require_tokens(state: &AppState, provider_id: i64, per_user_token: bool) {
     let options = TokenOptions {
         per_user_token,
         tokens_on_new_host: Some(OnNewHost::Delete),
     };
-    server
-        .write(move |t| {
-            let (now, actor) = (Timestamp::now(), Actor::default());
-            providers::set_token_options(t, now, actor, provider_id, options)
-        })
-        .await;
-    server.state().reload().await.expect("reloads");
+    write(state, move |t| {
+        let (now, actor) = (Timestamp::now(), Actor::default());
+        providers::set_token_options(t, now, actor, provider_id, options)
+    })
+    .await;
+    state.reload().await.expect("reloads");
 }
 
 /// A provider that requires user tokens, with `models` at one endpoint. alice may use them.
@@ -298,25 +316,24 @@ pub async fn token_gateway(models: &[&'static str]) -> (Gateway, Upstream, Clien
     for name in models {
         gateway.model(name, &[gpu]).await;
     }
-    require_tokens(&gateway.server, gateway.provider, true).await;
+    require_tokens(&gateway.state, gateway.provider, true).await;
     let alice = gateway.user("alice", BlockSettings::default()).await;
     (gateway, upstream, alice)
 }
 
 /// Gives the user a token of their own for the provider.
-pub async fn set_token(server: &Server, user_id: i64, provider_id: i64, token: &'static str) {
-    let cipher = Arc::clone(&server.state().cipher);
-    server
-        .write(move |t| {
-            let new = NewToken {
-                user_id,
-                provider_id,
-                token,
-            };
-            user_tokens::set(t, Timestamp::now(), Actor::default(), &cipher, &new)
-        })
-        .await;
-    server.state().reload().await.expect("reloads");
+pub async fn set_token(state: &AppState, user_id: i64, provider_id: i64, token: &'static str) {
+    let cipher = Arc::clone(&state.cipher);
+    write(state, move |t| {
+        let new = NewToken {
+            user_id,
+            provider_id,
+            token,
+        };
+        user_tokens::set(t, Timestamp::now(), Actor::default(), &cipher, &new)
+    })
+    .await;
+    state.reload().await.expect("reloads");
 }
 
 pub fn settings(change: impl FnOnce(&mut BlockSettings)) -> BlockSettings {

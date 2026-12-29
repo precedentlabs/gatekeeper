@@ -1,8 +1,11 @@
 //! Live tunnel connections, so that a disabled user or a deleted key is cut off at once.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    num::NonZeroU32,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use foldhash::HashMap;
@@ -17,15 +20,31 @@ pub const MAX_PER_KEY: usize = 16;
 /// How many connection ids each second between two server starts provides.
 const IDS_PER_SECOND: u64 = 100_000;
 
+/// The live connections of one realm.
 pub struct Conns {
-    last_id: AtomicU64,
+    last_id: Arc<AtomicU64>,
     open: Mutex<HashMap<u64, Conn>>,
 }
 
 struct Conn {
-    user_id: i64,
-    key_id: i64,
+    holder: Holder,
     close: CancellationToken,
+}
+
+/// Whose connection it is.
+#[derive(Clone, Copy)]
+pub struct Holder {
+    pub user_id: i64,
+    pub key_id: i64,
+}
+
+/// Which limit a connection is beyond.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Full {
+    /// The key has [`MAX_PER_KEY`] connections already.
+    Key,
+    /// The tenant has as many as its quota.
+    Tenant,
 }
 
 /// A registered connection; dropping it removes the entry.
@@ -36,36 +55,48 @@ pub struct ConnGuard {
     conns: Arc<Conns>,
 }
 
+/// The last connection id that was given out, for all realms of a server.
+///
+/// Audit entries outlive the process, so ids go on from the time the server `started` instead of repeating those of an earlier
+/// run. They stay below 2^53, exact in JavaScript.
+pub fn ids(started: Timestamp) -> Arc<AtomicU64> {
+    let seconds = u64::try_from(started.as_second()).unwrap_or(0);
+    Arc::new(AtomicU64::new(seconds * IDS_PER_SECOND))
+}
+
 impl Conns {
-    /// Audit entries outlive the process, so ids go on from the time the server `started` instead
-    /// of repeating those of an earlier run. They stay below 2^53, exact in JavaScript.
-    pub fn new(started: Timestamp) -> Self {
-        let seconds = u64::try_from(started.as_second()).unwrap_or(0);
+    /// Connections that are numbered with the same [`ids`] have different ids in all realms.
+    pub fn new(ids: Arc<AtomicU64>) -> Self {
         Self {
-            last_id: AtomicU64::new(seconds * IDS_PER_SECOND),
+            last_id: ids,
             open: Mutex::default(),
         }
     }
 
-    /// `None` when the key has [`MAX_PER_KEY`] connections already. Otherwise read the key's row
-    /// again after this: a change committed before it did not see the entry.
-    pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard> {
+    /// Fails when the key or, with `max`, all together have too many connections. Otherwise read
+    /// the key's row again after this: a change committed before it did not see the entry.
+    pub fn register(
+        self: &Arc<Self>,
+        holder: Holder,
+        max: Option<NonZeroU32>,
+    ) -> Result<ConnGuard, Full> {
         let mut open = self.open.lock();
-        if open.values().filter(|conn| conn.key_id == key_id).count() >= MAX_PER_KEY {
-            return None;
+        let of_key = |conn: &&Conn| conn.holder.key_id == holder.key_id;
+        if open.values().filter(of_key).count() >= MAX_PER_KEY {
+            return Err(Full::Key);
+        }
+        if max.is_some_and(|max| open.len() >= max.get() as usize) {
+            return Err(Full::Tenant);
         }
         let conn_id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let close = CancellationToken::new();
-        open.insert(
-            conn_id,
-            Conn {
-                user_id,
-                key_id,
-                close: close.clone(),
-            },
-        );
+        let conn = Conn {
+            holder,
+            close: close.clone(),
+        };
+        open.insert(conn_id, conn);
         drop(open);
-        Some(ConnGuard {
+        Ok(ConnGuard {
             conn_id,
             close,
             conns: Arc::clone(self),
@@ -74,12 +105,12 @@ impl Conns {
 
     /// Call after the change is committed. The connection `spared` stays open.
     pub fn close_user(&self, user_id: i64, spared: Option<u64>) {
-        self.close(|id, conn| conn.user_id == user_id && Some(id) != spared);
+        self.close(|id, conn| conn.holder.user_id == user_id && Some(id) != spared);
     }
 
     /// Call after the change is committed. The connection `spared` stays open.
     pub fn close_key(&self, key_id: i64, spared: Option<u64>) {
-        self.close(|id, conn| conn.key_id == key_id && Some(id) != spared);
+        self.close(|id, conn| conn.holder.key_id == key_id && Some(id) != spared);
     }
 
     pub fn close_conn(&self, conn_id: u64) {
@@ -108,13 +139,13 @@ mod tests {
     const STARTED: Timestamp = Timestamp::constant(1_800_000_000, 0);
 
     fn register(conns: &Arc<Conns>, user_id: i64, key_id: i64) -> ConnGuard {
-        let conn = conns.register(user_id, key_id);
+        let conn = conns.register(Holder { user_id, key_id }, None);
         conn.expect("below the limit")
     }
 
     #[test]
     fn closes_only_the_connections_it_is_asked_for() {
-        let conns = Arc::new(Conns::new(STARTED));
+        let conns = Arc::new(Conns::new(ids(STARTED)));
         let laptop = register(&conns, 1, 10);
         let desktop = register(&conns, 1, 11);
         let second = register(&conns, 1, 11);
@@ -139,7 +170,7 @@ mod tests {
     #[test]
     fn ids_do_not_repeat_after_a_restart() {
         let first_ids = |second| {
-            let conns = Arc::new(Conns::new(Timestamp::constant(second, 0)));
+            let conns = Arc::new(Conns::new(ids(Timestamp::constant(second, 0))));
             [(); 2].map(|()| register(&conns, 1, 10).conn_id)
         };
         let [first, second] = first_ids(1_800_000_000);
@@ -151,9 +182,14 @@ mod tests {
 
     #[test]
     fn a_key_has_at_most_16_connections_until_one_is_dropped() {
-        let conns = Arc::new(Conns::new(STARTED));
+        let conns = Arc::new(Conns::new(ids(STARTED)));
         let mut open: Vec<_> = (0..16).map(|_| register(&conns, 1, 10)).collect();
-        assert!(conns.register(1, 10).is_none(), "one too many");
+        let holder = Holder {
+            user_id: 1,
+            key_id: 10,
+        };
+        let refused = conns.register(holder, NonZeroU32::new(16)).err();
+        assert_eq!(refused, Some(Full::Key), "one too many");
         let other = register(&conns, 1, 11);
         open.pop();
         open.push(register(&conns, 1, 10));
@@ -162,5 +198,23 @@ mod tests {
             conns.open.lock().keys().copied().collect::<Vec<_>>(),
             [other.conn_id]
         );
+    }
+
+    #[test]
+    fn all_keys_together_have_at_most_the_quota() {
+        let conns = Arc::new(Conns::new(ids(STARTED)));
+        let register = |key_id| conns.register(Holder { user_id: 1, key_id }, NonZeroU32::new(2));
+        let first = register(1).expect("below the quota");
+        let _second = register(2).expect("below the quota");
+        assert_eq!(register(3).err(), Some(Full::Tenant));
+        drop(first);
+        register(3).expect("there is a place again");
+    }
+
+    #[test]
+    fn two_realms_never_have_the_same_id() {
+        let ids = ids(STARTED);
+        let [a, b] = [(); 2].map(|()| Arc::new(Conns::new(Arc::clone(&ids))));
+        assert_ne!(register(&a, 1, 1).conn_id, register(&b, 1, 1).conn_id);
     }
 }

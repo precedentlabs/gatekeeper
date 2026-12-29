@@ -30,7 +30,7 @@ const EXPIRED_USAGE: &str = "usage WHERE ts < ?1";
 
 /// Every `usage` row as the line that goes into the export.
 const USAGE_LINES: &str = "SELECT id, json_object(
-    'stream', 'usage', 'id', id, 'ts', ts, 'user_id', user_id, 'username', username,
+    'stream', 'usage', 'tenant', ?2, 'id', id, 'ts', ts, 'user_id', user_id, 'username', username,
     'key_id', key_id, 'model_id', model_id, 'model_name', model_name,
     'provider_name', provider_name, 'endpoint_id', endpoint_id, 'endpoint_name', endpoint_name,
     'api', api, 'status', status, 'error_code', error_code, 'duration_ms', duration_ms,
@@ -68,6 +68,10 @@ pub struct Page {
     /// `before` of the next older page.
     pub next_before: Option<i64>,
 }
+
+/// What the export says about whose a line is: the tenant's slug, `None` for the service.
+#[derive(Clone, Copy, Serialize)]
+struct Tenant<'a>(Option<&'a str>);
 
 /// Lines of JSON, each ended by a line feed.
 pub struct Chunk {
@@ -119,14 +123,16 @@ impl Filter {
         ]
     }
 
-    /// The oldest matching entries of `ids`.
+    /// The oldest matching entries of `ids`, each with its `tenant` if there is one to name.
     fn lines(
         &self,
         conn: &Connection,
+        tenant: Option<Tenant<'_>>,
         ids: &RangeInclusive<i64>,
     ) -> rusqlite::Result<Option<Chunk>> {
         let mut statement = conn.prepare_cached(&Self::query("ASC"))?;
-        collect(statement.query(&self.params(ids)[..])?, write_entry)
+        let rows = statement.query(&self.params(ids)[..])?;
+        collect(rows, |row, lines| write_entry(row, tenant, lines))
     }
 }
 
@@ -167,8 +173,9 @@ pub fn last_logins(conn: &Connection) -> rusqlite::Result<HashMap<i64, i64>> {
     .collect()
 }
 
-/// The matching entries that exist now, oldest first, as the lines that the export writes. Holds
-/// one chunk at a time, and no database connection while the receiver is slow.
+/// The matching entries that exist now, oldest first, as the export writes them but without the
+/// tenant, whose admin asks. Holds one chunk at a time, and no database connection while the
+/// receiver is slow.
 pub fn download(
     db: Arc<Db>,
     filter: Filter,
@@ -180,7 +187,7 @@ pub fn download(
                     Some(ids) => ids,
                     None => filter.first_id(conn)?..=newest_id(conn)?,
                 };
-                let chunk = filter.lines(conn, &ids)?;
+                let chunk = filter.lines(conn, None, &ids)?;
                 Ok((filter, ids, chunk))
             })
             .await?;
@@ -232,13 +239,21 @@ impl Stream {
             .map(drop)
     }
 
-    /// The first rows after `id`; `None` when there are none.
-    pub fn lines_after(self, conn: &Connection, id: i64) -> rusqlite::Result<Option<Chunk>> {
+    /// The first rows after `id` as lines for the export; `None` when there are none. `tenant` is
+    /// the slug of the one whose database this is.
+    pub fn lines_after(
+        self,
+        conn: &Connection,
+        tenant: Option<&str>,
+        id: i64,
+    ) -> rusqlite::Result<Option<Chunk>> {
         match self {
-            Self::Audit => Filter::default().lines(conn, &(id + 1..=i64::MAX)),
+            Self::Audit => {
+                Filter::default().lines(conn, Some(Tenant(tenant)), &(id + 1..=i64::MAX))
+            }
             Self::Usage => {
                 let mut statement = conn.prepare_cached(USAGE_LINES)?;
-                collect(statement.query([id])?, |row, lines| {
+                collect(statement.query(params![id, tenant])?, |row, lines| {
                     lines.extend_from_slice(row.get_ref(1)?.as_bytes()?);
                     Ok(())
                 })
@@ -376,12 +391,18 @@ fn collect(
 
 /// An entry that someone edited until it cannot be read must not hold back those after it: its
 /// line says so.
-fn write_entry(row: &Row<'_>, lines: &mut Vec<u8>) -> rusqlite::Result<()> {
+fn write_entry(
+    row: &Row<'_>,
+    tenant: Option<Tenant<'_>>,
+    lines: &mut Vec<u8>,
+) -> rusqlite::Result<()> {
     #[derive(Serialize)]
-    struct Line<'a> {
+    struct Line<'a, T> {
         stream: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tenant: Option<Tenant<'a>>,
         #[serde(flatten)]
-        entry: &'a Entry,
+        entry: T,
     }
 
     let stream = Stream::Audit.as_str();
@@ -389,12 +410,18 @@ fn write_entry(row: &Row<'_>, lines: &mut Vec<u8>) -> rusqlite::Result<()> {
         .and_then(|entry| {
             to_json(&Line {
                 stream,
-                entry: &entry,
+                tenant,
+                entry,
             })
         })
         .or_else(|error| {
             let id: i64 = row.get("id")?;
-            to_json(&json!({ "stream": stream, "id": id, "error": error.to_string() }))
+            let entry = json!({ "id": id, "error": error.to_string() });
+            to_json(&Line {
+                stream,
+                tenant,
+                entry,
+            })
         })?;
     lines.extend_from_slice(line.as_bytes());
     Ok(())
@@ -592,15 +619,16 @@ mod tests {
                 .prepare("SELECT name FROM pragma_table_info('usage')")?
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok::<_, rusqlite::Error>((columns, Stream::Usage.lines_after(conn, 0)?))
+            Ok::<_, rusqlite::Error>((columns, Stream::Usage.lines_after(conn, Some("acme"), 0)?))
         });
         let (mut columns, chunk) = read.await.expect("readable");
         let line = parse(&chunk.expect("one record").lines);
-        columns.push("stream".to_owned());
+        columns.extend(["stream", "tenant"].map(str::to_owned));
         columns.sort_unstable();
         let line = line.as_object().expect("an object");
         assert!(line.keys().eq(&columns), "{line:?}");
         assert_eq!(line["stream"], "usage");
+        assert_eq!(line["tenant"], "acme");
         assert_eq!(line["estimated"], true);
         assert_eq!(line["endpoint_id"], Value::Null);
         assert_eq!(line["user_agent"], "a\"b");

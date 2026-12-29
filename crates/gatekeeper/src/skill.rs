@@ -42,8 +42,10 @@ struct Listed<'a> {
     paths: Vec<PathAccess<'a>>,
 }
 
+pub const PATH: &str = "/gatekeeper/skill.md";
+
 pub fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/gatekeeper/skill.md", get(show))
+    Router::new().route(PATH, get(show))
 }
 
 async fn show(

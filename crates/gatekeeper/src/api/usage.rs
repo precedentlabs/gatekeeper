@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, routing::get};
-use jiff::tz::TimeZone;
 use serde::Deserialize;
 
 use super::QueryString;
 use crate::{
     error::ApiError,
-    state::AppState,
+    state::{AppState, both_permits},
     store::usage_report::{self, Bucket, Group, Range},
 };
 
@@ -29,12 +28,12 @@ pub(super) async fn report(
     user_id: Option<i64>,
     group: Option<Group>,
 ) -> Result<Vec<Bucket>, ApiError> {
-    let zone = TimeZone::get(&state.config.timezone).map_err(anyhow::Error::from)?;
-    let permit = Arc::clone(&state.reports).acquire_owned().await;
-    let permit = permit.map_err(anyhow::Error::from)?;
+    let zone = state.shared.zone.clone();
+    let permits = both_permits(&state.reports, &state.shared.reports).await;
+    let permits = permits.map_err(anyhow::Error::from)?;
     let report = state.db.read(move |conn| {
         // Not held by the request: when its client leaves, the read still runs.
-        let _permit = permit;
+        let _permits = permits;
         usage_report::read(conn, &zone, &range, user_id, group)
     });
     report.await

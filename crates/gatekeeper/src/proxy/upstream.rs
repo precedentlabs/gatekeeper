@@ -126,6 +126,7 @@ async fn reach(
             sleep(RETRY_PAUSE).await;
         }
         let outgoing = state
+            .shared
             .upstream
             .post(url.clone())
             .headers(headers::to_upstream(
@@ -211,7 +212,10 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("a free port");
         let address = listener.local_addr().expect("bound");
-        let request = state.upstream.get(format!("http://{address}/?q=SECRET"));
+        let request = state
+            .shared
+            .upstream
+            .get(format!("http://{address}/?q=SECRET"));
         let hang_up = async { drop(listener.accept().await.expect("accepts")) };
         let (answer, ()) = tokio::join!(request.send(), hang_up);
         let error = answer.expect_err("no answer");
@@ -230,7 +234,11 @@ mod tests {
         // What the system reports when a host stops answering, here from the body.
         let died = io::Error::from(io::ErrorKind::TimedOut);
         let body = reqwest::Body::wrap_stream(stream::iter([Err::<Bytes, _>(died)]));
-        let request = state.upstream.post(format!("http://{address}/")).body(body);
+        let request = state
+            .shared
+            .upstream
+            .post(format!("http://{address}/"))
+            .body(body);
         let error = request.send().await.expect_err("no answer");
         assert!(error.is_timeout() && !error.is_connect(), "{error:?}");
         assert!(!is_too_slow(&error), "{error:?}");

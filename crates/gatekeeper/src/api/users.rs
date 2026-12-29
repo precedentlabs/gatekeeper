@@ -212,8 +212,9 @@ async fn invite(
         let new = NewInvite {
             user_id,
             is_admin,
-            config: &state.config,
-            host_fingerprint: state.host_fingerprint,
+            tenant: &state.standing.load().slug,
+            address: &state.shared.public_address.load(),
+            host_fingerprint: state.shared.host_fingerprint,
         };
         let created = invites::create(t, now, actor, &new)?;
         Ok(InviteCreated {

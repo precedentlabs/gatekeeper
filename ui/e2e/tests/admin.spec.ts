@@ -33,7 +33,7 @@ test("a new user joins with the invite", async ({ page }, testInfo) => {
   await page.getByRole("checkbox", { name: "Research" }).check();
   await page.getByRole("button", { name: "Create user and invite" }).click();
   const dialog = page.getByRole("dialog", { name: "Invite for ida.berg" });
-  const invite = await dialog.getByText(/^gk1_/).innerText();
+  const invite = await dialog.getByText(/^gk2_/).innerText();
 
   const run = promisify(execFile);
   const metadata = await run("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
@@ -42,7 +42,7 @@ test("a new user joins with the invite", async ({ page }, testInfo) => {
   const gatekeeper = `${JSON.parse(metadata.stdout).target_directory}/debug/gatekeeper`;
   const join = run(gatekeeper, ["join", invite, "--dir", testInfo.outputPath("client")]);
   join.child.stdin!.end("\n"); // no passphrase
-  expect((await join).stdout).toContain("Joined as ida.berg.");
+  expect((await join).stdout).toContain("Joined as acme/ida.berg.");
 
   await dialog.getByRole("button", { name: "Done" }).click();
   await expect(page.getByRole("row", { name: "Ida Berg" })).toContainText("Research");

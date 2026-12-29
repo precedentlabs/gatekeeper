@@ -143,7 +143,7 @@ async fn relay(
     clock: impl Fn() -> Timestamp + Send,
 ) -> Result<Response, ApiError> {
     let (head, body) = request.into_parts();
-    let max = u64::from(state.config.max_body_mib.get()) << 20;
+    let max = u64::from(state.shared.config.max_body_mib.get()) << 20;
     let uploads = &state.proxy.uploads;
     // Until this returns: with the head of the answer, after which there is no retry.
     let upload = uploads.read(identity.user_id, body, max).await?;
@@ -351,6 +351,7 @@ mod tests {
         add_policy(&state.db, policy).await.expect("valid");
         state.reload().await.expect("reloads");
         let identity = Identity {
+            realm: state.realm,
             user_id,
             username: "alice".into(),
             key_id: 1,

@@ -1,15 +1,15 @@
 //! Invites: a one-time code that registers a key for a user.
 
-use gk_proto::{invite::Invite, invite::code_hash};
+use gk_proto::invite::{Invite, InviteFor, code_hash};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use russh::keys::{PublicKey, ssh_key::Fingerprint};
 use serde_json::{Map, Value};
 
-use super::{keys, settings, severity, users};
+use super::{keys, severity, users};
 use crate::{
     audit::{self, Actor, Event, Kind},
-    config::Config,
+    config::PublicAddress,
     error::ApiError,
 };
 
@@ -18,7 +18,10 @@ const VALID_FOR: SignedDuration = SignedDuration::from_hours(72);
 pub struct NewInvite<'a> {
     pub user_id: i64,
     pub is_admin: bool,
-    pub config: &'a Config,
+    /// The slug of the user's tenant, or `login::SERVICE`.
+    pub tenant: &'a str,
+    /// Where clients reach the server.
+    pub address: &'a PublicAddress,
     pub host_fingerprint: Fingerprint,
 }
 
@@ -36,7 +39,6 @@ pub fn create(
     new: &NewInvite<'_>,
 ) -> Result<Created, ApiError> {
     let user = users::get(transaction, new.user_id)?;
-    let address = settings::public_address(transaction, new.config)?;
     let code: [u8; 32] = rand::random();
     let expires_at = now + VALID_FOR;
     transaction
@@ -58,12 +60,15 @@ pub fn create(
     )?;
     Ok(Created {
         invite: Invite {
-            host: address.host,
-            port: address.port,
+            host: new.address.host.clone(),
+            port: new.address.port,
             fingerprint: new.host_fingerprint,
-            username: user.username,
+            tenant: new.tenant.to_owned(),
             code,
-            is_admin: new.is_admin,
+            kind: InviteFor::Person {
+                username: user.username,
+                is_admin: new.is_admin,
+            },
         },
         expires_at,
     })
@@ -261,32 +266,5 @@ mod tests {
         });
         assert!(matches!(result.await, Err(ApiError::InvalidRequest(_))));
         assert_eq!(join(&db, code, NOW).await, "joined");
-    }
-
-    #[tokio::test]
-    async fn an_invite_names_the_effective_public_address() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let db = open(&dir);
-        let created = invite(&db, NOW, false).await.expect("creates");
-        assert_eq!(created.invite.host, "config.example");
-
-        let set = |value: &'static str| {
-            let set = "INSERT OR REPLACE INTO setting VALUES ('public_address', ?1)";
-            db.write(move |transaction| transaction.execute(set, [value]))
-        };
-        set(r#""[2001:db8::1]:22""#).await.expect("a valid query");
-        let created = invite(&db, NOW, false).await.expect("creates");
-        assert_eq!(
-            (created.invite.host.as_str(), created.invite.port),
-            ("2001:db8::1", 22)
-        );
-
-        let entries = audit(&db).await.len();
-        set(r#""no port""#).await.expect("a valid query");
-        let Err(ApiError::Internal(error)) = invite(&db, NOW, false).await else {
-            panic!("a broken setting must not fall back")
-        };
-        assert!(format!("{error:#}").contains("public_address"), "{error:#}");
-        assert_eq!(audit(&db).await.len(), entries);
     }
 }

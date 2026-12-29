@@ -181,8 +181,9 @@ pub fn update(
     Ok(())
 }
 
-/// The address that invites tell clients to connect to. Read it in the transaction that creates
-/// the invite.
+/// The address that invites tell clients to connect to, from the service's database. The service's
+/// [`reload`](crate::state::AppState::reload) reads it for the server, and the command line for
+/// itself.
 pub fn public_address(conn: &Connection, config: &Config) -> rusqlite::Result<PublicAddress> {
     let stored = get(conn, PUBLIC_ADDRESS)?;
     Ok(stored.unwrap_or_else(|| config.public_address.clone()))

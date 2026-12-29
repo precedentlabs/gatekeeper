@@ -17,12 +17,13 @@ use tokio::{
     task::spawn_blocking,
     time::timeout,
 };
+use tracing::Instrument as _;
 
 use super::{Failure, PARALLEL, list, log};
 use crate::{
     catalog::{AuthStyle, Credential, Endpoint, Model, Route, UserToken},
     error::ApiError,
-    state::{AppState, Snapshot},
+    state::{AppState, Snapshot, both_permits},
 };
 
 /// Someone waits for the answer.
@@ -285,11 +286,11 @@ async fn fetch(
     turn: Option<OwnedSemaphorePermit>,
 ) -> Result<Listing, Option<StatusCode>> {
     // It is never closed. The time for the answer starts with the permit.
-    let permit = Arc::clone(&state.user_lists_at_once).acquire_owned().await;
+    let permits = both_permits(&state.user_lists_at_once, &state.shared.user_lists_at_once).await;
     let (state, endpoint) = (Arc::clone(state), Arc::clone(endpoint));
     let token = Arc::clone(token);
-    let task = tokio::spawn(async move {
-        let _permits = (permit, turn);
+    let task = async move {
+        let _permits = (permits, turn);
         let asked = Instant::now();
         let answer = match list(&state, &endpoint, Some(&token), TIMEOUT).await {
             Ok(found) if found.is_complete => {
@@ -310,9 +311,11 @@ async fn fetch(
         let kept = Kept { asked, listing };
         state.user_lists.keep((token.id, endpoint.id), kept);
         answer
-    });
+    };
     // The task fails only by a panic, and then there is no list.
-    task.await.unwrap_or(Err(None))
+    tokio::spawn(task.in_current_span())
+        .await
+        .unwrap_or(Err(None))
 }
 
 #[cfg(test)]
@@ -328,13 +331,13 @@ mod tests {
     };
 
     use super::{
-        super::tests::{Log, Upstream, add},
+        super::tests::{Upstream, add},
         *,
     };
     use crate::{
         catalog::{ApiSet, Catalog, Kind},
         prices::Prices,
-        server::testing::state,
+        server::testing::{Log, state},
         store::{
             providers::{self, EndpointUpdate, OnNewHost},
             testing::{

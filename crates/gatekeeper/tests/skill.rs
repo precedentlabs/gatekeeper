@@ -430,7 +430,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     let (alice_id, bob_id) = (server.user("alice").await, server.user("bob").await);
     let (claude, _) = model(&server, upstream.address, "claude-sonnet", CLAUDE).await;
     grant(&server, alice_id, claude, no_limits()).await;
-    require_tokens(&server, claude, true).await;
+    require_tokens(server.state(), claude, true).await;
     // Without a path to the provider, its missing token is nothing to name.
     let without_access = skill(&bob).await;
     assert_eq!(headings(&without_access), ["GateKeeper", "No models"]);
@@ -439,7 +439,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
         "{without_access}"
     );
     grant(&server, bob_id, claude, no_limits()).await;
-    set_token(&server, alice_id, claude, "sk-alice").await;
+    set_token(server.state(), alice_id, claude, "sk-alice").await;
 
     let missing = "Missing provider tokens";
     upstream.script_list(list(&["vendor/claude-sonnet"]));
@@ -459,7 +459,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     }
 
     // A model that her new token does not list is not one whose token is missing.
-    set_token(&server, alice_id, claude, "sk-new").await;
+    set_token(server.state(), alice_id, claude, "sk-new").await;
     upstream.script_list(list(&["vendor/other"]));
     let hidden = skill(&alice).await;
     assert_eq!(headings(&hidden), ["GateKeeper", "No models"]);

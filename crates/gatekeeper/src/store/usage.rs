@@ -114,13 +114,14 @@ fn millis(duration: Duration) -> i64 {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use crate::{prices::Prices, store::testing::NOW};
+    use crate::{prices::Prices, realm::Realm, store::testing::NOW};
 
     /// A chat request of bob that no endpoint was asked for.
     pub fn completion() -> Completion {
         Completion {
             ts: NOW,
             identity: Identity {
+                realm: Realm::Tenant(1),
                 user_id: 1,
                 username: "bob".into(),
                 key_id: 2,
@@ -182,7 +183,10 @@ mod tests {
         };
         let line = write(&db, move |t| {
             insert(t, &[completion])?;
-            Ok(Stream::Usage.lines_after(t, 0)?.expect("a record").lines)
+            Ok(Stream::Usage
+                .lines_after(t, None, 0)?
+                .expect("a record")
+                .lines)
         });
         let line = line.await.expect("stored");
         let line: serde_json::Value = serde_json::from_slice(&line).expect("JSON");

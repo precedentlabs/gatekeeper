@@ -15,6 +15,7 @@ pub mod prices;
 pub mod providers;
 mod secret;
 pub mod settings;
+pub mod tenants;
 pub mod usage;
 pub mod usage_report;
 pub mod user_tokens;
@@ -173,7 +174,6 @@ pub mod testing {
     };
     use crate::{
         catalog::{Api, AuthStyle, Kind},
-        config::Config,
         db::{Db, Schema},
         seal::Cipher,
     };
@@ -188,8 +188,16 @@ pub mod testing {
         ip: None,
     };
 
+    /// A new database of a tenant.
     pub fn open(dir: &tempfile::TempDir) -> Db {
-        Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens")
+        open_as(dir, Schema::Tenant)
+    }
+
+    /// A new database.
+    pub fn open_as(dir: &tempfile::TempDir, schema: Schema) -> Db {
+        let path = dir.path().join("db");
+        Db::create(&path, schema, |_| Ok(())).expect("a new file");
+        Db::open(&path).expect("opens")
     }
 
     /// A new public key.
@@ -237,11 +245,11 @@ pub mod testing {
                 Ok(user) => user.id,
                 Err(_) => users::create(t, now, ADMIN, "bob", "")?,
             };
-            let config = Config::new("config.example:2222".parse().expect("valid"));
             let new = NewInvite {
                 user_id,
                 is_admin,
-                config: &config,
+                tenant: "acme",
+                address: &"gate.example:2222".parse().expect("valid"),
                 host_fingerprint: crypto::fingerprint(&key()),
             };
             invites::create(t, now, ADMIN, &new)

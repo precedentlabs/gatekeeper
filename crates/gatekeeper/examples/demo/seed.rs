@@ -16,6 +16,7 @@ use gatekeeper::{
     error::ApiError,
     prices::Prices,
     seal::Cipher,
+    server::FirstTenant,
     state::AppState,
     store::{
         groups::{self, GroupUpdate},
@@ -40,6 +41,11 @@ use uuid::Uuid;
 use crate::past;
 
 pub const TIMEZONE: &str = "Europe/Berlin";
+
+pub const ORGANIZATION: FirstTenant<'_> = FirstTenant {
+    slug: "acme",
+    name: "Acme",
+};
 
 /// The first of the people is the admin, the second one has the everyday tunnel.
 #[derive(Deserialize)]
@@ -187,6 +193,29 @@ pub async fn fill(state: &AppState, server: SocketAddr) -> anyhow::Result<[Login
     state.db.write(write).await?;
     state.reload().await?;
     Ok([everyday, admin])
+}
+
+/// Stores a service admin and returns the login.
+pub async fn service_admin(state: &AppState) -> anyhow::Result<Login> {
+    let username = "anna.berger";
+    let key = Arc::new(crypto::generate_key()?);
+    let public_key = key.public_key().clone();
+    let add = move |t: &Transaction<'_>| {
+        let (now, by) = (Timestamp::now(), Actor::default());
+        let user_id = users::create(t, now, by, username, "Anna Berger")?;
+        let key = NewKey {
+            name: "laptop",
+            public_key: &public_key,
+            is_admin: true,
+        };
+        keys::add(t, now, by, user_id, &key)
+    };
+    state.db.write(add).await?;
+    Ok(Login {
+        username,
+        key,
+        is_admin: true,
+    })
 }
 
 const fn days(count: i64) -> SignedDuration {

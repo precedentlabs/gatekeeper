@@ -1,4 +1,4 @@
-//! The invite an admin hands to a user: `gk1_` + base64url of a small JSON object.
+//! The invite an admin hands to a user: `gk2_` + base64url of a small JSON object.
 
 use std::borrow::Cow;
 
@@ -7,9 +7,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use russh::keys::ssh_key::Fingerprint;
 use serde::{Deserialize, Serialize};
 
-use crate::{display, username};
+use crate::{display, login, username};
 
-const PREFIX: &str = "gk1_";
+const PREFIX: &str = "gk2_";
+/// Of invites from before there were tenants.
+const OLD_PREFIX: &str = "gk1_";
 
 /// Where to connect, whom to trust and the one-time code that registers a key.
 ///
@@ -19,9 +21,15 @@ pub struct Invite {
     pub port: u16,
     /// SHA-512 fingerprint of the server's host key.
     pub fingerprint: Fingerprint,
-    pub username: String,
+    /// The tenant's slug, or [`login::SERVICE`].
+    pub tenant: String,
     pub code: [u8; 32],
-    pub is_admin: bool,
+    pub kind: InviteFor,
+}
+
+/// Whom an invite is for.
+pub enum InviteFor {
+    Person { username: String, is_admin: bool },
 }
 
 /// Never carries the input, because that contains the code.
@@ -29,6 +37,8 @@ pub struct Invite {
 pub enum InviteError {
     #[error("this is not a GateKeeper invite: it must start with {PREFIX}")]
     Prefix,
+    #[error("this invite is from an older version of GateKeeper, ask for a new one")]
+    Old,
     #[error("the invite is damaged or incomplete, copy it again")]
     Malformed,
 }
@@ -41,10 +51,12 @@ struct Wire<'a> {
     port: u16,
     #[serde(rename = "f")]
     fingerprint: Cow<'a, str>,
-    #[serde(rename = "u")]
-    username: Cow<'a, str>,
+    #[serde(rename = "t")]
+    tenant: Cow<'a, str>,
     #[serde(rename = "c")]
     code: Cow<'a, str>,
+    #[serde(rename = "u")]
+    username: Cow<'a, str>,
     #[serde(rename = "a")]
     is_admin: bool,
 }
@@ -55,13 +67,15 @@ impl Invite {
         reason = "strings, a number and a flag always serialise"
     )]
     pub fn encode(&self) -> String {
+        let InviteFor::Person { username, is_admin } = &self.kind;
         let json = serde_json::to_vec(&Wire {
             host: self.host.as_str().into(),
             port: self.port,
             fingerprint: self.fingerprint.to_string().into(),
-            username: self.username.as_str().into(),
+            tenant: self.tenant.as_str().into(),
             code: URL_SAFE_NO_PAD.encode(self.code).into(),
-            is_admin: self.is_admin,
+            username: username.as_str().into(),
+            is_admin: *is_admin,
         })
         .expect("strings, a number and a flag always serialise");
         let mut invite = PREFIX.to_owned();
@@ -71,10 +85,11 @@ impl Invite {
 
     /// Reads a pasted invite; surrounding white space is ignored.
     pub fn decode(invite: &str) -> Result<Self, InviteError> {
-        let encoded = invite
-            .trim()
-            .strip_prefix(PREFIX)
-            .ok_or(InviteError::Prefix)?;
+        let invite = invite.trim();
+        if invite.starts_with(OLD_PREFIX) {
+            return Err(InviteError::Old);
+        }
+        let encoded = invite.strip_prefix(PREFIX).ok_or(InviteError::Prefix)?;
         Self::from_json(encoded).ok_or(InviteError::Malformed)
     }
 
@@ -83,6 +98,7 @@ impl Invite {
         let wire: Wire<'_> = serde_json::from_slice(&json).ok()?;
         let fingerprint: Fingerprint = wire.fingerprint.parse().ok()?;
         if !fingerprint.is_sha512()
+            || !(wire.tenant == login::SERVICE || username::is_valid_slug(&wire.tenant))
             || !username::is_valid(&wire.username)
             || !is_valid_address(&wire.host, wire.port)
         {
@@ -92,13 +108,16 @@ impl Invite {
             host: wire.host.into_owned(),
             port: wire.port,
             fingerprint,
-            username: wire.username.into_owned(),
+            tenant: wire.tenant.into_owned(),
             code: URL_SAFE_NO_PAD
                 .decode(wire.code.as_bytes())
                 .ok()?
                 .try_into()
                 .ok()?,
-            is_admin: wire.is_admin,
+            kind: InviteFor::Person {
+                username: wire.username.into_owned(),
+                is_admin: wire.is_admin,
+            },
         })
     }
 }
@@ -125,12 +144,12 @@ mod tests {
     const CODE: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"; // 32 bytes of 7
 
     fn invite(json: &str) -> String {
-        format!("gk1_{}", URL_SAFE_NO_PAD.encode(json))
+        format!("gk2_{}", URL_SAFE_NO_PAD.encode(json))
     }
 
     fn json(port: &str, fingerprint: &str, username: &str, code: &str) -> String {
         format!(
-            r#"{{"h":"gate.example","p":{port},"f":"{fingerprint}","u":"{username}","c":"{code}","a":true}}"#
+            r#"{{"h":"gate.example","p":{port},"f":"{fingerprint}","t":"acme","c":"{code}","u":"{username}","a":true}}"#
         )
     }
 
@@ -141,9 +160,10 @@ mod tests {
         assert_eq!(decoded.host, "gate.example");
         assert_eq!(decoded.port, 2222);
         assert_eq!(decoded.fingerprint.to_string(), SHA512);
-        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.tenant, "acme");
         assert_eq!(decoded.code, [7; 32]);
-        assert!(decoded.is_admin);
+        let InviteFor::Person { username, is_admin } = &decoded.kind;
+        assert_eq!((username.as_str(), *is_admin), ("alice", true));
         assert_eq!(decoded.encode(), expected);
     }
 
@@ -152,17 +172,26 @@ mod tests {
         let good = invite(&json("2222", SHA512, "alice", CODE));
         let with_host =
             |host| invite(&json("2222", SHA512, "alice", CODE).replace("gate.example", host));
+        let of_tenant = |slug| invite(&json("2222", SHA512, "alice", CODE).replace("acme", slug));
+        assert!(Invite::decode(&of_tenant("service")).is_ok());
         for end in 0..good.len() {
             assert!(Invite::decode(&good[..end]).is_err(), "cut at {end}");
         }
         for (case, input, error) in [
             (
                 "other prefix",
-                good.replacen("gk1_", "gk2_", 1),
+                good.replacen("gk2_", "gk3_", 1),
                 InviteError::Prefix,
             ),
+            (
+                "from before tenants",
+                format!(" {}", good.replacen("gk2_", "gk1_", 1)),
+                InviteError::Old,
+            ),
+            ("no slug", of_tenant("-acme"), InviteError::Malformed),
+            ("reserved slug", of_tenant("join"), InviteError::Malformed),
             ("no prefix", good[4..].to_owned(), InviteError::Prefix),
-            ("not base64", "gk1_!!!".to_owned(), InviteError::Malformed),
+            ("not base64", "gk2_!!!".to_owned(), InviteError::Malformed),
             ("not JSON", invite("hello"), InviteError::Malformed),
             (
                 "missing field",

@@ -8,6 +8,7 @@ use http::{StatusCode, request::Parts};
 use jiff::Timestamp;
 use rusqlite::{Connection, Transaction};
 use tokio::time::sleep;
+use tracing::Instrument as _;
 
 use super::extract::Caller;
 use crate::{
@@ -34,7 +35,7 @@ pub(super) enum Cut {
 /// What the key that asks for a change must still be allowed when it is made. The [`Identity`] is
 /// from the login, and a change that took the right away may have been committed since.
 pub(super) trait Right: Send + 'static {
-    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError>;
+    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError>;
 }
 
 /// To change everything: an admin key.
@@ -115,8 +116,7 @@ impl<R: Right> Commit<R> {
     ) -> Result<T, ApiError> {
         let Self { state, caller, .. } = self;
         let caller = Arc::new(caller);
-        // Detached when the request goes away; it ends by itself.
-        let task = tokio::spawn(async move {
+        let task = async move {
             let asking = Arc::clone(&caller);
             let write = move |transaction: &Transaction<'_>| {
                 R::check(transaction, &asking.identity)?;
@@ -128,6 +128,7 @@ impl<R: Right> Commit<R> {
                 ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
                 _ => log("a change failed", error),
             })?;
+            let is_own_realm = caller.identity.realm == state.realm;
             let Identity {
                 conn_id,
                 user_id,
@@ -140,14 +141,17 @@ impl<R: Right> Commit<R> {
                 Cut::User(id) => state.conns.close_user(id, Some(conn_id)),
                 Cut::Key(id) => state.conns.close_key(id, Some(conn_id)),
             }
-            if cut == Cut::User(user_id) || cut == Cut::Key(key_id) {
+            // The ids of another realm name others.
+            if is_own_realm && (cut == Cut::User(user_id) || cut == Cut::Key(key_id)) {
                 // Detached: it ends by itself, whether or not anyone still waits for the answer.
                 tokio::spawn(close_later(Arc::clone(&state.conns), conn_id));
             }
             let reloaded = state.reload().await;
             reloaded.inspect_err(|error| log("a change is stored but not in force", error))?;
             Ok(answer)
-        });
+        };
+        // Detached when the request goes away; it ends by itself.
+        let task = tokio::spawn(task.in_current_span());
         task.await.map_err(anyhow::Error::from)?
     }
 }
@@ -158,8 +162,8 @@ async fn close_later(conns: Arc<Conns>, conn_id: u64) {
 }
 
 impl Right for Admin {
-    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
-        match usable_key(transaction, identity) {
+    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError> {
+        match usable_key(conn, identity) {
             Ok(key) if key.is_admin => Ok(()),
             Ok(_) | Err(ApiError::NotFound) => Err(ApiError::AdminKeyRequired),
             Err(error) => Err(error),
@@ -168,15 +172,15 @@ impl Right for Admin {
 }
 
 impl Right for Own {
-    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
-        usable_key(transaction, identity).map(drop)
+    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError> {
+        usable_key(conn, identity).map(drop)
     }
 }
 
 /// The key of the connection as stored now; `NotFound` once it is deleted or its user disabled.
-fn usable_key(transaction: &Transaction<'_>, identity: &Identity) -> Result<UserKey, ApiError> {
-    let key = store::keys::get(transaction, identity.key_id)?;
-    if store::users::get(transaction, key.user_id)?.enabled {
+fn usable_key(conn: &Connection, identity: &Identity) -> Result<UserKey, ApiError> {
+    let key = store::keys::get(conn, identity.key_id)?;
+    if store::users::get(conn, key.user_id)?.enabled {
         Ok(key)
     } else {
         Err(ApiError::NotFound)

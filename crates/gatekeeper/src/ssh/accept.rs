@@ -17,6 +17,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::task::TaskTracker;
+use tracing::Instrument as _;
 
 use super::{Channels, Handler, Login, Server};
 use crate::{
@@ -109,7 +110,7 @@ impl Drop for Permit {
 
 impl Server {
     fn dropped_before_login(&self, ip: IpAddr, reason: &'static str) {
-        self.state.audit.note(&Event {
+        self.tenants.service.state.note(&Event {
             kind: Kind::LoginPreauthDropped,
             severity: Severity::Info,
             actor: Actor {
@@ -156,7 +157,8 @@ impl Connection {
         // The session is dropped, so nothing can open another channel.
         self.channels.close().await;
         if let Some((login, end)) = login {
-            self.closed(&login, end).await;
+            let span = login.state.span();
+            self.closed(&login, end).instrument(span).await;
         }
     }
 
@@ -226,7 +228,7 @@ impl Connection {
     }
 
     async fn closed(&self, login: &Login, end: End) {
-        let state = &self.server.state;
+        let state = &login.state;
         let reason = match end {
             End::Client => "client",
             End::Keepalive => "keepalive",

@@ -1782,6 +1782,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "rust-embed",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

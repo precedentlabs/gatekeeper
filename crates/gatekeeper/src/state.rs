@@ -1,41 +1,94 @@
-//! What every connection and request shares.
+//! What every connection and request shares: with all of the server, and with those of its realm.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use foldhash::HashMap;
 use gk_policy::{Counters, Engine, PolicySet};
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use russh::keys::ssh_key::Fingerprint;
-use tokio::sync::Semaphore;
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tracing::Span;
 
 use crate::{
-    audit::Audit,
+    audit::{Audit, Event},
     catalog::Catalog,
-    config::Config,
-    conns::Conns,
+    config::{Config, PublicAddress},
+    conns::{self, Conns},
     db::Db,
     discovery::user_lists::UserLists,
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
+    realm::{Realm, Standing},
     seal::Cipher,
+    store::settings,
 };
 
 pub use crate::snapshot::Snapshot;
 
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
+/// The same for all realms together.
+const MAX_ALL_REPORTS: usize = 8;
 /// Lists of models asked for with a user's token at once, of all users together: one user may start
 /// many checks and listings at the same moment, and each answer holds up to 8 MiB and more once it
 /// is parsed.
 const MAX_USER_LISTS: usize = 16;
+/// The same for all realms together.
+const MAX_ALL_USER_LISTS: usize = 32;
 
 #[expect(clippy::disallowed_types, reason = "held while the database is read")]
 type ReloadLock = tokio::sync::Mutex<()>;
 
-pub struct AppState {
+/// What all realms share.
+pub struct Shared {
     pub config: Config,
+    /// Of the SSH host key; every invite carries it.
+    pub host_fingerprint: Fingerprint,
+    /// The server's, by which reports are cut into hours and days.
+    pub zone: TimeZone,
+    /// Every invite carries it: the setting of the service, else the config's.
+    pub public_address: ArcSwap<PublicAddress>,
+    /// For all requests to endpoints.
+    pub upstream: reqwest::Client,
+    /// Beside [`AppState::reports`].
+    pub reports: Arc<Semaphore>,
+    /// Beside [`AppState::user_lists_at_once`].
+    pub user_lists_at_once: Arc<Semaphore>,
+    /// Which tenants there are.
+    pub service_db: Arc<Db>,
+    pub conn_ids: Arc<AtomicU64>,
+}
+
+impl Shared {
+    pub fn new(
+        config: Config,
+        service_db: Arc<Db>,
+        host_fingerprint: Fingerprint,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            zone: TimeZone::get(&config.timezone).context("the timezone of the config")?,
+            public_address: ArcSwap::from_pointee(config.public_address.clone()),
+            config,
+            host_fingerprint,
+            upstream: upstream_client()?,
+            reports: Arc::new(Semaphore::new(MAX_ALL_REPORTS)),
+            user_lists_at_once: Arc::new(Semaphore::new(MAX_ALL_USER_LISTS)),
+            service_db,
+            conn_ids: conns::ids(Timestamp::now()),
+        })
+    }
+}
+
+/// One realm. What works on it does not need to know which.
+pub struct AppState {
+    pub shared: Arc<Shared>,
+    pub realm: Realm,
+    pub standing: ArcSwap<Standing>,
     pub db: Arc<Db>,
     pub audit: Audit,
     pub conns: Arc<Conns>,
@@ -47,13 +100,9 @@ pub struct AppState {
     /// Those lists, for the lists of models that `GateKeeper` shows.
     pub user_lists: UserLists,
     pub cipher: Arc<Cipher>,
-    /// Of the SSH host key; every invite carries it.
-    pub host_fingerprint: Fingerprint,
     /// What the policies have counted; goes on over a [`Self::reload`].
     pub counters: Counters,
     pub balancer: Arc<Balancer>,
-    /// For all requests to endpoints.
-    pub upstream: reqwest::Client,
     pub proxy: ProxyState,
     /// Load it once per request: two loads may see different states.
     pub live: ArcSwap<Snapshot>,
@@ -62,27 +111,26 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Grants nothing until the first [`Self::reload`].
+    /// Grants nothing until the first [`Self::reload`]. `db` and `cipher` are those of `realm`.
     pub fn new(
-        config: Config,
+        shared: Arc<Shared>,
+        (realm, standing): (Realm, Standing),
         db: Arc<Db>,
         cipher: Cipher,
-        host_fingerprint: Fingerprint,
-    ) -> anyhow::Result<Self> {
-        let session_idle = Duration::from_mins(config.session_idle_minutes.get().into());
-        Ok(Self {
-            config,
+    ) -> Self {
+        let session_idle = Duration::from_mins(shared.config.session_idle_minutes.get().into());
+        Self {
+            realm,
+            standing: ArcSwap::from_pointee(standing),
             audit: Audit::new(Arc::clone(&db)),
             db,
-            conns: Arc::new(Conns::new(Timestamp::now())),
+            conns: Arc::new(Conns::new(Arc::clone(&shared.conn_ids))),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
             user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
             user_lists: UserLists::default(),
             cipher: Arc::new(cipher),
-            host_fingerprint,
             counters: Counters::default(),
             balancer: Arc::new(Balancer::new(session_idle)),
-            upstream: upstream_client()?,
             proxy: ProxyState::default(),
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
@@ -90,24 +138,64 @@ impl AppState {
                 tokens: HashMap::default(),
             }),
             reload: ReloadLock::default(),
-        })
+            shared,
+        }
     }
 
-    /// Puts the stored policies, groups, models, endpoints, prices and user tokens into force. Call
-    /// it after every commit that changes one of them. After an error the previous state stays in
-    /// force; discovery calls it again every few minutes, so a committed change is not lost.
+    /// The tenant's slug; `None` for the service.
+    pub fn tenant(&self) -> Option<Arc<str>> {
+        match self.realm {
+            Realm::Service => None,
+            Realm::Tenant(_) => Some(Arc::clone(&self.standing.load().slug)),
+        }
+    }
+
+    /// Names the realm in every log line of what runs in it: ids are those of its own database. It
+    /// has no parent, because a connection is the service's until its login.
+    pub fn span(&self) -> Span {
+        // The level of the worst line: a filter that hides the span would hide the name in all.
+        tracing::error_span!(parent: None, "realm", name = %self.standing.load().slug)
+    }
+
+    /// [`Audit::note`] for a caller that does not run in [`Self::span`].
+    pub fn note(&self, event: &Event<'_>) {
+        self.span().in_scope(|| self.audit.note(event));
+    }
+
+    /// Puts the stored policies, groups, models, endpoints, prices and user tokens into force, and
+    /// for the service the public address. Call it after every commit that changes one of them.
+    /// After an error the previous state stays in force; discovery calls it again every few
+    /// minutes, so a committed change is not lost.
     pub async fn reload(&self) -> Result<(), ApiError> {
         let _turn = self.reload.lock().await;
         let cipher = Arc::clone(&self.cipher);
-        let snapshot = self
-            .db
-            .read(move |conn| Snapshot::read(conn, &cipher))
-            .await?;
+        let (shared, realm) = (Arc::clone(&self.shared), self.realm);
+        let read = self.db.read(move |conn| -> rusqlite::Result<_> {
+            let address = match realm {
+                Realm::Service => Some(settings::public_address(conn, &shared.config)?),
+                Realm::Tenant(_) => None,
+            };
+            Ok((Snapshot::read(conn, &cipher)?, address))
+        });
+        let (snapshot, address) = read.await?;
+        if let Some(address) = address {
+            self.shared.public_address.store(Arc::new(address));
+        }
         // Before any request sees the new endpoints: the balancer refuses those it does not know.
         self.balancer.refresh(&snapshot.catalog);
         self.live.store(Arc::new(snapshot));
         Ok(())
     }
+}
+
+/// Waits for a permit of a realm and then for one of all realms: a realm with too many of its own
+/// waits without taking places from the others.
+pub async fn both_permits(
+    own: &Arc<Semaphore>,
+    all: &Arc<Semaphore>,
+) -> Result<[OwnedSemaphorePermit; 2], AcquireError> {
+    let own = Arc::clone(own).acquire_owned().await?;
+    Ok([own, Arc::clone(all).acquire_owned().await?])
 }
 
 fn upstream_client() -> anyhow::Result<reqwest::Client> {
@@ -123,6 +211,7 @@ fn upstream_client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
     use gk_policy::Qos;
     use tokio::time::Instant;
 
@@ -131,7 +220,7 @@ mod tests {
         catalog::{Api, AuthStyle, Credential},
         prices::Prices,
         proxy::balance::Want,
-        server::testing::state,
+        server::testing::{self, state},
         store::{
             models,
             prices::{self, PriceRow},
@@ -310,5 +399,42 @@ mod tests {
         state.reload().await.expect("reloads");
         let none = [(); 3].map(|()| Ok("none".to_owned()));
         assert_eq!(sent(&state, users), (false, false, none));
+    }
+
+    #[tokio::test]
+    async fn invites_name_the_address_of_the_service_whatever_a_tenant_has_stored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (service, tenant) = testing::states(&dir);
+        let set = async |state: &AppState, value: &'static str| {
+            let set = "INSERT OR REPLACE INTO setting VALUES ('public_address', ?1)";
+            write(&state.db, move |t| Ok(t.execute(set, [value])?))
+                .await
+                .expect("a valid statement");
+            let is_in_force = state.reload().await.is_ok();
+            let address = service.shared.public_address.load();
+            (is_in_force, address.to_string())
+        };
+        let named = |is_in_force, address: &str| (is_in_force, address.to_owned());
+        let of_tenant = set(&tenant, r#""tenant.example:1""#).await;
+        assert_eq!(of_tenant, named(true, "gate.example:2222"), "the config's");
+        let of_service = set(&service, r#""[2001:db8::1]:22""#).await;
+        assert_eq!(of_service, named(true, "[2001:db8::1]:22"));
+        let broken = set(&service, r#""no port""#).await;
+        assert_eq!(broken, named(false, "[2001:db8::1]:22"), "no fallback");
+    }
+
+    #[tokio::test]
+    async fn a_realm_that_waits_for_its_own_permits_takes_none_from_the_others() {
+        let all = Arc::new(Semaphore::new(2));
+        let [a, b] = [(); 2].map(|()| Arc::new(Semaphore::new(1)));
+        let _first = both_permits(&a, &all).await.expect("never closed");
+        let mut second = std::pin::pin!(both_permits(&a, &all));
+        assert!(second.as_mut().now_or_never().is_none());
+        let of_b = both_permits(&b, &all).now_or_never();
+        let of_b = of_b.expect("there is a place").expect("never closed");
+        let c = Arc::new(Semaphore::new(1));
+        assert!(both_permits(&c, &all).now_or_never().is_none(), "all taken");
+        drop(of_b);
+        assert!(both_permits(&c, &all).now_or_never().is_some());
     }
 }

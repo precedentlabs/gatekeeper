@@ -7,12 +7,17 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State, rejection::BytesRejection},
+    response::{IntoResponse as _, Response},
     routing::post,
 };
-use gk_proto::join::{JoinReply, JoinRequest};
+use gk_proto::{
+    join::{JoinReply, JoinRequest},
+    login,
+};
 use jiff::Timestamp;
 use serde_json::Map;
 use tokio::time::Instant;
+use tracing::Instrument as _;
 
 use crate::{
     attempts::{Attempts, network},
@@ -22,23 +27,26 @@ use crate::{
     ssh::JoinPeer,
     state::AppState,
     store::invites::{self, Redeemed, Redemption},
+    tenants::Tenants,
 };
 
 const MAX_BODY: usize = 4 * 1024;
 
 #[derive(Clone)]
 struct Joining {
-    state: Arc<AppState>,
+    tenants: Arc<Tenants>,
     /// By [`network`].
     attempts: Arc<Attempts<IpAddr>>,
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
+pub fn router(tenants: Arc<Tenants>) -> Router {
     let routes = Router::new()
         .route("/join", post(join))
         .layer(DefaultBodyLimit::max(MAX_BODY));
-    router::guarded(routes, Arc::clone(&state)).with_state(Joining {
-        state,
+    // Until the body is read nothing says for which realm the invite is.
+    let service = Arc::clone(&tenants.service.state);
+    router::guarded(routes, service).with_state(Joining {
+        tenants,
         attempts: Arc::new(Attempts::new(5, Duration::from_mins(1))),
     })
 }
@@ -47,16 +55,32 @@ async fn join(
     State(joining): State<Joining>,
     Extension(peer): Extension<JoinPeer>,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Json<JoinReply>, ApiError> {
+) -> Result<Response, ApiError> {
+    let service = &joining.tenants.service.state;
     if !joining.attempts.allow(&network(peer.ip), Instant::now()) {
-        joining.refused(&peer, "rate_limited", None);
+        refused(service, &peer, "rate_limited", None);
         return Err(ApiError::JoinRateLimited);
     }
     let body = body.map_err(|_| ApiError::TooLarge)?;
     // The parser's own message could quote the code.
-    let request: JoinRequest = serde_json::from_slice(&body)
-        .map_err(|_| ApiError::InvalidRequest("The body must be {\"code\", \"key_name\"}."))?;
-    let redeemed = joining.state.db.write({
+    let request: JoinRequest = serde_json::from_slice(&body).map_err(|_| {
+        ApiError::InvalidRequest("The body must be {\"tenant\", \"code\", \"key_name\"}.")
+    })?;
+    let Some(realm) = joining.tenants.realm(&request.tenant) else {
+        refused(service, &peer, "unknown_tenant", None);
+        return Err(ApiError::InvalidInvite);
+    };
+    // With the answer, which logs an internal error.
+    let answer = async { redeem(&realm.state, peer, request).await.into_response() };
+    Ok(answer.instrument(realm.state.span()).await)
+}
+
+async fn redeem(
+    state: &AppState,
+    peer: JoinPeer,
+    request: JoinRequest,
+) -> Result<Json<JoinReply>, ApiError> {
+    let redeemed = state.db.write({
         let peer = peer.clone();
         move |transaction| {
             let redemption = Redemption {
@@ -68,29 +92,35 @@ async fn join(
         }
     });
     match redeemed.await? {
-        Redeemed::Joined { username, is_admin } => Ok(Json(JoinReply { username, is_admin })),
+        Redeemed::Joined { username, is_admin } => Ok(Json(JoinReply {
+            login: login::format(&state.standing.load().slug, &username),
+            is_admin,
+        })),
         Redeemed::Refused { reason, invite } => {
-            joining.refused(&peer, reason, invite);
+            refused(state, &peer, reason, invite);
             Err(ApiError::InvalidInvite)
         }
     }
 }
 
-impl Joining {
-    fn refused(&self, peer: &JoinPeer, reason: &'static str, invite: Option<(String, bool)>) {
-        let mut detail = Map::from_iter([(REASON.to_owned(), reason.into())]);
-        let target = invite.map(|(username, is_admin)| {
-            detail.insert("is_admin".to_owned(), is_admin.into());
-            username.into()
-        });
-        self.state.audit.note(&Event {
-            kind: Kind::InviteRefused,
-            severity: Severity::Warning,
-            actor: peer.into(),
-            target,
-            detail,
-        });
-    }
+fn refused(
+    state: &AppState,
+    peer: &JoinPeer,
+    reason: &'static str,
+    invite: Option<(String, bool)>,
+) {
+    let mut detail = Map::from_iter([(REASON.to_owned(), reason.into())]);
+    let target = invite.map(|(username, is_admin)| {
+        detail.insert("is_admin".to_owned(), is_admin.into());
+        username.into()
+    });
+    state.audit.note(&Event {
+        kind: Kind::InviteRefused,
+        severity: Severity::Warning,
+        actor: peer.into(),
+        target,
+        detail,
+    });
 }
 
 #[cfg(test)]
@@ -102,7 +132,10 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
-    use crate::{server::testing, store::testing::key};
+    use crate::{
+        server::testing,
+        store::testing::{audit, key},
+    };
 
     async fn invite(state: &AppState, created_at: Timestamp) -> [u8; 32] {
         let created = crate::store::testing::invite(&state.db, created_at, false).await;
@@ -127,22 +160,31 @@ mod tests {
     }
 
     fn body(code: [u8; 32]) -> String {
-        let key_name = "laptop".to_owned();
-        serde_json::to_string(&JoinRequest { code, key_name }).expect("serialises")
+        body_for("acme", code)
+    }
+
+    fn body_for(tenant: &str, code: [u8; 32]) -> String {
+        let request = JoinRequest {
+            tenant: tenant.to_owned(),
+            code,
+            key_name: "laptop".to_owned(),
+        };
+        serde_json::to_string(&request).expect("serialises")
     }
 
     #[tokio::test]
     async fn an_invite_registers_the_key_of_the_connection_once() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = testing::state(&dir);
-        let router = router(Arc::clone(&state));
-        let code = invite(&state, Timestamp::now()).await;
+        let tenants = testing::tenants(&dir);
+        let router = router(Arc::clone(&tenants));
+        let state = &tenants.get("acme").expect("a tenant").state;
+        let code = invite(state, Timestamp::now()).await;
         let (first, second) = (peer(1), peer(2));
         let answers = tokio::join!(
             post(&router, &first, body(code)),
             post(&router, &second, body(code))
         );
-        let joined = r#"{"username":"bob","is_admin":false}"#.to_owned();
+        let joined = r#"{"login":"acme/bob","is_admin":false}"#.to_owned();
         let (winner, refused) = match answers {
             ((StatusCode::OK, reply), refused) if reply == joined => (first, refused),
             (refused, (StatusCode::OK, reply)) if reply == joined => (second, refused),
@@ -153,9 +195,21 @@ mod tests {
         assert_eq!(unknown.0, StatusCode::BAD_REQUEST);
         assert!(unknown.1.contains("invalid_invite"), "{}", unknown.1);
 
-        let code = invite(&state, Timestamp::now() - 96.hours()).await;
+        let code = invite(state, Timestamp::now() - 96.hours()).await;
         let expired = post(&router, &peer(4), body(code)).await;
         assert_eq!(expired, unknown, "expired");
+
+        // The code is good, but not there. The attempt is in the log of the realm that is asked.
+        let code = invite(state, Timestamp::now()).await;
+        for (n, tenant) in [(5, "service"), (6, "other"), (7, "")] {
+            let elsewhere = post(&router, &peer(n), body_for(tenant, code)).await;
+            assert_eq!(elsewhere, unknown, "{tenant:?}");
+        }
+        let entries = audit(&tenants.service.state.db).await.into_iter();
+        let entries: Vec<_> = entries.filter(|entry| entry.contains("refused")).collect();
+        let expected = ["unknown", "unknown_tenant", "unknown_tenant"]
+            .map(|reason| format!(r#"warning invite.refused - {{"reason":"{reason}"}}"#));
+        assert_eq!(entries, expected);
 
         let owner = state
             .db
@@ -168,9 +222,10 @@ mod tests {
     #[tokio::test]
     async fn the_sixth_attempt_in_a_minute_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = testing::state(&dir);
-        let router = router(Arc::clone(&state));
-        let code = invite(&state, Timestamp::now()).await;
+        let tenants = testing::tenants(&dir);
+        let router = router(Arc::clone(&tenants));
+        let state = &tenants.get("acme").expect("a tenant").state;
+        let code = invite(state, Timestamp::now()).await;
         let mut peer = peer(1);
         for (body, code) in [
             (String::new(), "invalid_request"),

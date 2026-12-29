@@ -13,7 +13,10 @@ use gk_client::{
     session::Algorithms,
     tunnel::{Failure, Tunnel, TunnelState},
 };
-use gk_proto::{crypto, invite::Invite};
+use gk_proto::{
+    crypto,
+    invite::{Invite, InviteFor},
+};
 use harness::{
     Mode, TestServer, connect, in_time, is_connected, is_failed, is_reconnecting, key_files,
     reached, read_all, skip, start,
@@ -701,9 +704,12 @@ fn invite(server: &TestServer, is_admin: bool) -> Invite {
         host: server.addr.ip().to_string(),
         port: server.addr.port(),
         fingerprint: server.fingerprint,
-        username: "alice".to_owned(),
+        tenant: "acme".to_owned(),
         code: [7; 32],
-        is_admin,
+        kind: InviteFor::Person {
+            username: "alice".to_owned(),
+            is_admin,
+        },
     }
 }
 
@@ -731,7 +737,7 @@ async fn join_registers_a_key_that_then_connects() {
     for (is_admin, passphrase) in [(false, None), (true, Some("secret"))] {
         *server.answer.lock() = answer(
             "200 OK",
-            &format!(r#"{{"username":"alice","is_admin":{is_admin}}}"#),
+            &format!(r#"{{"login":"acme/alice","is_admin":{is_admin}}}"#),
         );
         let invite = invite(&server, is_admin);
         let profile = join(&invite, new_profile(&dir), passphrase)
@@ -745,9 +751,9 @@ async fn join_registers_a_key_that_then_connects() {
         assert!(request.starts_with("POST /join HTTP/1.1\r\n"), "{request}");
         assert!(request.contains("\r\nhost: localhost\r\n"), "{request}");
         let code = ["7"; 32].join(",");
-        let body = format!(r#"{{"code":[{code}],"key_name":"laptop"}}"#);
+        let body = format!(r#"{{"tenant":"acme","code":[{code}],"key_name":"laptop"}}"#);
         assert!(request.ends_with(&body), "{request}");
-        assert_eq!(profile.username, "alice");
+        assert_eq!(profile.username, "acme/alice");
         assert_eq!(profile.host_fingerprint, server.fingerprint);
         assert_eq!(profile.server_port, server.addr.port());
         assert_eq!(profile.is_admin, is_admin);
@@ -815,11 +821,15 @@ async fn a_failed_join_leaves_no_key() {
         ("too long", answer("200 OK", &" ".repeat(70_000))),
         (
             "another user",
-            answer("200 OK", r#"{"username":"bob","is_admin":false}"#),
+            answer("200 OK", r#"{"login":"acme/bob","is_admin":false}"#),
+        ),
+        (
+            "another tenant",
+            answer("200 OK", r#"{"login":"other/alice","is_admin":false}"#),
         ),
         (
             "an admin key without a passphrase",
-            answer("200 OK", r#"{"username":"alice","is_admin":true}"#),
+            answer("200 OK", r#"{"login":"acme/alice","is_admin":true}"#),
         ),
     ] {
         *server.answer.lock() = reply;

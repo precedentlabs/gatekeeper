@@ -27,6 +27,7 @@ pub struct Profile {
     /// SHA-512 fingerprint of the server's host key.
     #[serde(with = "fingerprint_text")]
     pub host_fingerprint: Fingerprint,
+    /// The whole login, such as `acme/alice`.
     pub username: String,
     pub key_path: PathBuf,
     pub bind_addr: IpAddr,
@@ -207,7 +208,7 @@ mod tests {
             server_host: "gate.example".to_owned(),
             server_port: 2222,
             host_fingerprint: Fingerprint::Sha512([7; 64]),
-            username: "alice".to_owned(),
+            username: "acme/alice".to_owned(),
             key_path: key_path(dir, id),
             bind_addr: "127.0.0.1".parse().expect("an address"),
             bind_port: 8080,

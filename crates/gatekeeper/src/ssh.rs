@@ -34,6 +34,7 @@ use tokio_util::{
     sync::CancellationToken,
     task::TaskTracker,
 };
+use tracing::{Instrument as _, Span};
 
 use self::accept::Preauth;
 pub use self::accept::run;
@@ -45,6 +46,7 @@ use crate::{
     conns::ConnGuard,
     state::AppState,
     store::keys::KeyOwner,
+    tenants::{Served, Tenants},
 };
 
 /// Channels at once on a logged-in connection. A join-only connection needs one.
@@ -65,20 +67,14 @@ impl Default for Timing {
     }
 }
 
-/// What the channels of a connection serve.
-pub struct Routers {
-    /// After a login; its requests carry an [`Identity`].
-    pub user: Router,
-    /// On a join-only connection; its requests carry a [`JoinPeer`].
-    pub join: Router,
-}
-
 /// What all SSH connections share.
 pub struct Server {
-    state: Arc<AppState>,
+    /// The service's log holds what happens before a connection has a realm.
+    tenants: Arc<Tenants>,
+    /// What a join-only connection reaches; its requests carry a [`JoinPeer`].
+    join: Router,
     config: Arc<russh::server::Config>,
     timing: Timing,
-    routers: Routers,
     preauth: Arc<Preauth>,
     /// Refused logins that do not make a burst yet.
     refused: Attempts<Source>,
@@ -90,17 +86,17 @@ pub struct Server {
 
 impl Server {
     pub fn new(
-        state: Arc<AppState>,
+        tenants: Arc<Tenants>,
+        join: Router,
         host_key: PrivateKey,
         timing: Timing,
-        routers: Routers,
         stop: CancellationToken,
     ) -> Self {
         Self {
             config: Arc::new(config(host_key)),
             timing,
-            routers,
-            state,
+            tenants,
+            join,
             preauth: Arc::default(),
             refused: Attempts::new(BURST - 1, BURST_WINDOW),
             bursts: Attempts::new(1, BURST_WINDOW),
@@ -126,6 +122,7 @@ fn config(host_key: PrivateKey) -> russh::server::Config {
 
 /// A finished login, handed from the [`Handler`] to the connection's task.
 struct Login {
+    state: Arc<AppState>,
     identity: Identity,
     conn: ConnGuard,
     since: Instant,
@@ -152,8 +149,8 @@ impl Channels {
     }
 
     /// Serves HTTP on a channel. The task ends with the channel or with the connection, whose task
-    /// waits for it.
-    fn serve(&self, channel: Channel<Msg>, router: Router) -> AbortHandle {
+    /// waits for it. It runs in `span`.
+    fn serve(&self, channel: Channel<Msg>, router: Router, span: Span) -> AbortHandle {
         let (bytes_in, bytes_out) = (Arc::clone(&self.bytes_in), Arc::clone(&self.bytes_out));
         let count = |total: Arc<AtomicU64>| {
             move |bytes: &[u8]| {
@@ -170,8 +167,9 @@ impl Channels {
                 tracing::debug!(%error, "a channel failed");
             }
         };
+        let ended = self.ended.clone();
         self.tasks
-            .spawn(self.ended.clone().run_until_cancelled_owned(served))
+            .spawn(ended.run_until_cancelled_owned(served.instrument(span)))
             .abort_handle()
     }
 
@@ -211,12 +209,21 @@ impl Access {
     }
 }
 
+/// A key that may log in.
+struct Verified {
+    realm: Arc<Served>,
+    owner: KeyOwner,
+    fingerprint: Arc<str>,
+}
+
 /// Decides for one connection.
 struct Handler {
     server: Arc<Server>,
     ip: IpAddr,
-    /// Whom a login was accepted for, and the fingerprint of the key. `None` for `join`.
-    verified: Option<(KeyOwner, Arc<str>)>,
+    /// Whom a login was accepted for. `None` for `join`.
+    verified: Option<Verified>,
+    /// Whose log the connection is in: the service's until it is logged in.
+    state: Arc<AppState>,
     access: Option<Access>,
     channels: Channels,
     /// The tasks of the channels. russh counts open channels only, but a task can outlive its
@@ -234,6 +241,7 @@ impl Handler {
         login: oneshot::Sender<Login>,
     ) -> Self {
         Self {
+            state: Arc::clone(&server.tenants.service.state),
             server,
             ip,
             verified: None,
@@ -252,7 +260,7 @@ impl Handler {
             detail.insert("port".to_owned(), json!(port));
         }
         let peer = self.access.as_ref().map(|access| actor(&access.peer));
-        self.server.state.audit.note(&Event {
+        self.state.note(&Event {
             kind: Kind::TunnelRefused,
             severity: Severity::Warning,
             actor: peer.unwrap_or_default(),
@@ -276,11 +284,11 @@ impl russh::server::Handler for Handler {
         let is_accepted = if user == JOIN_USER {
             let is_strong = offer.public_key.algorithm() == crypto::KEY_ALGORITHM;
             if !is_strong {
-                self.refuse_login(user, "unknown_key", &fingerprint, None);
+                self.refuse_without_realm(user, "unknown_key", &fingerprint);
             }
             is_strong
         } else {
-            self.may_log_in(user, &fingerprint).await?.is_some()
+            self.may_log_in(user, fingerprint).await?.is_some()
         };
         Ok(if is_accepted {
             Auth::Accept
@@ -300,18 +308,20 @@ impl russh::server::Handler for Handler {
             return Ok(Auth::Accept);
         }
         let fingerprint: Arc<str> = crypto::fingerprint(key.public_key).to_string().into();
-        let Some(owner) = self.may_log_in(user, &fingerprint).await? else {
-            return Ok(Auth::reject());
-        };
-        self.verified = Some((owner, fingerprint));
-        Ok(Auth::Accept)
+        self.verified = self.may_log_in(user, fingerprint).await?;
+        Ok(if self.verified.is_some() {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> anyhow::Result<()> {
         match self.verified.take() {
-            Some((owner, fingerprint)) => {
-                self.log_in(owner, fingerprint, session.remote_sshid())
-                    .await
+            Some(verified) => {
+                let span = verified.realm.state.span();
+                let login = self.log_in(verified, session.remote_sshid());
+                login.instrument(span).await
             }
             None => Ok(()), // join-only
         }
@@ -333,7 +343,8 @@ impl russh::server::Handler for Handler {
                 if self.running.len() < access.max_channels {
                     let id = channel.id();
                     reply.accept().await;
-                    let task = self.channels.serve(channel, access.router.clone());
+                    let router = access.router.clone();
+                    let task = self.channels.serve(channel, router, self.state.span());
                     self.running.insert(id, task);
                     return Ok(());
                 }

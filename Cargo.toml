@@ -51,6 +51,7 @@ russh = { version = "0.67.1", default-features = false, features = [
 ] }
 # `debug-embed`: a debug build serves what it was built with, as a release does.
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
+rustix = { version = "1.1.7", features = ["process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # `raw_value` changes how `serde_json::Value` parses: an object with serde_json's private RawValue
 # key is parsed again with a fresh recursion limit. Never parse client data into `Value`.

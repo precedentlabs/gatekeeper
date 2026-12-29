@@ -17,9 +17,10 @@ export default async function start() {
 
   // The tests run in processes that inherit the environment.
   for await (const line of createInterface(demo.stdout)) {
-    const [, key, url] = /^(Everyday|Admin) key: +(\S+)\/gatekeeper\/$/.exec(line) ?? [];
+    const [, key, url] = /^(Everyday|Admin|Service) key: +(\S+)\/gatekeeper\/$/.exec(line) ?? [];
     if (key) process.env[`${key.toUpperCase()}_URL`] = url;
-    if (process.env.EVERYDAY_URL && process.env.ADMIN_URL) return stop;
+    const { EVERYDAY_URL, ADMIN_URL, SERVICE_URL } = process.env;
+    if (EVERYDAY_URL && ADMIN_URL && SERVICE_URL) return stop;
   }
   throw new Error("the demo server did not start");
 }

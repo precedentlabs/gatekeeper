@@ -7,12 +7,15 @@ use gk_proto::crypto;
 use http::Extensions;
 use russh::keys::PublicKey;
 
-use crate::audit::Actor;
+use crate::{audit::Actor, realm::Realm};
 
 /// Who sent a request: the key that authenticated its connection.
 #[derive(Clone)]
 pub struct Identity {
+    /// Whose user it is, and in whose database the two ids are.
+    pub realm: Realm,
     pub user_id: i64,
+    /// Of a service admin the whole login, `service/<name>`.
     pub username: Arc<str>,
     pub key_id: i64,
     pub key_fingerprint: Arc<str>,
@@ -42,7 +45,7 @@ impl JoinPeer {
 impl<'a> From<&'a Identity> for Actor<'a> {
     fn from(identity: &'a Identity) -> Self {
         Self {
-            user_id: Some(identity.user_id),
+            user_id: identity.realm.user_id(identity.user_id),
             username: Some(&identity.username),
             key_fingerprint: Some(&identity.key_fingerprint),
             conn_id: Some(identity.conn_id),

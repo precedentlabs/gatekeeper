@@ -778,8 +778,8 @@ mod tests {
             Err(ApiError::InvalidRequest(UNOPENABLE_KEY))
         ));
 
-        for file in ["gatekeeper.db", "gatekeeper.db-wal", "gatekeeper.db-shm"] {
-            let path = state.config.data_dir.join(file);
+        for file in ["tenant.db", "tenant.db-wal", "tenant.db-shm"] {
+            let path = state.shared.config.data_dir.join("tenants/1").join(file);
             let bytes = tokio::fs::read(&path).await.expect(file);
             let is_plain = bytes
                 .windows(SECRET.len())

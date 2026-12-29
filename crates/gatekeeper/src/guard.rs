@@ -32,7 +32,7 @@ struct Blocked<'a> {
 
 pub async fn check(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let allowed = &state.config.extra_allowed_hosts;
+    let allowed = &state.shared.config.extra_allowed_hosts;
     if let Err(blocked) = inspect(allowed, request.method(), path, request.headers()) {
         let mut detail = Map::from_iter([(REASON.to_owned(), blocked.reason.into())]);
         if let Some(value) = blocked.value {

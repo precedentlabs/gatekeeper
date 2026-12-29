@@ -2,7 +2,7 @@ import { type APIRequestContext, test as base, expect, type Page } from "@playwr
 
 type Options = {
   /** Whose tunnel `page` and `request` use. */
-  tunnel: "EVERYDAY" | "ADMIN";
+  tunnel: "EVERYDAY" | "ADMIN" | "SERVICE";
   /** What the test makes the browser report as an error, such as the status of a refused save. */
   expectedErrors: RegExp | null;
 };

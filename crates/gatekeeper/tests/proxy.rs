@@ -7,7 +7,7 @@ use futures_util::future::join_all;
 use gatekeeper::{
     audit::{Actor, Kind},
     catalog::{Api, AuthStyle},
-    server::database_path,
+    files::database_path,
     store::{
         groups::{self, GroupUpdate},
         providers::EndpointUpdate,
@@ -267,7 +267,7 @@ async fn a_request_passes_with_only_the_endpoints_credential_and_is_recorded() {
     }
     let login = gateway.server.audit(Kind::LoginAccepted).await.remove(0);
     let expected = json!({
-        "stream": "usage", "id": null, "ts": null, "user_id": bob, "username": "bob", "key_id": 1,
+        "stream": "usage", "tenant": "a", "id": null, "ts": null, "user_id": bob, "username": "bob", "key_id": 1,
         "model_id": open, "model_name": "open", "provider_name": "pool", "endpoint_id": gpu,
         "endpoint_name": "gpu", "api": "chat", "status": 200, "error_code": null,
         "duration_ms": null, "ttfb_ms": null, "queued_ms": null, "tok_in": 40,
@@ -306,9 +306,9 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     let bob = gateway.user("bob", BlockSettings::default()).await;
     let carol = gateway.server.connect("carol", false).await;
     let provider = gateway.provider;
-    require_tokens(&gateway.server, provider, true).await;
+    require_tokens(&gateway.state, provider, true).await;
     let alice_id = gateway.server.user("alice").await;
-    set_token(&gateway.server, alice_id, provider, "sk-alice").await;
+    set_token(&gateway.state, alice_id, provider, "sk-alice").await;
 
     let post = |client: &Client, path: &str| {
         client
@@ -367,7 +367,7 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     assert_eq!(credentials(&seen), ["authorization: Bearer sk-alice"]);
     assert_eq!(listed(&bob).await, [""; 0]);
 
-    require_tokens(&gateway.server, provider, false).await;
+    require_tokens(&gateway.state, provider, false).await;
     for client in [&alice, &bob] {
         assert_eq!(listed(client).await, ["m"]);
         first.script(ok());
@@ -391,7 +391,13 @@ async fn users_see_the_models_that_their_own_token_lists() {
     let bob_id = server.user("bob").await;
     // Nothing is asked for who can use nothing.
     let carol = server.connect("carol", false).await;
-    set_token(server, server.user("carol").await, provider, "sk-carol").await;
+    set_token(
+        &gateway.state,
+        server.user("carol").await,
+        provider,
+        "sk-carol",
+    )
+    .await;
     upstream.script_list(list(&["up/a"]));
     assert_eq!(listed(&carol).await, [""; 0]);
     assert!(upstream.take_seen().is_empty());
@@ -401,7 +407,7 @@ async fn users_see_the_models_that_their_own_token_lists() {
         (&alice, alice_id, "sk-alice", "a"),
         (&bob, bob_id, "sk-bob", "b"),
     ] {
-        set_token(server, id, provider, token).await;
+        set_token(&gateway.state, id, provider, token).await;
         assert_eq!(listed(client).await, [name]);
         let seen = upstream.take_seen();
         assert_eq!(seen.len(), 1, "one list for both answers");
@@ -429,13 +435,13 @@ async fn users_see_the_models_that_their_own_token_lists() {
         ),
         ("a hang-up", Reply::default().disconnect()),
     ] {
-        set_token(server, alice_id, provider, "sk-alice").await;
+        set_token(&gateway.state, alice_id, provider, "sk-alice").await;
         upstream.script_list(reply);
         // It would count if the endpoint was asked twice.
         upstream.script_list(list(&["up/a"]));
         assert_eq!(listed(&alice).await, ["a", "b"], "{case}");
         assert_eq!(upstream.take_seen().len(), 1, "{case}");
-        set_token(server, alice_id, provider, "sk-alice").await;
+        set_token(&gateway.state, alice_id, provider, "sk-alice").await;
         assert_eq!(listed(&alice).await, ["a"], "{case}: a new token");
         upstream.take_seen();
     }
@@ -452,7 +458,7 @@ async fn a_running_fetch_replaces_neither_a_later_check_nor_the_list_of_a_new_to
     let slow = || Reply::default().wait(&gate);
     let old = || slow().head(200, &[]).send(r#"{"data":[{"id":"up/a"}]}"#);
 
-    set_token(server, alice_id, provider, "sk-1").await;
+    set_token(&gateway.state, alice_id, provider, "sk-1").await;
     upstream.script_list(old());
     let first = spawn(models());
     running(&upstream, 1).await;
@@ -467,11 +473,11 @@ async fn a_running_fetch_replaces_neither_a_later_check_nor_the_list_of_a_new_to
     assert!(answer.contains(r#""id":"b""#), "{answer}");
     assert_eq!(listed(&alice).await, ["b"], "not the older one");
 
-    set_token(server, alice_id, provider, "sk-2").await;
+    set_token(&gateway.state, alice_id, provider, "sk-2").await;
     upstream.script_list(old());
     let first = spawn(models());
     running(&upstream, 1).await;
-    set_token(server, alice_id, provider, "sk-3").await;
+    set_token(&gateway.state, alice_id, provider, "sk-3").await;
     upstream.script_list(list(&["up/b"]));
     assert_eq!(listed(&alice).await, ["b"], "asked with the new token");
     gate.add_permits(1);
@@ -1462,7 +1468,8 @@ async fn a_stopping_server_ends_requests_and_keeps_their_records() {
         .expect("an event");
     let unanswered = tokio::spawn(chat(&bob, "m", "").send());
     running(&upstream, 2).await;
-    let database = database_path(&gateway.server.state().config);
+    let state = gateway.server.state();
+    let database = database_path(&state.shared.config, state.realm);
     gateway.stop().await;
     running(&upstream, 0).await;
     streaming.chunk().await.expect_err("cut off");

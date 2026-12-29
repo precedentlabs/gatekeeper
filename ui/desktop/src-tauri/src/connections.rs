@@ -16,8 +16,8 @@ use gk_client::{
     tunnel::{Tunnel, TunnelState},
 };
 use gk_proto::{
-    invite::{Invite, is_valid_address},
-    username,
+    invite::{Invite, InviteFor, is_valid_address},
+    login,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -225,23 +225,24 @@ impl Connections {
     pub async fn preview(&self, invite: &Secret) -> Result<InvitePreview, AppError> {
         let invite = Invite::decode(invite.as_str())?;
         let dir = self.dir.clone();
-        let is_admin = invite.is_admin;
+        let InviteFor::Person { username, is_admin } = invite.kind;
         let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
             bind_addr: Ipv4Addr::LOCALHOST.into(),
             bind_port,
             server_host: invite.host,
             server_port: invite.port,
-            username: invite.username,
+            username: login::format(&invite.tenant, &username),
             host_fingerprint: invite.fingerprint.to_string(),
-            is_admin: invite.is_admin,
+            is_admin,
         })
     }
 
     /// Redeems an invite, saves the connection and starts it. Returns what [`Self::connect`] does.
     pub async fn join(&self, new: NewConnection) -> Result<bool, AppError> {
         let invite = Invite::decode(new.invite.as_str())?;
-        if new.remember && invite.is_admin {
+        let InviteFor::Person { is_admin, .. } = invite.kind;
+        if new.remember && is_admin {
             return Err(AppError::AdminPassphrase);
         }
         let computer = gethostname();
@@ -434,8 +435,10 @@ impl ProfileEdit {
             return Err(AppError::Invalid("Enter the server's address and port."));
         }
         let username = self.username.trim();
-        if !username::is_valid(username) {
-            return Err(AppError::Invalid(username::RULE));
+        if login::parse(username).is_none() {
+            return Err(AppError::Invalid(
+                "Enter the user name as organization/name, for example acme/alice.",
+            ));
         }
         let saved = Some(old.bind_addr);
         Ok(Profile {
@@ -630,7 +633,7 @@ mod tests {
                 server_host: "127.0.0.1".to_owned(),
                 server_port: free_port().await,
                 host_fingerprint: fingerprint(),
-                username: "alice".to_owned(),
+                username: "acme/alice".to_owned(),
                 key_path,
                 bind_addr: Ipv4Addr::LOCALHOST.into(),
                 bind_port: free_port().await,
@@ -702,9 +705,12 @@ mod tests {
             host: "127.0.0.1".to_owned(),
             port: 1,
             fingerprint: fingerprint(),
-            username: "alice".to_owned(),
+            tenant: "acme".to_owned(),
             code: [7; 32],
-            is_admin,
+            kind: InviteFor::Person {
+                username: "alice".to_owned(),
+                is_admin,
+            },
         }
         .encode()
     }

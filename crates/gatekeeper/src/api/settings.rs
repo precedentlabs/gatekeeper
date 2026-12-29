@@ -28,7 +28,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 async fn read(state: Arc<AppState>, preview: Option<Periods>) -> Result<Json<Settings>, ApiError> {
     let db = Arc::clone(&state.db);
     let settings =
-        db.read(move |conn| settings::read(conn, &state.config, Timestamp::now(), preview));
+        db.read(move |conn| settings::read(conn, &state.shared.config, Timestamp::now(), preview));
     settings.await.map(Json)
 }
 

@@ -84,7 +84,10 @@ None. The pinned seams below take its place.
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
 | `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
-| `state.rs` | `AppState`, `reload` |
+| `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`: a tenant's row and database |
+| `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
+| `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; a tenant added while the server runs |
+| `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
 | `snapshot.rs` | `Snapshot`: policies, models and user tokens of one state of the database |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
@@ -95,10 +98,9 @@ None. The pinned seams below take its place.
 | `guard.rs` | Host, Origin, CSRF |
 | `join.rs` | Join router |
 | `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts, changes under `/me`; `network`, the source all per-IP limits count by (IPv6: per /64) |
-| `server.rs` | `start`, `Running`: builds both routers, owns every task and the shutdown order |
-| `server/files.rs` | `create`, `host_key`, `database`, the paths of the data folder |
+| `server.rs` | `start`, `Running`: builds the join router, owns every task but those of `Tenants`, and the shutdown order |
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
-| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
+| `store/{tenants,users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `public_ip.rs` | Which addresses are public; the DNS resolver and the URL check for endpoints that may not be internal |
 | `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
@@ -632,7 +634,7 @@ impl Audit {                                                                    
 - In the access review, `windows` is text: `always`, or like `mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC`.
 - Every mutating store function takes the `Actor` and appends its entry itself, so no caller can forget it.
 - `gatekeeper/src/export.rs` follows `audit_event` and `usage` by id; `gatekeeper/src/retention.rs` purges both daily, reading the periods from `gatekeeper/src/store/settings.rs` at each run. An entry not yet exported is not purged while the export is on.
-- `gatekeeper/src/store/settings.rs` owns all settings; `public_address(conn, config)` gives the effective address, read in the transaction that creates an invite.
+- `gatekeeper/src/store/settings.rs` owns all settings; `public_address(conn, config)` gives the effective address from the service's database. The service's `reload` puts it into force for the invites of all realms (`Shared::public_address`); the command line reads it itself.
 - `gatekeeper/src/store/audit.rs` holds the filtered page query, `gatekeeper/src/api/{audit,access_review}.rs` the routes.
 
 ## JSON types
@@ -789,6 +791,9 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 ```rust
 // realm.rs
 #[derive(Clone, Copy, PartialEq, Eq, Hash)] pub enum Realm { Service, Tenant(i64) }
+pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<Timestamp>,
+    pub max_users: Option<NonZeroU32>, pub max_connections: Option<NonZeroU32>,
+    pub max_providers: Option<NonZeroU32>, pub public_only: bool, pub warn_percent: u8 }
 
 // state.rs
 pub struct Shared {
@@ -807,9 +812,6 @@ pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, 
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
     /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm */
     tenants: Weak<Tenants> }                          // set only for the service: whom its reload reloads
-pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<Timestamp>,
-    pub max_users: Option<NonZeroU32>, pub max_connections: Option<NonZeroU32>,
-    pub max_providers: Option<NonZeroU32>, pub public_only: bool, pub warn_percent: u8 }
 
 // tenants.rs
 pub struct Served { pub state: Arc<AppState>, pub router: Router }
@@ -826,9 +828,10 @@ pub fn close_all(&self);  pub fn close_ended(&self, now: Timestamp);  pub fn fir
 
 // seal.rs: associated data = b"service" or b"tenant" ++ id (big-endian i64), then today's bytes
 impl MasterKey { pub fn load(path: &Path) -> anyhow::Result<Self>; pub fn cipher(&self, realm: Realm) -> Cipher; }
-// server
+// files.rs; `server` re-exports these, for whoever starts a server from code
 pub struct FirstTenant<'a> { pub slug: &'a str, pub name: &'a str }
 pub fn create(config: &Config, first: &FirstTenant<'_>) -> anyhow::Result<()>;
+// server.rs
 impl Running { pub fn tenants(&self) -> &Arc<Tenants>; }
 ```
 
@@ -1014,7 +1017,7 @@ type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: s
 - **New audit kinds:** `admin.opened`, `limit.warning`, `limit.used_up`.
 - Detail of `limit.*`: `limit` (kind), `source`, `shared`, `amount` (the limit) and `used` in the units of `MonthlyLimit`, `month`; the target is the policy block's or provider's name, the actor the user whose request crossed it. `admin.opened` has no detail.
 - **New reasons:**
-  - login: `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `access_ended`, `tenant_connections`
+  - login: `not_an_admin_key` (service only), `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `access_ended`, `tenant_connections`
   - close: `tenant_suspended`, `tenant_ended`, `access_ended`
   - invite: `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `full`, `closed`, `name_taken`, `quota`
   - access: `monthly_limit`
@@ -1097,7 +1100,11 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 | Discovery, retention, audit counts | 1 task each | Shared loops, 16 tenants at once for discovery; suspended tenants are not asked |
 | moka caches | 5; each allocates two channels of 384 slots at creation | Same, per tenant: isolation by construction |
 
-Expected, to be measured with the change that introduces realms: about 1 MB and 3 file descriptors per idle tenant.
+Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file descriptors each, 1,024 descriptors at the peak after the start, which takes about a second. That is the usual soft limit of Linux and leaves no room for connections, so `serve` raises its own to the hard one before it opens a database. A hard limit below 5 descriptors per tenant plus one per connection has to be raised for the service.
+
+**One realm holds up no other one:** each shared loop gives a realm a limited time and then goes on. Export, also the last one at shutdown: 2 s for each wait for its database; a realm that took longer is tried again after 10 s. Discovery: 4 minutes per round. Retention: 5 minutes per turn.
+
+**Log lines:** ids start at 1 in every database, so whatever works for a realm runs in its span, `realm{name=<slug>}` or `realm{name=service}`. `Db` takes the caller's span along to its writer thread and the blocking pool; a task that is spawned for a realm has to take it along too.
 
 ## Monthly limits
 

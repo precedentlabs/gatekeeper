@@ -1,5 +1,5 @@
 //! A server with the data of a made-up company, to try `GateKeeper` out: people, teams, models on a
-//! built-in model server, policies, a month of usage, and two connected tunnels. It needs no network
+//! built-in model server, policies, a month of usage, and three connected tunnels. It needs no network
 //! and removes its data when it ends; only a hard kill leaves a folder of temporary files behind.
 //!
 //! ```text
@@ -29,6 +29,7 @@ use gk_client::{
     profile::Profile,
     tunnel::{Tunnel, TunnelState},
 };
+use gk_proto::login;
 use tokio::{net::TcpListener, signal::ctrl_c, sync::oneshot};
 
 use crate::seed::Login;
@@ -50,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
     config.listen = listen;
     seed::TIMEZONE.clone_into(&mut config.timezone);
     let config = config.resolved(&dir.path().join("gatekeeper.toml"));
-    server::create(&config)?;
+    server::create(&config, &seed::ORGANIZATION)?;
     let running = server::start(config).await?;
     // The folder can be removed only after the server has closed its database.
     let ended = tokio::select! {
@@ -64,15 +65,21 @@ async fn main() -> anyhow::Result<()> {
 /// Fills the server and opens the tunnels. With `--e2e`, returns when standard input is closed.
 async fn show(running: &Running, models: SocketAddr, is_e2e: bool) -> anyhow::Result<()> {
     let port = |usual| if is_e2e { 0 } else { usual };
-    let [everyday, admin] = seed::fill(running.state(), models).await?;
-    let everyday = connect(running, everyday, port(8080)).await?;
-    let admin = connect(running, admin, port(8081)).await?;
+    let tenants = running.tenants();
+    let slug = seed::ORGANIZATION.slug;
+    let company = tenants.get(slug).context("the company is a tenant")?;
+    let [everyday, admin] = seed::fill(&company.state, models).await?;
+    let service = seed::service_admin(&tenants.service.state).await?;
+    let everyday = connect(running, slug, everyday, port(8080)).await?;
+    let service = connect(running, login::SERVICE, service, port(8082)).await?;
+    // The last one: the screenshots wait for it.
+    let admin = connect(running, slug, admin, port(8081)).await?;
 
-    let (user_url, admin_url) = (url(&everyday)?, url(&admin)?);
+    let [user_url, admin_url, service_url] = [url(&everyday)?, url(&admin)?, url(&service)?];
     writeln!(
         io::stdout(),
         "Everyday key: {user_url}/gatekeeper/\nAdmin key:    {admin_url}/gatekeeper/\n\
-         Models:       {user_url}/v1/models"
+         Service key:  {service_url}/gatekeeper/\nModels:       {user_url}/v1/models"
     )?;
     if !is_e2e {
         writeln!(io::stdout(), "Ctrl+C ends the demo.")?;
@@ -89,15 +96,20 @@ async fn free_address() -> anyhow::Result<SocketAddr> {
 }
 
 /// The tunnel of a user on this computer, once it is up.
-async fn connect(running: &Running, login: Login, port: u16) -> anyhow::Result<Tunnel> {
+async fn connect(
+    running: &Running,
+    realm: &str,
+    login: Login,
+    port: u16,
+) -> anyhow::Result<Tunnel> {
     let address = running.address();
     let profile = Profile {
         id: "demo".to_owned(),
         name: "Demo".to_owned(),
         server_host: address.ip().to_string(),
         server_port: address.port(),
-        host_fingerprint: running.state().host_fingerprint,
-        username: login.username.to_owned(),
+        host_fingerprint: running.tenants().service.state.shared.host_fingerprint,
+        username: login::format(realm, login.username),
         key_path: "unused".into(),
         bind_addr: LOCALHOST,
         bind_port: port,

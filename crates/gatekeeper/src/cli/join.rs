@@ -12,7 +12,10 @@ use gk_client::{
     join::{NewProfile, join},
     profile::{Profiles, default_dir},
 };
-use gk_proto::invite::Invite;
+use gk_proto::{
+    invite::{Invite, InviteFor},
+    login,
+};
 use tokio::task::spawn_blocking;
 
 /// Redeem an invite: create a key, register it with the server and save the connection.
@@ -21,7 +24,7 @@ use tokio::task::spawn_blocking;
 /// one line of standard input.
 #[derive(clap::Args)]
 pub(super) struct Args {
-    /// The invite from the server's admin; it starts with gk1_.
+    /// The invite from the server's admin; it starts with gk2_.
     // Neither parsed nor counted by clap, which would print a damaged or wrapped one, and it
     // contains the code.
     #[arg(required = true)]
@@ -37,8 +40,10 @@ pub(super) struct Args {
 impl Args {
     pub(super) async fn run(self, out: &mut impl Write) -> anyhow::Result<()> {
         let invite = Invite::decode(&self.invite.concat())?;
+        let InviteFor::Person { username, is_admin } = &invite.kind;
+        let is_admin = *is_admin;
         let name = self.profile.unwrap_or_else(|| {
-            let suffix = if invite.is_admin { "-admin" } else { "" };
+            let suffix = if is_admin { "-admin" } else { "" };
             format!("{}{suffix}", invite.host)
         });
         let is_dir_given = self.dir.is_some();
@@ -50,14 +55,14 @@ impl Args {
             "there is a connection {name:?} already, choose another name with --profile"
         );
 
-        let passphrase = new_passphrase(invite.is_admin).await?;
+        let passphrase = new_passphrase(is_admin).await?;
         let computer = gethostname();
         let new = NewProfile {
             dir: &dir,
             name: &name,
             key_name: &computer.to_string_lossy(),
             bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: profiles.free_port(invite.is_admin),
+            bind_port: profiles.free_port(is_admin),
         };
         let profile = Box::pin(join(&invite, new, Some(&passphrase))).await?;
         profiles.save(profile).context(
@@ -72,7 +77,7 @@ impl Args {
         writeln!(
             out,
             "Joined as {}. Connect with: gatekeeper connect --profile {name:?}{dir_argument}",
-            invite.username
+            login::format(&invite.tenant, username)
         )
         .context("printing the connection")
     }
