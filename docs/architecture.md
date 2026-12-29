@@ -390,7 +390,8 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `ui/package-lock.json` | The foundation card installs all npm dependencies |
 | `gatekeeper/src/lib.rs` | The foundation card declares all modules except `web` |
 | `router.rs` | One `.merge(x::routes())` per card |
-| `error.rs`, `schema.sql`, `ui/shared/src/api.ts` | Written complete in the foundation card |
+| `error.rs`, `ui/shared/src/api.ts` | Written complete in the foundation card |
+| `schema.sql` | Never changes; a schema change is a new `migration_<n>.sql` |
 | `state.rs` | Step-specific state sits in `ProxyState`, owned by the proxy card |
 | `store/*`, `api/*`, `cli/*` | One file per entity |
 

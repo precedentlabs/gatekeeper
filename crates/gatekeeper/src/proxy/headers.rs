@@ -22,8 +22,8 @@ pub fn to_upstream(
         matches!(
             name,
             "authorization"
-                | "x-api-key"
-                | "api-key"
+                | "ocp-apim-subscription-key"
+                | "x-litellm-claude-connection-token"
                 | "cookie"
                 | "host"
                 | "content-length"
@@ -36,6 +36,11 @@ pub fn to_upstream(
                 | "openai-project"
                 | "forwarded"
         ) || name.starts_with("x-forwarded-")
+            // LiteLLM reads `x-litellm-api-key`, and on pass-through routes `litellm_user_api_key`,
+            // before `authorization`: a client's own key would win over the credential put on the
+            // request.
+            || name.ends_with("api-key")
+            || name.ends_with("api_key")
     });
     if endpoint.kind == Kind::Anthropic {
         headers
@@ -134,6 +139,11 @@ mod tests {
             "authorization",
             "x-api-key",
             "api-key",
+            "x-litellm-api-key",
+            "litellm_user_api_key",
+            "x-goog-api-key",
+            "ocp-apim-subscription-key",
+            "x-litellm-claude-connection-token",
             "cookie",
             "host",
             "content-length",
@@ -169,6 +179,8 @@ mod tests {
             ("anthropic-beta", "b"),
             ("x-forwarded", "x"),
             ("accept", "text/event-stream"),
+            ("x-litellm-tags", "a"),
+            ("x-api-key-hint", "x"),
         ];
         assert_eq!(sent(&client, Kind::Vllm), map(&client));
     }

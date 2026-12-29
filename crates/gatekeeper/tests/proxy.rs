@@ -315,6 +315,7 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
             .request(Method::POST, &format!("/v1/{path}"))
             .header(AUTHORIZATION, "Bearer mine")
             .header("x-api-key", "mine")
+            .header("x-litellm-api-key", "mine")
             .body(r#"{"model":"m"}"#)
     };
     for path in ["chat/completions", "messages/count_tokens"] {
