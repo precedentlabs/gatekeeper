@@ -8,7 +8,11 @@ export const EMBEDDINGS_HINT =
   "Embeddings and rerank have no output tokens: enter 0 as their output price, or the model shows as unpriced.";
 
 export const UnpricedTag = () => (
-  <Badge look="tag" tone="warning" title="No input or output price: the reported cost is incomplete">
+  <Badge
+    look="tag"
+    tone="warning"
+    title="No input or output price: the reported cost, and what a budget counts of it, is incomplete"
+  >
     unpriced
   </Badge>
 );

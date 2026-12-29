@@ -5,20 +5,18 @@ use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
 use early::{EVENT, End, USAGE, ended};
 use futures_util::future::join_all;
 use gatekeeper::{
-    audit::{Actor, Kind},
+    audit::Kind,
     catalog::{Api, AuthStyle},
     files::database_path,
-    store::{
-        groups::{self, GroupUpdate},
-        providers::EndpointUpdate,
-    },
+    prices::Prices,
+    store::providers::EndpointUpdate,
 };
 use gk_policy::{BlockSettings, Counting, Limit, Monthly, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
-        Busy, Gateway, OK, STREAM, chat, list, listed, max, ok, one_slot, require_tokens, row,
-        running, set_token, settings, spawn, status, text, token_gateway,
+        Busy, Gateway, OK, PRICES, STREAM, chat, list, listed, max, ok, one_slot, require_tokens,
+        row, running, set_token, settings, spawn, status, text, token_gateway,
     },
     in_time, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
@@ -1200,17 +1198,7 @@ async fn limits_belong_to_the_block_that_sets_them() {
     assert_eq!(text(chat(&bob, "fast", "")).await.0, 200);
 
     // Two members share two places.
-    let group = GroupUpdate {
-        name: "team".to_owned(),
-        user_ids: vec![
-            gateway.server.user("carol").await,
-            gateway.server.user("dave").await,
-        ],
-    };
-    let group_id = gateway
-        .server
-        .write(move |t| groups::create(t, Timestamp::now(), Actor::default(), &group));
-    let group_id = group_id.await;
+    let group_id = gateway.group("team", ["carol", "dave"]).await;
     let shared = settings(|s| {
         s.concurrency = Some(max(2));
         s.counting = Counting::Shared;
@@ -1346,21 +1334,11 @@ async fn a_used_up_month_refuses_and_is_audited() {
     gateway.model("m", &[gpu]).await;
     let one_token = settings(|s| s.tokens_out = Some(Limit::Max(NonZeroU64::MIN)));
     let bob = gateway.user("bob", one_token).await;
-    let user_id = gateway.server.user("bob").await;
-    let state = gateway.server.state();
-    let live = state.live.load_full();
-    let access = live
-        .policy
-        .describe(&state.counters, user_id, Timestamp::now());
     let spent = Monthly {
-        budget: 0,
-        tokens_in: 0,
         tokens_out: 1,
+        ..Monthly::default()
     };
-    // A month that does not end during the test.
-    let month = "9000-01".parse().expect("a month");
-    let limit = &access[0].paths[0].monthly[0];
-    state.counters.restore(limit.of, month, spent);
+    gateway.set_spent("bob", spent).await;
 
     let refused = refusal(chat(&bob, "m", "")).await;
     assert_eq!(refused, (403, "monthly_limit_reached".to_owned()));
@@ -1385,7 +1363,9 @@ async fn the_prices_of_the_model_at_admission_count_at_whichever_endpoint_answer
     second.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
     let running_since_before = spawn(chat(&bob, "m", ""));
     running(&second, 1).await;
-    gateway.set_output_price(model, 70_000_000).await;
+    let output = Some(70_000_000);
+    let dearer = Prices { output, ..PRICES };
+    gateway.set_prices(model, dearer).await;
     gate.add_permits(1);
     running_since_before.await.expect("ends");
     assert_eq!(gateway.last_usage(1).await, "chat 200 - 1/0/0/1 11000");

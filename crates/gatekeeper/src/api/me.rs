@@ -9,9 +9,14 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
-use gk_policy::{LimitUse, PathAccess, Qos};
+use foldhash::HashSet;
+use gk_policy::{Counted, LimitUse, MonthlyKind, PathAccess, Qos, Scope, is_reached};
+use gk_proto::limits::{LimitKind, LimitState, MonthlyLimit, Source};
 use http::Method;
+use jiff::Timestamp;
+use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::json;
 use tokio::time::Instant;
 
 use super::{QueryString, shown_models, tokens, usage};
@@ -23,6 +28,8 @@ use crate::{
     state::AppState,
     store::{
         keys::{self, UserKey},
+        monthly_use::scope_name,
+        policies,
         usage_report::{Bucket, Range},
         users,
     },
@@ -82,6 +89,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
     let changes = Arc::new(Attempts::new(MAX_CHANGES, Duration::from_mins(1)));
     account_routes()
         .route("/me/models", get(models))
+        .route("/me/budgets", get(budgets))
         .route("/me/usage", get(my_usage))
         .merge(tokens::own_routes())
         .route_layer(middleware::from_fn_with_state(changes, limit_changes))
@@ -189,4 +197,149 @@ async fn my_keys(
         .db
         .read(move |conn| keys::list(conn, identity.user_id));
     Ok(Json(keys.await?))
+}
+
+async fn budgets(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Result<Json<Vec<MonthlyLimit>>, ApiError> {
+    let (reader, user) = (Arc::clone(&state), identity.user_id);
+    let limits = state
+        .db
+        .read(move |conn| monthly_limits(conn, &reader, user, Timestamp::now()));
+    Ok(Json(limits.await?))
+}
+
+/// The monthly limits of all paths of the user, one for each counter.
+fn monthly_limits(
+    conn: &Connection,
+    state: &AppState,
+    user: i64,
+    now: Timestamp,
+) -> rusqlite::Result<Vec<MonthlyLimit>> {
+    let live = state.live.load();
+    let mut seen = HashSet::default();
+    let mut limits = Vec::new();
+    let models = live.policy.describe(&state.counters, user, now).into_iter();
+    let paths = models.flat_map(|model| model.paths);
+    for limit in paths.flat_map(|path| path.monthly) {
+        // A path is limited by blocks only.
+        let Counted::Block { block, scope } = limit.of else {
+            continue;
+        };
+        if !seen.insert((block, scope, limit.kind)) {
+            continue;
+        }
+        let (holder, holder_id) = scope_name(scope);
+        let kind = json!(limit.kind);
+        let kind = kind.as_str().unwrap_or_default();
+        limits.push(MonthlyLimit {
+            id: format!("{block}:{holder}:{holder_id}:{kind}"),
+            source: Source::Policy,
+            name: policies::block_name(conn, block)?.unwrap_or_default(),
+            kind: limit_kind(limit.kind),
+            shared: matches!(scope, Scope::Group(_)),
+            limit: limit.kind.in_api_units(limit.limit),
+            used: limit.kind.in_api_units(limit.used),
+            month: limit.month.to_string(),
+            resets_at: limit.resets.timestamp().as_millisecond(),
+            warn_percent: live.warn_percent,
+            state: if is_reached(limit.used, limit.limit, 100) {
+                LimitState::UsedUp
+            } else if is_reached(limit.used, limit.limit, live.warn_percent) {
+                LimitState::Warning
+            } else {
+                LimitState::Ok
+            },
+        });
+    }
+    Ok(limits)
+}
+
+pub(super) const fn limit_kind(kind: MonthlyKind) -> LimitKind {
+    match kind {
+        MonthlyKind::Budget => LimitKind::Budget,
+        MonthlyKind::TokensIn => LimitKind::TokensIn,
+        MonthlyKind::TokensOut => LimitKind::TokensOut,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gk_policy::{Limit, Monthly, Target};
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        server::testing::state,
+        store::{
+            groups::{self, GroupUpdate},
+            testing::{
+                ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, policy,
+                write,
+            },
+        },
+    };
+
+    #[tokio::test]
+    async fn the_limits_have_the_shape_that_the_apps_expect() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let alice = add_user(db, "alice").await;
+        let group_id = write(db, move |t| {
+            let group = GroupUpdate {
+                name: "engineering".to_owned(),
+                user_ids: vec![alice],
+            };
+            groups::create(t, NOW, ADMIN, &group)
+        })
+        .await
+        .expect("a new group");
+        let provider_id = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, provider_id, "gpu").await;
+        // Two paths to one counter.
+        for name in ["m", "n"] {
+            add_model(db, provider_id, name, &[gpu]).await;
+        }
+        let targets = [Target::Group { group_id }, Target::Provider { provider_id }];
+        let mut policy = policy("Engineering", &targets, &[(0, 1)]);
+        let block = Uuid::from_u128(0x0c7b_7a52_5d0f_4f0e_9a51_3f1f_5f3a_0001);
+        policy.edges[0].from = block;
+        policy.blocks[0].id = block;
+        let budget = 50_000_000.try_into().expect("above 0");
+        policy.blocks[0].settings.budget = Some(Limit::Max(budget));
+        policy.blocks[1].settings.all_models = true;
+        add_policy(db, policy).await.expect("valid");
+        state.reload().await.expect("reloads");
+
+        let golden = include_str!("../../../../ui/shared/fixtures/monthly_limits.json");
+        let golden: Value = serde_json::from_str(golden).expect("JSON");
+        let now: Timestamp = "2026-12-28T12:00:00Z".parse().expect("a time");
+        for (used, shown, expected) in [
+            (39_999_999_999, 39_999_999, "ok"),
+            (40_000_000_000, 40_000_000, "warning"),
+            (41_200_000_000, 41_200_000, "warning"),
+            (50_000_000_000, 50_000_000, "used_up"),
+        ] {
+            let of = Counted::Block {
+                block,
+                scope: Scope::User(alice),
+            };
+            let spent = Monthly {
+                budget: used,
+                ..Monthly::default()
+            };
+            let month = "2026-12".parse().expect("a month");
+            state.counters.restore(of, month, spent);
+            let reader = Arc::clone(&state);
+            let limits = db.read(move |conn| monthly_limits(conn, &reader, alice, now));
+            let mut row = golden[0].clone();
+            row["used"] = shown.into();
+            row["state"] = expected.into();
+            let limits = serde_json::to_value(limits.await.expect("read")).expect("serialises");
+            assert_eq!(limits, json!([row]), "{used}");
+        }
+    }
 }

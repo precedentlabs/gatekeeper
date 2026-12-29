@@ -433,10 +433,14 @@ export type AuditPage = { events: AuditEvent[]; next_before: number | null };
 
 // Settings: /admin/settings, /service/settings
 
-/** The periods are days, 30 to 3650. A `PUT` changes only the fields it is sent. */
+/**
+ * The periods are days, 30 to 3650. `warn_percent` (1 to 99) is from how many percent of a policy's
+ * monthly limit on to warn. A `PUT` changes only the fields it is sent.
+ */
 export type SettingsUpdate = Partial<{
   audit_retention_days: number;
   usage_retention_days: number;
+  warn_percent: number;
 }>;
 
 /**
@@ -483,6 +487,10 @@ export type AccessModel = {
   block_id: string;
   rpm: number | null;
   concurrency: number | null;
+  /** Of a calendar month; the budget in micro-USD. */
+  budget: number | null;
+  tokens_in: number | null;
+  tokens_out: number | null;
   /** The allowed hours in words, such as `always` or `mon-fri 08:00-18:00 Europe/Berlin`. */
   windows: string;
   qos: Qos;

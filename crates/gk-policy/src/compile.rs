@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Policies set budgets in micro-USD, spending is counted in nano-USD.
-const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
+pub(crate) const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 pub struct Engine;
 

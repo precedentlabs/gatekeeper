@@ -133,11 +133,14 @@ pub(crate) fn open_tenant(
     let realm = Realm::Tenant(id);
     let context = || format!("opening the database of {}", standing.slug);
     let db = files::database(&shared.config, realm).with_context(context)?;
+    let counted = db
+        .read_blocking(store::monthly_use::all)
+        .with_context(context)?;
     let cipher = key.cipher(realm);
-    Ok(AppState::new(
-        shared,
-        (realm, standing),
-        Arc::new(db),
-        cipher,
-    ))
+    let state = AppState::new(shared, (realm, standing), Arc::new(db), cipher);
+    // What the policies have counted goes on where the server stopped.
+    for (of, month, spent) in counted {
+        state.counters.restore(of, month, spent);
+    }
+    Ok(state)
 }

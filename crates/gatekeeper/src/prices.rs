@@ -1,5 +1,5 @@
-//! Prices and the cost formula, for reports only: no request is refused because of its cost. The
-//! only place that knows "not priced" from "free".
+//! Prices and the cost formula: what reports show and what a monthly budget counts. The only place
+//! that knows "not priced" from "free".
 
 use serde::Serialize;
 

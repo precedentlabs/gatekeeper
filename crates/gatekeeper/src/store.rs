@@ -9,6 +9,7 @@ pub mod groups;
 pub mod invites;
 pub mod keys;
 pub mod models;
+pub mod monthly_use;
 mod name;
 pub mod policies;
 pub mod prices;

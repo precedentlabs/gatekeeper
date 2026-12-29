@@ -28,6 +28,7 @@ import { useContext, useState } from "react";
 import { accessReviewCsvUrl, useAccessReview } from "../../api/audit";
 import { Loaded } from "../../api/Loaded";
 import { ScopeContext } from "../../api/scope";
+import { monthlyLimits } from "../../policy/describe";
 
 /** Paper is light and wide, without the app around the report and without clipped columns. */
 const PRINT_STYLE = `@media print {
@@ -100,6 +101,17 @@ function Keys({ keys }: { keys: AccessKey[] }) {
   );
 }
 
+/** The monthly limits of a path, one a line. */
+function PerMonth({ model }: { model: AccessModel }) {
+  const limits = monthlyLimits(model, (tokens) => `${formatCount(tokens)} tokens`);
+  if (limits.length === 0) return "unlimited";
+  return limits.map((limit) => (
+    <span key={limit} className="block">
+      {limit}
+    </span>
+  ));
+}
+
 function Models({ models }: { models: AccessModel[] }) {
   if (models.length === 0) return <p className="px-5 py-2 text-muted">No model access.</p>;
   return (
@@ -110,6 +122,7 @@ function Models({ models }: { models: AccessModel[] }) {
           <TableHead>Granted by</TableHead>
           <TableHead numeric>Requests/min</TableHead>
           <TableHead numeric>At once</TableHead>
+          <TableHead numeric>Per month</TableHead>
           <TableHead>Hours</TableHead>
           <TableHead>Class</TableHead>
         </TableRow>
@@ -135,6 +148,9 @@ function Models({ models }: { models: AccessModel[] }) {
             </TableCell>
             <TableCell numeric>
               {model.concurrency === null ? "unlimited" : formatCount(model.concurrency)}
+            </TableCell>
+            <TableCell numeric>
+              <PerMonth model={model} />
             </TableCell>
             <TableCell className="whitespace-normal">{model.windows}</TableCell>
             <TableCell>{model.qos}</TableCell>

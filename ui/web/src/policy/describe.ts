@@ -55,14 +55,17 @@ const describeWindow = ({ days, from, to }: TimeWindow) =>
 const describeLimit = (limit: Limit | null, format = formatCount) =>
   limit === null ? null : limit === "unlimited" ? "unlimited" : format(limit);
 
-/** The monthly limits of a block's one row for them, such as "$500, 10M in, 2M out". */
-function describeMonth({ budget, tokens_in, tokens_out }: BlockSettings): string | null {
+/** Each monthly limit in short, such as "$500", "10M in" and "2M out". */
+export function monthlyLimits(
+  { budget, tokens_in, tokens_out }: Pick<BlockSettings, "budget" | "tokens_in" | "tokens_out">,
+  format = formatTokens,
+): string[] {
   const parts = [
     budget === "unlimited" ? "unlimited budget" : describeLimit(budget, formatUsd),
-    tokens_in && `${describeLimit(tokens_in, formatTokens)} in`,
-    tokens_out && `${describeLimit(tokens_out, formatTokens)} out`,
+    tokens_in && `${describeLimit(tokens_in, format)} in`,
+    tokens_out && `${describeLimit(tokens_out, format)} out`,
   ];
-  return parts.filter(Boolean).join(", ") || null;
+  return parts.filter((part) => typeof part === "string");
 }
 
 function describeWindows(windows: BlockSettings["windows"], inFull: boolean): string | null {
@@ -88,7 +91,7 @@ export const describeSettings = (settings: BlockSettings, inFull = false): Row[]
         ["Input tokens per month", describeLimit(settings.tokens_in)],
         ["Output tokens per month", describeLimit(settings.tokens_out)],
       ]
-    : [["Per month", describeMonth(settings)]];
+    : [["Per month", monthlyLimits(settings).join(", ") || null]];
   return [
     ["Requests/min", describeLimit(settings.rpm)],
     ["Running at once", describeLimit(settings.concurrency)],

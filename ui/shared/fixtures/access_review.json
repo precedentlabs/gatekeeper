@@ -37,6 +37,9 @@
           "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
           "rpm": 60,
           "concurrency": 4,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "windows": "always",
           "qos": "high",
           "token_missing": false
@@ -49,6 +52,9 @@
           "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
           "rpm": null,
           "concurrency": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "windows": "always",
           "qos": "normal",
           "token_missing": false
@@ -92,6 +98,9 @@
           "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
           "rpm": 60,
           "concurrency": 4,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "windows": "always",
           "qos": "high",
           "token_missing": false
@@ -104,6 +113,9 @@
           "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
           "rpm": null,
           "concurrency": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "windows": "always",
           "qos": "normal",
           "token_missing": false
@@ -116,6 +128,9 @@
           "block_id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003",
           "rpm": null,
           "concurrency": 16,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "windows": "mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC",
           "qos": "low",
           "token_missing": false

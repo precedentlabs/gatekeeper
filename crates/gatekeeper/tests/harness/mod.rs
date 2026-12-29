@@ -54,7 +54,10 @@ pub struct Server {
     running: Running,
     /// The tenant [`TENANT`].
     first: Arc<Served>,
-    _dir: TempDir,
+    /// Boxed, or every test's future would hold all of it.
+    config: Box<Config>,
+    timing: Timing,
+    dir: TempDir,
 }
 
 impl Server {
@@ -74,13 +77,38 @@ impl Server {
             name: "Tenant a",
         };
         server::create(&config, &first).expect("an empty folder");
-        let running = server::start_with(config, timing).await.expect("starts");
+        Self::run(dir, Box::new(config), timing).await
+    }
+
+    /// Serves the data folder that `dir` holds.
+    async fn run(dir: TempDir, config: Box<Config>, timing: Timing) -> Self {
+        let running = server::start_with(Config::clone(&config), timing).await;
+        let running = running.expect("starts");
         let first = running.tenants().get(TENANT).expect("the first tenant");
         Self {
             running,
             first,
-            _dir: dir,
+            config,
+            timing,
+            dir,
         }
+    }
+
+    /// Ends the server and starts it again on the same data folder, on another port: tunnels to it
+    /// have to be made anew.
+    pub async fn restart(self) -> Self {
+        let Self {
+            running,
+            first,
+            config,
+            timing,
+            dir,
+        } = self;
+        drop(first);
+        in_time("the shutdown", running.shutdown())
+            .await
+            .expect("stops");
+        Self::run(dir, config, timing).await
     }
 
     /// Ends the server, so that its folder can be deleted.

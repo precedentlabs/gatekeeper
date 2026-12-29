@@ -1,0 +1,284 @@
+//! Monthly limits of policies through real tunnels: charged by requests, stored, shown and audited.
+
+use budgets::{gateway_with_model, monthly, policy, raise_budget, refused_message, spend_once};
+use gatekeeper::{audit::Kind, prices::Prices};
+use gk_policy::{Counting, Spent, Target};
+use harness::{
+    detail,
+    gateway::{STREAM, chat, settings, status, text},
+    management::{call, get, put},
+    refusal,
+    upstream::{Reply, gate},
+};
+use http::Method;
+use serde_json::json;
+
+#[cfg(test)]
+pub mod harness;
+
+/// What the tests share.
+#[cfg(test)]
+pub mod budgets {
+    use std::num::NonZeroU64;
+
+    use gatekeeper::{audit::Actor, store::policies};
+    use gk_policy::{Limit, Policy};
+    use jiff::Timestamp;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::harness::{
+        Client,
+        gateway::{Gateway, chat, ok, text},
+        upstream::Upstream,
+    };
+
+    /// A gateway with the model `m`: 1 USD per million input tokens, 10 per million output.
+    pub async fn gateway_with_model() -> (Gateway, Upstream, i64) {
+        let gateway = Gateway::start().await;
+        let upstream = Upstream::start().await;
+        let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+        let model = gateway.model("m", &[gpu]).await;
+        (gateway, upstream, model)
+    }
+
+    pub fn monthly(limit: u64) -> Limit<NonZeroU64> {
+        Limit::Max(limit.try_into().expect("above 0"))
+    }
+
+    /// The stored policy.
+    pub async fn policy(gateway: &Gateway, id: Uuid) -> Policy {
+        gateway.server.write(move |t| policies::get(t, id)).await
+    }
+
+    /// Sends a chat request that the endpoint answers with one input and one output token, which
+    /// cost 11 micro-USD, and waits until it is recorded as the `count`th.
+    pub async fn spend_once(gateway: &Gateway, upstream: &Upstream, client: &Client, count: usize) {
+        upstream.script(ok());
+        let (status, body) = text(chat(client, "m", "")).await;
+        assert_eq!(status, 200, "request {count}: {body}");
+        gateway.usage(count).await;
+    }
+
+    /// Sets the budget of the blocks of the policy that have one.
+    pub async fn raise_budget(gateway: &Gateway, id: Uuid, limit: u64) {
+        let mut raised = policy(gateway, id).await;
+        let limited = raised.blocks.iter_mut();
+        for block in limited.filter(|block| block.settings.budget.is_some()) {
+            block.settings.budget = Some(monthly(limit));
+        }
+        gateway
+            .server
+            .write(move |t| policies::update(t, Timestamp::now(), Actor::default(), raised))
+            .await;
+        gateway.reload().await;
+    }
+
+    /// The message of a request that a monthly limit refuses, which reaches no endpoint.
+    pub async fn refused_message(upstream: &Upstream, client: &Client) -> String {
+        upstream.take_seen();
+        let (status, body) = text(chat(client, "m", "")).await;
+        assert_eq!(status, 403, "{body}");
+        let body: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(body["error"]["code"], "monthly_limit_reached", "{body}");
+        assert_eq!(upstream.take_seen().len(), 0, "{body}");
+        body["error"]["message"].as_str().expect("text").to_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_used_up_budget_refuses_also_after_a_restart_until_it_is_raised() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let limited = settings(|s| s.budget = Some(monthly(10)));
+    let user_id = gateway.server.user("alice").await;
+    let user = (Target::User { user_id }, limited);
+    let id = gateway.policy(vec![user, gateway.pool()], &[(0, 1)]).await;
+    let alice = gateway.server.connect("alice", false).await;
+
+    gateway.set_spent("alice", Spent::default()).await;
+    spend_once(&gateway, &upstream, &alice, 1).await;
+    let expected = "The monthly budget is used up. It starts again on 1 February 9000.";
+    assert_eq!(refused_message(&upstream, &alice).await, expected);
+
+    drop(alice);
+    let gateway = gateway.restart().await;
+    let alice = gateway.server.connect("alice", false).await;
+    assert_eq!(refused_message(&upstream, &alice).await, expected);
+
+    raise_budget(&gateway, id, 1000).await;
+    spend_once(&gateway, &upstream, &alice, 2).await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_free_model_spends_no_budget_and_stops_at_its_output_tokens() {
+    let (gateway, upstream, model) = gateway_with_model().await;
+    let free = Prices {
+        input: Some(0),
+        cache_read: Some(0),
+        cache_write: Some(0),
+        output: Some(0),
+    };
+    gateway.set_prices(model, free).await;
+    let limited = settings(|s| {
+        s.budget = Some(monthly(1));
+        s.tokens_out = Some(monthly(2));
+    });
+    let alice = gateway.user("alice", limited).await;
+    gateway.set_spent("alice", Spent::default()).await;
+    for count in 1..=2 {
+        spend_once(&gateway, &upstream, &alice, count).await;
+    }
+    let message = refused_message(&upstream, &alice).await;
+    assert!(
+        message.starts_with("The monthly limit of output tokens is used up."),
+        "{message}"
+    );
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_stream_that_the_client_leaves_counts_its_estimate() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let alice = gateway
+        .user("alice", settings(|s| s.tokens_out = Some(monthly(1))))
+        .await;
+    gateway.set_spent("alice", Spent::default()).await;
+    let event = "data: {\"choices\":[{\"delta\":{\"content\":\"12345678\"}}]}\n\n";
+    let never = gate();
+    upstream.script(Reply::default().head(200, STREAM).send(event).wait(&never));
+    let request = chat(&alice, "m", r#","stream":true"#);
+    let mut answer = request.send().await.expect("an answer");
+    let first = answer.chunk().await.expect("an event");
+    assert_eq!(first.as_deref(), Some(event.as_bytes()));
+    drop(answer);
+    let record = gateway.last_usage(1).await;
+    assert!(record.starts_with("chat 499 client_closed ~"), "{record}");
+    refused_message(&upstream, &alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_shared_group_limit_shows_the_groups_use_to_each_member() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let group_id = gateway.group("team", ["alice", "bob"]).await;
+    let shared = settings(|s| {
+        s.counting = Counting::Shared;
+        s.budget = Some(monthly(100));
+        s.tokens_in = Some(monthly(7));
+        s.tokens_out = Some(monthly(10));
+    });
+    let group = (Target::Group { group_id }, shared);
+    let id = gateway.policy(vec![group, gateway.pool()], &[(0, 1)]).await;
+    let blocks = policy(&gateway, id).await.blocks;
+    let block = blocks
+        .iter()
+        .find(|block| block.settings.tokens_out.is_some())
+        .expect("the group")
+        .id;
+    let alice = gateway.server.connect("alice", false).await;
+    gateway.set_spent("alice", Spent::default()).await;
+    let usage = r#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#;
+    upstream.script(status(200).send(usage));
+    let request = alice.request(Method::POST, "/v1/messages");
+    let answer = text(request.body(r#"{"model":"m"}"#)).await;
+    assert_eq!(answer, (200, usage.to_owned()));
+    let record = gateway.last_usage(1).await;
+    assert_eq!(record, "messages 200 - 1/3/2/4 45300");
+
+    let warnings = gateway.server.audit(Kind::LimitWarning).await;
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].target.as_deref(), Some("team"));
+    let expected = json!({"limit": "tokens_in", "source": "policy", "shared": true,
+                          "amount": 7, "used": 6, "month": "9000-01"});
+    assert_eq!(detail(&warnings[0]), expected);
+
+    let row = |kind: &str, limit: u64, used: u64, state: &str| {
+        json!({
+            "id": format!("{block}:group:{group_id}:{kind}"), "source": "policy", "name": "team",
+            "kind": kind, "shared": true, "limit": limit, "used": used, "month": "9000-01",
+            "resets_at": 221_848_070_400_000_i64, "warn_percent": 80, "state": state
+        })
+    };
+    let rows = json!([
+        row("budget", 100, 45, "ok"),
+        row("tokens_in", 7, 6, "warning"),
+        row("tokens_out", 10, 4, "ok"),
+    ]);
+    drop(alice);
+    let gateway = gateway.restart().await;
+    for name in ["alice", "bob"] {
+        let member = gateway.server.connect(name, false).await;
+        assert_eq!(get(&member, "me/budgets").await, rows, "{name}");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn each_limit_is_audited_once_at_its_warning_level_and_once_used_up() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let alice = gateway
+        .user("alice", settings(|s| s.budget = Some(monthly(40))))
+        .await;
+    gateway.set_spent("alice", Spent::default()).await;
+    let admin = gateway.server.connect("alice", true).await;
+    put(&admin, "admin/settings", &json!({"warn_percent": 50})).await;
+    for count in 1..=4 {
+        spend_once(&gateway, &upstream, &alice, count).await;
+    }
+    for _ in 0..2 {
+        let answer = refusal(chat(&alice, "m", "")).await;
+        assert_eq!(answer, (403, "monthly_limit_reached".to_owned()));
+    }
+
+    for (kind, used) in [(Kind::LimitWarning, 22), (Kind::LimitUsedUp, 44)] {
+        let entries = gateway.server.audit(kind).await;
+        assert_eq!(entries.len(), 1, "{kind:?}");
+        let entry = &entries[0];
+        assert_eq!(entry.severity, "warning", "{kind:?}");
+        assert_eq!(entry.username.as_deref(), Some("alice"), "{kind:?}");
+        assert_eq!(entry.target.as_deref(), Some("alice"), "{kind:?}");
+        let expected = json!({"limit": "budget", "source": "policy", "shared": false,
+                              "amount": 40, "used": used, "month": "9000-01"});
+        assert_eq!(detail(entry), expected, "{kind:?}");
+    }
+    let budgets = get(&alice, "me/budgets").await;
+    assert_eq!(budgets[0]["state"], "used_up", "{budgets}");
+    assert_eq!(budgets[0]["warn_percent"], 50, "{budgets}");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn the_access_review_and_the_skill_name_the_monthly_limits() {
+    let (gateway, _upstream, _) = gateway_with_model().await;
+    let limited = settings(|s| {
+        s.budget = Some(monthly(12_500_000));
+        s.tokens_in = Some(monthly(1000));
+        s.tokens_out = Some(monthly(2000));
+    });
+    let alice = gateway.user("alice", limited).await;
+    let admin = gateway.server.connect("alice", true).await;
+
+    let review = get(&admin, "admin/access-review").await;
+    let model = &review["users"][0]["models"][0];
+    let shown = ["budget", "tokens_in", "tokens_out"].map(|field| &model[field]);
+    assert_eq!(shown, [12_500_000, 1000, 2000], "{model}");
+    let (_, csv) = call(&admin, Method::GET, "admin/access-review.csv", None).await;
+    let csv = csv.as_str().expect("text");
+    let header = csv.lines().next().expect("a header");
+    assert!(
+        header.contains(",concurrency,budget,tokens_in,tokens_out,windows,"),
+        "{header}"
+    );
+    assert!(
+        csv.contains(",unlimited,unlimited,12500000,1000,2000,always,"),
+        "{csv}"
+    );
+    let request = alice.request(Method::GET, "/gatekeeper/skill.md");
+    let (status, skill) = text(request).await;
+    assert_eq!(status, 200, "{skill}");
+    let limits = "| 12.5 USD per month, 1000 input tokens per month, \
+                  2000 output tokens per month |";
+    assert!(skill.contains(limits), "{skill}");
+    gateway.stop().await;
+}

@@ -11,7 +11,7 @@ use std::{
 
 use axum::response::Response;
 use bytes::Bytes;
-use gk_policy::{Permit, Qos};
+use gk_policy::{Monthly, Permit, Qos};
 use http::{
     HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
@@ -30,7 +30,7 @@ use crate::{
     prices::Usage,
     ssh::Identity,
     state::AppState,
-    store::usage::Completion,
+    store::{monthly_use::Charged, usage::Completion},
 };
 
 /// How much of a JSON answer is kept to read its usage.
@@ -230,6 +230,25 @@ impl Meter {
             }
             _ => (CLIENT_CLOSED, Some("client_closed")),
         };
+        let cost_nusd = request.model.prices.cost_nusd(&usage);
+        // Now, while the request still holds its slot: whoever takes it sees what this one used.
+        let permit = request.permit.as_ref();
+        let charged = permit.map_or_else(Charged::default, |permit| {
+            let spent = Monthly {
+                budget: cost_nusd.unsigned_abs(),
+                tokens_in: usage
+                    .input_uncached
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_write),
+                tokens_out: usage.output,
+            };
+            let warn_percent = self.state.live.load().warn_percent;
+            Charged {
+                spent,
+                of: permit.charges(),
+                crossed: permit.charge(spent, warn_percent),
+            }
+        });
         Completion {
             ts: request.now,
             identity: request.identity.clone(),
@@ -242,11 +261,12 @@ impl Meter {
             duration: request.arrived.elapsed(),
             ttfb: self.ttfb,
             usage,
-            cost_nusd: request.model.prices.cost_nusd(&usage),
+            cost_nusd,
             estimated,
             user_agent: request.user_agent.clone(),
             bytes_in: request.request_bytes,
             bytes_out: self.bytes_out,
+            charged,
         }
     }
 }

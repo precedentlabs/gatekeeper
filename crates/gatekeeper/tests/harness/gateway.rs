@@ -11,6 +11,7 @@ use gatekeeper::{
     state::AppState,
     store::{
         audit::Stream,
+        groups::{self, GroupUpdate},
         models::{self, ModelUpdate, ServedBy},
         policies,
         prices::{self, PriceRow},
@@ -18,7 +19,7 @@ use gatekeeper::{
         user_tokens::{self, NewToken},
     },
 };
-use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
+use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Spent, Target};
 use http::Method;
 use jiff::Timestamp;
 use reqwest::RequestBuilder;
@@ -35,6 +36,14 @@ use super::{
 
 /// The head of an event stream.
 pub const STREAM: &[(&str, &str)] = &[("content-type", "text/event-stream")];
+
+/// Of [`Gateway::model`], in micro-USD per million tokens.
+pub const PRICES: Prices = Prices {
+    input: Some(1_000_000),
+    cache_read: Some(100_000),
+    cache_write: Some(2_000_000),
+    output: Some(10_000_000),
+};
 
 pub struct Gateway {
     pub server: Server,
@@ -69,6 +78,17 @@ impl Gateway {
 
     pub async fn stop(self) {
         self.server.stop().await;
+    }
+
+    /// The same gateway after a restart of its server, for the first tenant only.
+    pub async fn restart(self) -> Self {
+        drop(self.state);
+        let server = self.server.restart().await;
+        Self {
+            state: Arc::clone(server.state()),
+            server,
+            provider: self.provider,
+        }
     }
 
     /// Call it after a write that changes what requests may do.
@@ -109,8 +129,7 @@ impl Gateway {
         self.reload().await;
     }
 
-    /// A published model called `up/<name>` upstream, for 1 USD per million tokens of input,
-    /// 0.1 of cache read, 2 of cache write and 10 of output.
+    /// A published model called `up/<name>` upstream, for [`PRICES`].
     pub async fn model(&self, name: &'static str, endpoints: &[i64]) -> i64 {
         let provider = self.provider;
         let served_by = |&endpoint_id| ServedBy {
@@ -129,17 +148,11 @@ impl Gateway {
             models::create(t, Timestamp::now(), Actor::default(), provider, &model)
         });
         let model = model.await;
-        self.set_output_price(model, 10_000_000).await;
+        self.set_prices(model, PRICES).await;
         model
     }
 
-    pub async fn set_output_price(&self, model_id: i64, output: i64) {
-        let prices = Prices {
-            input: Some(1_000_000),
-            cache_read: Some(100_000),
-            cache_write: Some(2_000_000),
-            output: Some(output),
-        };
+    pub async fn set_prices(&self, model_id: i64, prices: Prices) {
         let row = PriceRow { model_id, prices };
         write(&self.state, move |t| {
             prices::put(t, Timestamp::now(), Actor::default(), &[row])
@@ -202,6 +215,32 @@ impl Gateway {
         let user = (Target::User { user_id }, settings);
         self.policy(vec![user, self.pool()], &[(0, 1)]).await;
         self.server.connect(name, false).await
+    }
+
+    /// A new group of these users, who are created when there are none.
+    pub async fn group(&self, name: &'static str, members: [&str; 2]) -> i64 {
+        let mut user_ids = Vec::with_capacity(members.len());
+        for member in members {
+            user_ids.push(self.server.user(member).await);
+        }
+        write(&self.state, move |t| {
+            let name = name.to_owned();
+            let group = GroupUpdate { name, user_ids };
+            groups::create(t, Timestamp::now(), Actor::default(), &group)
+        })
+        .await
+    }
+
+    /// Sets what the user's monthly limits have counted, in January 9000: a month that does not
+    /// end during the test. All that is counted later counts in it too.
+    pub async fn set_spent(&self, name: &str, spent: Spent) {
+        let user_id = self.server.user(name).await;
+        let (live, counters) = (self.state.live.load_full(), &self.state.counters);
+        let access = live.policy.describe(counters, user_id, Timestamp::now());
+        let paths = access.iter().flat_map(|model| &model.paths);
+        for limit in paths.flat_map(|path| &path.monthly) {
+            counters.restore(limit.of, "9000-01".parse().expect("a month"), spent);
+        }
     }
 
     /// The usage records, once there are `count`. They are stored in the order of the requests' ends.

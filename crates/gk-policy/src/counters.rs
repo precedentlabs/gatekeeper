@@ -17,7 +17,7 @@ use crate::{
     Denial,
     compile::Path,
     document::Qos,
-    month::{Month, Monthly, MonthlyKind, Spent},
+    month::{Month, Monthly, MonthlyKind, Spent, is_reached},
 };
 
 const MINUTE: SignedDuration = SignedDuration::from_mins(1);
@@ -96,8 +96,7 @@ impl Charge {
         let levels = [(warn_percent, false), (100, true)].into_iter();
         levels.filter_map(move |(percent, used_up)| {
             let limit = self.max?.get();
-            let level = u128::from(limit) * u128::from(percent);
-            let is_reached = |used: u64| u128::from(used) * 100 >= level;
+            let is_reached = |used| is_reached(used, limit, percent);
             (!is_reached(used.start) && is_reached(used.end)).then_some(Crossed {
                 of: self.of,
                 kind,

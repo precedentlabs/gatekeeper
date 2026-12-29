@@ -8,7 +8,7 @@ use gatekeeper::{
     prices::Usage,
     realm::Realm,
     ssh::Identity,
-    store::usage::Completion,
+    store::{monthly_use::Charged, usage::Completion},
 };
 use http::HeaderValue;
 use jiff::{SignedDuration, Timestamp, ToSpan as _, civil::Weekday, tz::TimeZone};
@@ -198,5 +198,6 @@ fn completion(
         user_agent: Some(HeaderValue::from_static(user_agent)),
         bytes_in: 4 * (usage.input_uncached + usage.cache_read + usage.cache_write),
         bytes_out: 40 * usage.output,
+        charged: Charged::default(),
     })
 }

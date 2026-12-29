@@ -768,3 +768,19 @@ test("the access review marks a model without a token and filters for such users
   screen.getByRole("button", { name: `Keys and models of ${missing.username}` });
   expect(screen.getAllByText("token missing")).toHaveLength(1);
 });
+
+test("the access review names the monthly limits of a path", async () => {
+  const [alice, ...others] = golden.access_review.users;
+  const [first, ...rest] = alice!.models;
+  const limited = { ...first!, budget: 12_500_000, tokens_out: 2000 };
+  const users = [{ ...alice!, models: [limited, ...rest] }, ...others];
+  vi.stubGlobal("fetch", async () => Response.json({ ...golden.access_review, users }));
+  const user = userEvent.setup();
+  page(<AccessReview />);
+
+  const open = { name: `Keys and models of ${alice!.username}` };
+  await user.click(await screen.findByRole("button", open));
+  screen.getByText("$12.5");
+  screen.getByText("2,000 tokens out");
+  expect(screen.queryByText(/tokens in$/)).toBeNull();
+});

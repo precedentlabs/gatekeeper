@@ -88,7 +88,7 @@ None. The pinned seams below take its place.
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; a tenant added while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
-| `snapshot.rs` | `Snapshot`: policies, models and user tokens of one state of the database |
+| `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
 | `ssh/identity.rs` | `Identity`, `JoinPeer`, `actor`: who sends a request |
@@ -101,6 +101,7 @@ None. The pinned seams below take its place.
 | `server.rs` | `start`, `Running`: builds the join router, owns every task but those of `Tenants`, and the shutdown order |
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{tenants,users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
+| `store/monthly_use.rs` | What the policies counted per month: written with the usage rows, restored at start, purged; the `limit.*` audit entries |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `public_ip.rs` | Which addresses are public; the DNS resolver and the URL check for endpoints that may not be internal |
 | `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
@@ -195,7 +196,8 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
     pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
-    pub tokens: HashMap<(i64, i64), Arc<UserToken>> }   // (user_id, provider_id), only providers with the switch on
+    pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
+    pub warn_percent: u8 }
 impl Snapshot { pub fn user_token(&self, user: i64, model: &Model) -> Result<Option<&Arc<UserToken>>, ApiError>; } // the one decider; section 8
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 
@@ -790,7 +792,7 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 #[derive(Clone, Copy, PartialEq, Eq, Hash)] pub enum Realm { Service, Tenant(i64) }
 pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<Timestamp>,
     pub max_users: Option<NonZeroU32>, pub max_connections: Option<NonZeroU32>,
-    pub max_providers: Option<NonZeroU32>, pub public_only: bool, pub warn_percent: u8 }
+    pub max_providers: Option<NonZeroU32>, pub public_only: bool }
 
 // state.rs
 pub struct Shared {
@@ -808,6 +810,7 @@ pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, 
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
     /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm */
+    // `Snapshot` gains warn_percent: u8, the tenant's setting
     tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
 
 // tenants.rs
@@ -854,7 +857,7 @@ impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crosse
 pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64 }
 impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
 Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool }
-// PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, resets: ZonedDateTime }>
+// PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, month: Month, resets: ZonedDateTime }>
 ```
 
 - **Take, under the tenant's one lock:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.

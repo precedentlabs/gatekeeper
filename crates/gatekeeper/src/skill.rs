@@ -9,13 +9,13 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
-use gk_policy::{Denial, PathAccess};
+use gk_policy::{Denial, MonthlyKind, PathAccess};
 use gk_proto::display;
 use http::{
     HeaderMap,
     header::{CACHE_CONTROL, CONTENT_TYPE, HOST, X_CONTENT_TYPE_OPTIONS},
 };
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 
 use crate::{
@@ -219,16 +219,25 @@ fn model_rows(models: &[Listed<'_>]) -> String {
 fn limits(paths: &[PathAccess<'_>]) -> String {
     let mut all: Vec<String> = Vec::new();
     for path in paths {
-        let parts = [
+        let monthly = path.monthly.iter().map(|limit| {
+            let amount = limit.kind.in_api_units(limit.limit);
+            Some(match limit.kind {
+                MonthlyKind::Budget => format!("{} USD per month", dollars(amount)),
+                MonthlyKind::TokensIn => format!("{amount} input tokens per month"),
+                MonthlyKind::TokensOut => format!("{amount} output tokens per month"),
+            })
+        });
+        let rates = [
             path.rpm.map(|rpm| format!("{} per minute", rpm.limit)),
             path.concurrency
                 .map(|running| format!("{} at once", running.limit)),
-            path.schedule.map(|schedule| {
-                let hours = hours::in_words(&schedule.windows, &schedule.timezone);
-                format!("open {hours}")
-            }),
         ];
-        let mut limits = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let hours = path.schedule.map(|schedule| {
+            let hours = hours::in_words(&schedule.windows, &schedule.timezone);
+            format!("open {hours}")
+        });
+        let parts = rates.into_iter().chain(monthly).chain([hours]);
+        let mut limits = parts.flatten().collect::<Vec<_>>().join(", ");
         if limits.is_empty() {
             "unlimited".clone_into(&mut limits);
         }
@@ -237,6 +246,12 @@ fn limits(paths: &[PathAccess<'_>]) -> String {
         }
     }
     all.join(" or ")
+}
+
+/// Micro-USD as a decimal number of USD: exact, without trailing zeros.
+fn dollars(micro: u64) -> String {
+    let text = format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Appends admin- or upstream-given text as the content of one table cell: on one line, with what
@@ -280,6 +295,15 @@ fn error_rows() -> String {
         (
             ApiError::Denied(Denial::OutsideWindow { opens: None }),
             "The message says when it opens. Wait, or use another model.",
+        ),
+        (
+            ApiError::Denied(Denial::Monthly {
+                kind: MonthlyKind::Budget,
+                resets: Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC),
+                by_assignment: false,
+            }),
+            "A monthly limit is used up; the message says which and when the month ends. Do not \
+             retry: use a model without that limit, or ask the admin.",
         ),
         (
             ApiError::Denied(Denial::Rate {
@@ -360,6 +384,13 @@ mod tests {
             let mut cell = String::new();
             push_cell(&mut cell, text);
             assert_eq!(cell, expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_amount_of_money_is_exact_and_as_short_as_it_can_be() {
+        for (micro, expected) in [(500_000_000, "500"), (12_500_000, "12.5"), (1, "0.000001")] {
+            assert_eq!(dollars(micro), expected, "{micro}");
         }
     }
 

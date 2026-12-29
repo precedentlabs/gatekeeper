@@ -1451,7 +1451,7 @@ async fn the_review_as_csv_starts_no_formula() {
             line.starts_with(r#"'=cmd(),"'+1,""x""",yes,'@team,"#),
             "{line}"
         );
-        assert_eq!(line.matches(',').count() - 1, 20, "{line}");
+        assert_eq!(line.matches(',').count() - 1, 23, "{line}");
     }
     assert!(lines[1].contains(",key,laptop,SHA512:"), "{}", lines[1]);
     assert!(
@@ -1459,10 +1459,10 @@ async fn the_review_as_csv_starts_no_formula() {
         "{}",
         lines[1]
     );
-    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(15)));
+    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(18)));
     assert!(
         lines[2].ends_with(
-            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,always,normal,yes"
+            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,unlimited,unlimited,unlimited,always,normal,yes"
         ),
         "{}",
         lines[2]

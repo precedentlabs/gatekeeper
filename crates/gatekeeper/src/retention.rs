@@ -1,5 +1,5 @@
-//! Removes audit entries and request records once their retention period is over, once a day in
-//! each realm.
+//! Removes audit entries and request records once their retention period is over, and monthly counts
+//! once they are two months old, once a day in each realm.
 
 use std::{sync::Arc, time::Duration};
 
@@ -11,6 +11,7 @@ use crate::{
     state::AppState,
     store::{
         audit::Stream,
+        monthly_use,
         settings::{self, DAY},
     },
     tenants::Tenants,
@@ -64,9 +65,10 @@ async fn purge_when_due(state: &Arc<AppState>, now: Timestamp) -> rusqlite::Resu
             has_more = batch.await?;
         }
     }
-    let done = state
-        .db
-        .write(move |transaction| settings::set_last_purge(transaction, now));
+    let done = state.db.write(move |transaction| {
+        monthly_use::purge(transaction, now)?;
+        settings::set_last_purge(transaction, now)
+    });
     done.await?;
     Ok(DAY)
 }
@@ -106,10 +108,20 @@ mod tests {
     async fn a_shorter_period_takes_effect_at_the_next_daily_purge() {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = state(&dir, false).await;
+        write(&state.db, |t| {
+            let block = "00000000-0000-0000-0000-000000000001";
+            let months = "INSERT INTO monthly_use VALUES (?1, 'user', 1, '2026-11', 0, 0, 0), \
+                          (?1, 'user', 1, '2026-12', 0, 0, 0)";
+            Ok(t.execute(months, [block])?)
+        })
+        .await
+        .expect("two months");
 
         assert_eq!(purge_when_due(&state, NOW).await, Ok(DAY));
         assert_eq!(ids(&state.db, "audit_event").await, [2, 3, 4]);
         assert_eq!(ids(&state.db, "usage").await, [2, 3]);
+        let months = state.db.read(monthly_use::all).await.expect("read");
+        assert_eq!(months.len(), 1, "that of November is gone");
 
         write(&state.db, |t| {
             let shorter = SettingsUpdate {

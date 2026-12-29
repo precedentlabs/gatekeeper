@@ -256,6 +256,24 @@ fn target_name(conn: &Connection, target: Target) -> rusqlite::Result<Option<Str
     .query_row(params![kind, id], |row| row.get(0))
 }
 
+/// The name of what the block stands for, as the audit log of its policy shows it; `None` once
+/// the block is gone.
+pub fn block_name(conn: &Connection, block: Uuid) -> rusqlite::Result<Option<String>> {
+    let target = conn
+        .prepare_cached(
+            "SELECT kind, coalesce(user_id, group_id, provider_id, model_id) \
+             FROM policy_block WHERE id = ?1",
+        )?
+        .query_row([block.to_string()], |row| {
+            let id = row.get(1)?;
+            column::parse(row, 0, |kind| {
+                from_parts(kind, id).ok_or("an unknown kind of block")
+            })
+        })
+        .optional()?;
+    target.map_or(Ok(None), |target| target_name(conn, target))
+}
+
 /// What the audit log shows of a policy: every block and link is a field of its own, so an entry
 /// has only those that changed. Where a block lies on the canvas is not shown.
 fn audited(conn: &Connection, policy: &Policy) -> Result<Value, ApiError> {

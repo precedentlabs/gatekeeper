@@ -5,6 +5,8 @@ use std::{fmt, str::FromStr};
 use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use serde::Serialize;
 
+use crate::compile::NANO_PER_MICRO;
+
 /// One value for each thing that is limited per month.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Monthly<T> {
@@ -16,7 +18,7 @@ pub struct Monthly<T> {
 /// Nano-USD and tokens.
 pub type Spent = Monthly<u64>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonthlyKind {
     Budget,
@@ -26,6 +28,14 @@ pub enum MonthlyKind {
 
 impl MonthlyKind {
     pub const ALL: [Self; 3] = [Self::Budget, Self::TokensIn, Self::TokensOut];
+
+    /// A counted amount in the units of the API: micro-USD for the budget, else tokens.
+    pub const fn in_api_units(self, amount: u64) -> u64 {
+        match self {
+            Self::Budget => amount / NANO_PER_MICRO.get(),
+            Self::TokensIn | Self::TokensOut => amount,
+        }
+    }
 }
 
 impl<T> Monthly<T> {
@@ -52,6 +62,12 @@ impl<T> Monthly<T> {
             tokens_out: f(self.tokens_out),
         }
     }
+}
+
+/// Whether `used` is `percent` of `limit` or more: at 100 the limit is used up, below that it is at
+/// its warning level.
+pub fn is_reached(used: u64, limit: u64, percent: u8) -> bool {
+    u128::from(used) * 100 >= u128::from(limit) * u128::from(percent)
 }
 
 /// A calendar month, as text `2027-01`. The default is before every real one.

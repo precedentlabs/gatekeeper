@@ -22,7 +22,7 @@ pub use document::{
 };
 pub use graph::{GraphError, GraphRule, validate};
 use jiff::ZonedDateTime;
-pub use month::{Month, Monthly, MonthlyKind, Spent};
+pub use month::{Month, Monthly, MonthlyKind, Spent, is_reached};
 pub use window::Schedule;
 
 /// When to try again after [`Denial::Concurrency`]: nobody knows when a running request ends.

@@ -8,7 +8,7 @@ use crate::{
     compile::{Compiled, Path},
     counters::{Counted, Counters},
     document::Qos,
-    month::MonthlyKind,
+    month::{Month, MonthlyKind},
     window::Schedule,
 };
 
@@ -63,6 +63,7 @@ pub struct MonthlyUse {
     pub kind: MonthlyKind,
     pub limit: u64,
     pub used: u64,
+    pub month: Month,
     /// When the next month begins.
     pub resets: ZonedDateTime,
 }
@@ -95,6 +96,7 @@ impl Path {
                 kind,
                 limit: charge.max?.get(),
                 used: *spent.get(kind),
+                month,
                 resets: month.end(&self.zone),
             })
         });

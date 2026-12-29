@@ -148,6 +148,7 @@ impl AppState {
                 policy: Engine::compile(&PolicySet::default()),
                 catalog: Catalog::default(),
                 tokens: HashMap::default(),
+                warn_percent: settings::DEFAULT_WARN_PERCENT,
             }),
             reload: ReloadLock::default(),
             tenants: OnceLock::new(),
@@ -175,10 +176,10 @@ impl AppState {
         self.span().in_scope(|| self.audit.note(event));
     }
 
-    /// Puts the stored policies, groups, models, endpoints, prices and user tokens into force, and
-    /// for the service the public address. Call it after every commit that changes one of them.
-    /// After an error the previous state stays in force; discovery calls it again every few
-    /// minutes, so a committed change is not lost.
+    /// Puts the stored policies, groups, models, endpoints, prices, user tokens and the warning
+    /// level into force, and for the service the public address. Call it after every commit that
+    /// changes one of them. After an error the previous state stays in force; discovery calls it
+    /// again every few minutes, so a committed change is not lost.
     pub async fn reload(&self) -> Result<(), ApiError> {
         let _turn = self.reload.lock().await;
         let cipher = Arc::clone(&self.cipher);

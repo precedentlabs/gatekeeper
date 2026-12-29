@@ -6,6 +6,7 @@ use http::HeaderValue;
 use jiff::Timestamp;
 use rusqlite::{Statement, Transaction, named_params};
 
+use super::monthly_use::{self, Charged};
 use crate::{
     audit,
     catalog::{Endpoint, Model},
@@ -49,12 +50,15 @@ pub struct Completion {
     /// Of the bodies.
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// What it counted toward the monthly limits.
+    pub charged: Charged,
 }
 
 pub fn insert(transaction: &Transaction<'_>, completions: &[Completion]) -> rusqlite::Result<()> {
     let mut statement = transaction.prepare_cached(INSERT)?;
     for completion in completions {
         insert_one(&mut statement, completion)?;
+        monthly_use::record(transaction, &completion.identity, &completion.charged)?;
     }
     Ok(())
 }
@@ -103,7 +107,7 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
 }
 
 /// Token counts are whatever the upstream says, and SQLite has no unsigned numbers.
-fn saturated(count: u64) -> i64 {
+pub(super) fn saturated(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
@@ -154,6 +158,7 @@ pub mod testing {
             user_agent: None,
             bytes_in: 6,
             bytes_out: 7,
+            charged: Charged::default(),
         }
     }
 }

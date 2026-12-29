@@ -1,5 +1,5 @@
-//! One state of the database as the requests see it: the policies, models and user tokens that
-//! [`AppState::reload`](crate::state::AppState::reload) reads.
+//! One state of the database as the requests see it: the policies, models, user tokens and warning
+//! level that [`AppState::reload`](crate::state::AppState::reload) reads.
 
 use std::sync::Arc;
 
@@ -11,15 +11,17 @@ use crate::{
     catalog::{Catalog, Model, UserToken},
     error::ApiError,
     seal::Cipher,
-    store::{groups, models, policies, providers, user_tokens},
+    store::{groups, models, policies, providers, settings, user_tokens},
 };
 
-/// Policies, models and user tokens of one state of the database.
+/// Policies, models, user tokens and warning level of one state of the database.
 pub struct Snapshot {
     pub policy: Compiled,
     pub catalog: Catalog,
     /// By user and provider; only of providers that require them.
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,
+    /// From how many percent of a policy's monthly limit on to warn.
+    pub warn_percent: u8,
 }
 
 impl Snapshot {
@@ -38,6 +40,7 @@ impl Snapshot {
             policy: Engine::compile(&policies),
             catalog,
             tokens: user_tokens::all(conn, cipher)?,
+            warn_percent: settings::warn_percent(conn)?,
         })
     }
 

@@ -1,7 +1,7 @@
 //! Settings that an admin changes in the web UI, and when retention last ran.
 //!
 //! The public address is one of the service alone and wins over the one in `gatekeeper.toml`; the
-//! period of request records is one of a tenant alone.
+//! period of request records and the warning level of monthly limits are of a tenant alone.
 
 use std::{fmt::Display, ops::RangeInclusive};
 
@@ -20,14 +20,18 @@ use crate::{
 const PUBLIC_ADDRESS: &str = "public_address";
 const AUDIT_RETENTION_DAYS: &str = "audit_retention_days";
 const USAGE_RETENTION_DAYS: &str = "usage_retention_days";
+const WARN_PERCENT: &str = "warn_percent";
 /// Unix milliseconds.
 const LAST_PURGE: &str = "last_purge";
 
 const DEFAULT_RETENTION_DAYS: i64 = 365;
 const RETENTION_DAYS: RangeInclusive<i64> = 30..=3650;
 const RETENTION_RULE: &str = "A retention period is a whole number of days from 30 to 3650.";
+pub const DEFAULT_WARN_PERCENT: u8 = 80;
+const WARN_PERCENTS: RangeInclusive<u8> = 1..=99;
+const WARN_RULE: &str = "A warning level is a whole number from 1 to 99.";
 const OTHER_REALM: &str = "The public address is a setting of the service, the period of request \
-                           records one of an organization.";
+                           records and the warning level are settings of an organization.";
 const PREVIEW_RULE: &str = "A preview needs every period that is a setting here.";
 
 pub const DAY: SignedDuration = SignedDuration::from_hours(24);
@@ -54,6 +58,8 @@ struct Stored {
     public_address: Option<PublicAddress>,
     #[serde(flatten)]
     periods: Periods,
+    /// The service has no policies, so it always has the default here.
+    warn_percent: u8,
 }
 
 /// `*_next_purge` is how many entries the next purge removes; fewer when it finds the export behind.
@@ -69,6 +75,7 @@ pub enum Settings {
     Tenant {
         #[serde(flatten)]
         periods: Periods,
+        warn_percent: u8,
         audit_next_purge: i64,
         usage_next_purge: i64,
     },
@@ -83,6 +90,8 @@ pub struct SettingsUpdate {
     pub audit_retention_days: Option<i64>,
     #[serde(deserialize_with = "not_null")]
     pub usage_retention_days: Option<i64>,
+    #[serde(deserialize_with = "not_null")]
+    pub warn_percent: Option<i64>,
 }
 
 /// `null` must not count as absent.
@@ -134,6 +143,7 @@ pub fn read(
     let Stored {
         public_address,
         periods: stored,
+        warn_percent,
     } = Stored::read(conn)?;
     let Preview {
         audit_retention_days,
@@ -167,6 +177,7 @@ pub fn read(
         },
         Realm::Tenant(_) => Settings::Tenant {
             periods,
+            warn_percent,
             audit_next_purge,
             usage_next_purge: count(Stream::Usage)?,
         },
@@ -181,7 +192,7 @@ pub fn update(
     update: &SettingsUpdate,
 ) -> Result<(), ApiError> {
     let is_of_realm = match realm {
-        Realm::Service => update.usage_retention_days.is_none(),
+        Realm::Service => update.usage_retention_days.is_none() && update.warn_percent.is_none(),
         Realm::Tenant(_) => matches!(update.public_address, AddressUpdate::Keep),
     };
     if !is_of_realm {
@@ -212,6 +223,13 @@ pub fn update(
     if let Some(days) = update.usage_retention_days {
         new.periods.usage_retention_days = days;
         set(transaction, USAGE_RETENTION_DAYS, &days)?;
+    }
+    if let Some(percent) = update.warn_percent {
+        let valid = u8::try_from(percent)
+            .ok()
+            .filter(|percent| WARN_PERCENTS.contains(percent));
+        new.warn_percent = valid.ok_or(ApiError::InvalidRequest(WARN_RULE))?;
+        set(transaction, WARN_PERCENT, &percent)?;
     }
     if !new.periods.is_valid() {
         return Err(ApiError::InvalidRequest(RETENTION_RULE));
@@ -258,6 +276,16 @@ pub fn periods(conn: &Connection) -> rusqlite::Result<Periods> {
     })
 }
 
+/// From how many percent of a policy's monthly limit on to warn.
+pub fn warn_percent(conn: &Connection) -> rusqlite::Result<u8> {
+    let percent = get(conn, WARN_PERCENT)?.unwrap_or(DEFAULT_WARN_PERCENT);
+    if WARN_PERCENTS.contains(&percent) {
+        Ok(percent)
+    } else {
+        Err(invalid(WARN_PERCENT, WARN_RULE))
+    }
+}
+
 /// When the next purge is due: a day after the last one, however often the server restarts. `now`
 /// when it is overdue, when there was none yet and when the clock was set back.
 pub fn next_purge(conn: &Connection, now: Timestamp) -> rusqlite::Result<Timestamp> {
@@ -278,6 +306,7 @@ impl Stored {
         Ok(Self {
             public_address: get(conn, PUBLIC_ADDRESS)?,
             periods: periods(conn)?,
+            warn_percent: warn_percent(conn)?,
         })
     }
 }
@@ -376,6 +405,8 @@ mod tests {
             ),
             (TENANT, json!({ "usage_retention_days": 3649 })),
             (TENANT, json!({})),
+            (TENANT, json!({ "warn_percent": 1 })),
+            (TENANT, json!({ "warn_percent": 99 })),
             (Realm::Service, json!({ "public_address": null })),
             (Realm::Service, json!({ "public_address": null })),
         ] {
@@ -388,6 +419,8 @@ mod tests {
                 r#"warning admin.changed root {"new":{"audit_retention_days":30,"usage_retention_days":3650},"object":"setting","old":{"audit_retention_days":400,"usage_retention_days":365}}"#,
                 r#"warning admin.changed root {"new":{"public_address":"[2001:db8::1]:22"},"object":"setting","old":{"public_address":null}}"#,
                 r#"warning admin.changed root {"new":{"usage_retention_days":3649},"object":"setting","old":{"usage_retention_days":3650}}"#,
+                r#"info admin.changed root {"new":{"warn_percent":1},"object":"setting","old":{"warn_percent":80}}"#,
+                r#"info admin.changed root {"new":{"warn_percent":99},"object":"setting","old":{"warn_percent":1}}"#,
                 r#"warning admin.changed root {"new":{"public_address":null},"object":"setting","old":{"public_address":"[2001:db8::1]:22"}}"#,
             ]
         );
@@ -397,6 +430,7 @@ mod tests {
         assert_eq!(of_service["config_public_address"], "10.20.0.5:2222");
         assert_eq!(of_service["audit_retention_days"], 30);
         assert_eq!(settings(TENANT).await["usage_retention_days"], 3649);
+        assert_eq!(db.read(warn_percent).await, Ok(99));
     }
 
     #[tokio::test]
@@ -440,7 +474,11 @@ mod tests {
                 json!({ "public_address": "gate.example:22", "audit_retention_days": 1 }),
                 RETENTION_RULE,
             ),
+            (TENANT, json!({ "warn_percent": 0 }), WARN_RULE),
+            (TENANT, json!({ "warn_percent": 100 }), WARN_RULE),
+            (TENANT, json!({ "warn_percent": 336 }), WARN_RULE),
             (service, json!({ "usage_retention_days": 40 }), OTHER_REALM),
+            (service, json!({ "warn_percent": 50 }), OTHER_REALM),
             (
                 TENANT,
                 json!({ "public_address": "gate.example:22", "audit_retention_days": 40 }),
@@ -459,6 +497,7 @@ mod tests {
             json!({ "audit_retention_days": 30.5 }),
             json!({ "audit_retention_days": null }),
             json!({ "usage_retention_days": null }),
+            json!({ "warn_percent": null }),
         ] {
             assert!(
                 serde_json::from_value::<SettingsUpdate>(wrong.clone()).is_err(),
