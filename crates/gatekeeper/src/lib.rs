@@ -17,6 +17,7 @@ pub mod hours;
 pub mod join;
 pub mod prices;
 pub mod proxy;
+pub mod public_ip;
 pub mod retention;
 pub mod router;
 pub mod seal;

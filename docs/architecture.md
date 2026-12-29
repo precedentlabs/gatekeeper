@@ -92,6 +92,7 @@ None. The pinned seams below take its place.
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `catalog.rs` | In-memory models, endpoints, prices |
+| `public_ip.rs` | Which addresses are public; the DNS resolver and the URL check for endpoints that may not be internal |
 | `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
 | `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
 | `retention.rs` | Daily purge in batches |
