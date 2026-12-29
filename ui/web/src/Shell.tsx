@@ -1,11 +1,12 @@
 import type { Me } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { cn } from "@gatekeeper/shared/cn";
-import { Navigate, NavLink, Outlet, useLocation, useNavigation } from "react-router";
+import { Navigate, NavLink, Outlet, useLocation, useMatch, useNavigation } from "react-router";
 
 import { Loaded } from "./api/Loaded";
 import { useMe } from "./api/me";
 import type { Base } from "./api/scope";
+import { useTenantName } from "./api/tenants";
 import { nav } from "./routes";
 
 type NavListProps = {
@@ -39,6 +40,23 @@ function NavList({ label, entries, base }: NavListProps) {
   );
 }
 
+function Section(props: NavListProps) {
+  return (
+    <div>
+      <p className="px-2.5 pb-1.5 text-micro font-semibold wrap-anywhere text-muted max-md:hidden">
+        {props.label}
+      </p>
+      <NavList {...props} />
+    </div>
+  );
+}
+
+/** In a tenant, a service admin has its admin pages in the place of those of the service. */
+function TenantSection({ slug }: { slug: string }) {
+  const name = useTenantName(slug);
+  return <Section label={name} entries={nav.admin} base={`service/tenants/${slug}/admin/`} />;
+}
+
 /** The pages that a role has beside or instead of those of a user. */
 const SECTIONS = {
   user: null,
@@ -48,6 +66,7 @@ const SECTIONS = {
 
 /** `me` is missing until the server has answered. */
 export function Sidebar({ me }: { me: Me | undefined }) {
+  const slug = useMatch("/service/tenants/:slug/admin/*")?.params.slug;
   const section = me && SECTIONS[me.role];
   return (
     <aside className="sticky top-0 flex h-dvh w-56 shrink-0 flex-col gap-4 overflow-y-auto border-r bg-sidebar px-3 py-5 max-md:static max-md:h-auto max-md:w-full max-md:flex-row max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-2 max-md:border-r-0 max-md:border-b max-md:px-4 max-md:py-3">
@@ -60,13 +79,10 @@ export function Sidebar({ me }: { me: Me | undefined }) {
         className="flex flex-1 flex-col gap-4 max-md:order-last max-md:basis-full max-md:flex-row max-md:gap-1 max-md:overflow-x-auto"
       >
         {me && me.role !== "service" && <NavList label="Your account" entries={nav.user} />}
-        {section && (
-          <div>
-            <p className="px-2.5 pb-1.5 text-micro font-semibold text-muted max-md:hidden">
-              {section.label}
-            </p>
-            <NavList {...section} />
-          </div>
+        {me?.role === "service" && slug ? (
+          <TenantSection slug={slug} />
+        ) : (
+          section && <Section {...section} />
         )}
       </nav>
       {me && (
@@ -93,7 +109,7 @@ export function Shell() {
       <Sidebar me={me.data} />
       <main
         aria-busy={isOpening}
-        className="min-w-0 flex-1 px-9 pt-6 pb-16 max-xl:px-6 max-md:px-4 max-md:pt-4.5"
+        className="flex min-w-0 flex-1 flex-col px-9 pt-6 pb-16 max-xl:px-6 max-md:px-4 max-md:pt-4.5"
       >
         {isOpening && (
           <span role="status" className="sr-only">
@@ -105,7 +121,8 @@ export function Shell() {
           // What is typed now would be lost with the page, after its question about unsaved changes.
           inert={isOpening}
           className={cn(
-            "max-w-[1560px] transition-opacity",
+            // Down to a part that fills the screen, whatever stands above it.
+            "flex max-w-[1560px] flex-1 flex-col transition-opacity [&_div:has([data-fills])]:flex-1",
             isOpening && "opacity-45 delay-150",
           )}
         >

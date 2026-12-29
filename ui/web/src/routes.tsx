@@ -35,8 +35,16 @@ export const routes: RouteObject[] = [
   {
     element: <Scope pattern="service/" />,
     children: [
+      page("service/providers", async () => (await import("./pages/admin/Providers")).Providers),
+      page("service/prices", async () => (await import("./pages/admin/Prices")).Prices),
+      page("service/users", async () => (await import("./pages/service/ServiceAdmins")).ServiceAdmins),
+      page("service/security", async () => (await import("./pages/admin/Security")).Security),
       page("service/settings", async () => (await import("./pages/admin/Settings")).Settings),
     ],
+  },
+  {
+    lazy: { Component: async () => (await import("./pages/service/Opened")).Opened },
+    children: [adminRoute("service/tenants/:slug/admin/")],
   },
 ];
 
@@ -100,5 +108,11 @@ export const nav: Record<"user" | "admin" | "service", NavEntry[]> = {
     { path: "usage", label: "Usage", icon: ChartLine },
     { path: "settings", label: "Settings", icon: SettingsIcon },
   ],
-  service: [{ path: "settings", label: "Settings", icon: SettingsIcon }],
+  service: [
+    { path: "providers", label: "Providers", icon: Server },
+    { path: "prices", label: "Prices", icon: Tag },
+    { path: "users", label: "Service admins", icon: UserRound },
+    { path: "security", label: "Security", icon: ShieldAlert },
+    { path: "settings", label: "Settings", icon: SettingsIcon },
+  ],
 };

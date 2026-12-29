@@ -20,11 +20,14 @@ import { useState } from "react";
 import { Loaded } from "../../api/Loaded";
 import { useGroups } from "../../api/groups";
 import { useUpdateUser, useUsers } from "../../api/users";
+import { useIsService } from "../../api/scope";
 import { InviteDialog } from "./users/InviteDialog";
 import { NewUserDialog } from "./users/NewUserDialog";
 import { UserSheet } from "./users/UserSheet";
 
-function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
+/** The users of a realm; the service has no groups. */
+export function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
+  const isOfService = useIsService();
   const update = useUpdateUser();
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState<number>();
@@ -42,10 +45,10 @@ function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
 
   return (
     <Page
-      title="Users"
+      title={isOfService ? "Service admins" : "Users"}
       actions={
         <Button variant="primary" onClick={() => setCreating(true)}>
-          New user
+          {isOfService ? "New service admin" : "New user"}
         </Button>
       }
     >
@@ -54,7 +57,7 @@ function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
           <TableHeader>
             <TableRow>
               <TableHead>User</TableHead>
-              <TableHead>Groups</TableHead>
+              {!isOfService && <TableHead>Groups</TableHead>}
               <TableHead>Created</TableHead>
               <TableHead>Enabled</TableHead>
               <TableHead>
@@ -69,13 +72,15 @@ function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
                   <p className="font-medium">{user.display_name || user.username}</p>
                   <p className="text-label text-muted">{user.username}</p>
                 </TableCell>
-                <TableCell className="whitespace-normal">
-                  <div className="flex flex-wrap gap-1">
-                    {user.group_ids.map((id) => (
-                      <Badge key={id} className="wrap-anywhere whitespace-normal">{groupName.get(id)}</Badge>
-                    ))}
-                  </div>
-                </TableCell>
+                {!isOfService && (
+                  <TableCell className="whitespace-normal">
+                    <div className="flex flex-wrap gap-1">
+                      {user.group_ids.map((id) => (
+                        <Badge key={id} className="wrap-anywhere whitespace-normal">{groupName.get(id)}</Badge>
+                      ))}
+                    </div>
+                  </TableCell>
+                )}
                 <TableCell>{formatDate(user.created_at)}</TableCell>
                 <TableCell>
                   <Switch

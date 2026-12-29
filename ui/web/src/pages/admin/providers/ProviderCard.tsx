@@ -20,6 +20,7 @@ import {
   useDiscoverEndpoint,
   useTestEndpoint,
 } from "../../../api/providers";
+import { useIsService } from "../../../api/scope";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { KINDS } from "./endpoint";
 import type { ModelTarget } from "./ModelDialog";
@@ -110,6 +111,7 @@ export function ProviderCard({
   const test = useTestEndpoint();
   const discovery = useDiscovery();
   const discovered = unused(provider, models);
+  const isOfService = useIsService();
 
   function runTest({ id, name }: Endpoint) {
     test.mutateAsync(id).then(
@@ -160,7 +162,7 @@ export function ProviderCard({
           label="Delete"
           name={`Delete provider ${provider.name}`}
           title="Delete provider"
-          description={`${provider.name} with its endpoints, models, prices and policy blocks is removed.`}
+          description={`${provider.name} with its endpoints, ${isOfService ? "models and prices" : "models, prices and policy blocks"} is removed.`}
           action="Delete provider"
           onConfirm={() => removeProvider.mutateAsync(provider.id)}
         />
@@ -314,7 +316,7 @@ export function ProviderCard({
                         label="Delete"
                         name={`Delete model ${model.public_name}`}
                         title="Delete model"
-                        description={`${model.public_name}, its prices and its policy blocks are removed.`}
+                        description={`${model.public_name}${isOfService ? " and its prices" : ", its prices and its policy blocks"} are removed.`}
                         action="Delete model"
                         onConfirm={() => removeModel.mutateAsync(model.id)}
                       />

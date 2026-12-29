@@ -16,6 +16,7 @@ import { useState } from "react";
 import { Loaded } from "../../api/Loaded";
 import { useModels } from "../../api/models";
 import { useCreateProvider, useProviders, useUpdateProvider } from "../../api/providers";
+import { useIsService } from "../../api/scope";
 import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog, type ModelTarget } from "./providers/ModelDialog";
 import { ProviderCard, useDiscovery } from "./providers/ProviderCard";
@@ -31,6 +32,8 @@ function ProviderDialog({
   onCreated: (provider: Provider) => void;
   onClose: () => void;
 }) {
+  // User tokens are for an organization's own providers only.
+  const isOfService = useIsService();
   const create = useCreateProvider();
   const update = useUpdateProvider();
   const [name, setName] = useState(provider?.name ?? "");
@@ -61,12 +64,14 @@ function ProviderDialog({
           />
         )}
       </Field>
-      <Field
-        label="Per-user token required"
-        help="Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models."
-      >
-        {(control) => <Switch {...control} checked={perUser} onCheckedChange={setPerUser} />}
-      </Field>
+      {!isOfService && (
+        <Field
+          label="Per-user token required"
+          help="Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models."
+        >
+          {(control) => <Switch {...control} checked={perUser} onCheckedChange={setPerUser} />}
+        </Field>
+      )}
       {choosing && (
         <Field
           label="When an endpoint moves to a new host"

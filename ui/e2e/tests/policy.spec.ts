@@ -98,6 +98,11 @@ test("blocks that another admin adds to an open empty policy are in view", async
   const policy = await api<Policy>(request, "POST", "policies", empty);
   await page.goto(`/gatekeeper/admin/policies/${policy.id}`);
   await opened(page, "Empty");
+  // The editor fills the window, down to the margin below it.
+  const editor = (await page.getByRole("region", { name: "Policy editor" }).boundingBox())!;
+  const { height } = page.viewportSize()!;
+  expect(editor.y + editor.height).toBeCloseTo(height - 24, 0);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(height);
 
   // Only the demo company's own providers: other specs add and remove providers meanwhile.
   const company = ["Anthropic", "On-premises", "OpenAI"];

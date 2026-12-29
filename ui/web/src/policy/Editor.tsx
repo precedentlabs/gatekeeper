@@ -194,9 +194,10 @@ function EditorPage({ policy, catalog }: EditorProps) {
     >
       <section
         aria-label="Policy editor"
+        data-fills
         // An edit during a save would be neither in it nor in its answer.
         inert={save.isPending}
-        className="-mb-10 flex h-[calc(100dvh-104px)] min-h-120 flex-col overflow-hidden rounded-xl border bg-surface max-md:mb-0 max-md:h-auto"
+        className="-mb-10 flex min-h-120 flex-[1_1_0px] flex-col overflow-hidden rounded-xl border bg-surface max-md:mb-0 max-md:flex-none"
       >
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b px-3 py-2">
           <label className="flex items-center gap-2 text-label font-medium text-muted">

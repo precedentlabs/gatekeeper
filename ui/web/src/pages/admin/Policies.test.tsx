@@ -3,7 +3,7 @@ import type { ApiErrorBody, Block, Policy, PolicyCreate } from "@gatekeeper/shar
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { createMemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
@@ -452,6 +452,21 @@ test("a new policy comes last and opens; a refused one keeps the form", async ()
     blocks: [],
     edges: [],
   });
+});
+
+test("a policy that is created after its page was left does not lead back to it", async () => {
+  const { router, user } = open("/admin/policies");
+  await user.click(await screen.findByRole("button", { name: "New policy" }));
+  await user.type(screen.getByLabelText("Name"), "Late");
+  const { promise, resolve } = Promise.withResolvers<void>();
+  hold = promise;
+  await user.click(button("Create policy"));
+  await act(() => router.navigate("/"));
+  resolve();
+  await waitFor(() => expect(stored.map(({ name }) => name)).toContain("Late"));
+  await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+  await act(async () => {});
+  expect(router.state.location.pathname).toBe("/");
 });
 
 test("a policy is deleted only after a confirmation", async () => {

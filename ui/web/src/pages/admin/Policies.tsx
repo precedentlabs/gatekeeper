@@ -76,10 +76,13 @@ function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
       title="New policy"
       action="Create policy"
       onClose={onClose}
-      onSubmit={async () => {
+      onSubmit={() => {
         const policy = { name: name.trim(), timezone, enabled: true, sort, blocks: [], edges: [] };
-        const { id } = await create.mutateAsync(policy);
-        await navigate(`/${base}policies/${id}`);
+        // Runs only while this form is shown: a late answer must not lead back from another page,
+        // perhaps into another tenant.
+        return create.mutateAsync(policy, {
+          onSuccess: ({ id }) => navigate(`/${base}policies/${id}`),
+        });
       }}
     >
       <Field label="Name">

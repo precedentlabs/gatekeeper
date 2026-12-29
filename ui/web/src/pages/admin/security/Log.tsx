@@ -28,7 +28,7 @@ import { useSearchParams } from "react-router";
 
 import { auditDownloadUrl, useAuditLog } from "../../../api/audit";
 import { Loaded } from "../../../api/Loaded";
-import { ScopeContext } from "../../../api/scope";
+import { ScopeContext, useIsService } from "../../../api/scope";
 import { useUsers } from "../../../api/users";
 import { escapeText, KINDS, sentence } from "./events";
 import { apiParams, type Filters, filterParams, parseFilters, RANGES } from "./filters";
@@ -67,6 +67,15 @@ function Choice({ label, value, any, options, onChange }: ChoiceProps) {
   );
 }
 
+function UserChoice({ value, onChange }: Pick<ChoiceProps, "value" | "onChange">) {
+  const users = useUsers().data ?? [];
+  const options = users.map((user): [string, string] => [String(user.id), user.username]);
+  if (value && !options.some(([id]) => id === value)) options.push([value, `user #${value}`]);
+  return (
+    <Choice label="User" value={value} any="Everyone" options={options} onChange={onChange} />
+  );
+}
+
 function FilterBar({
   filters,
   onChange,
@@ -74,11 +83,8 @@ function FilterBar({
   filters: Filters;
   onChange: (changes: Partial<Filters>) => void;
 }) {
-  const users = useUsers().data ?? [];
-  const userOptions = users.map((user): [string, string] => [String(user.id), user.username]);
-  if (filters.user && !userOptions.some(([id]) => id === filters.user)) {
-    userOptions.push([filters.user, `user #${filters.user}`]);
-  }
+  // The service's entries name their service admin but carry no user id to filter by.
+  const isOfService = useIsService();
   const kinds = Object.entries(KINDS).map(([kind, { label }]): [string, string] => [kind, label]);
   if (filters.kind && !Object.hasOwn(KINDS, filters.kind)) kinds.push([filters.kind, filters.kind]);
   return (
@@ -123,13 +129,7 @@ function FilterBar({
         ]}
         onChange={(severity) => onChange({ severity: severity as Filters["severity"] })}
       />
-      <Choice
-        label="User"
-        value={filters.user}
-        any="Everyone"
-        options={userOptions}
-        onChange={(user) => onChange({ user })}
-      />
+      {!isOfService && <UserChoice value={filters.user} onChange={(user) => onChange({ user })} />}
       <Field label="IP address">
         {(control) => (
           <Input

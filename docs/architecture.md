@@ -130,7 +130,7 @@ None. The pinned seams below take its place.
 |---|---|
 | `shared/src/{theme.css,components/,api.ts}` | Visual language, shadcn primitives, wire types |
 | `web/src/api/` | fetch wrapper (CSRF header), query hooks |
-| `web/src/pages/user/`, `pages/admin/` | One file per page |
+| `web/src/pages/user/`, `pages/admin/`, `pages/service/` | One file per page; `service/Opened` frames a tenant's admin pages for a service admin |
 | `web/src/charts/` | Usage range picker, series, axis ticks, charts and totals |
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
 | `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value |

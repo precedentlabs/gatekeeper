@@ -1,5 +1,5 @@
-import type { Group, Model, ProviderToken, User } from "@gatekeeper/shared/api";
-import { expect, test } from "vitest";
+import type { Group, Me, Model, ProviderToken, User } from "@gatekeeper/shared/api";
+import { expect, test, vi } from "vitest";
 
 import { respond } from "./fixtures";
 
@@ -52,4 +52,20 @@ test("a token is kept until it is removed", async () => {
 
   await send("DELETE", "admin/users/1/tokens/1");
   expect(await tokens()).toEqual([missing]);
+});
+
+test("the service's users are in no group", async () => {
+  const users = await send<User[]>("GET", "service/users");
+  expect(users).not.toEqual([]);
+  expect(users.flatMap((user) => user.group_ids)).toEqual([]);
+});
+
+test.each([
+  ["/gatekeeper/", "", "admin"],
+  ["/gatekeeper/", "?role=service", "service"],
+  ["/gatekeeper/service/settings", "", "service"],
+])("`me` of %s%s has the role %s", async (pathname, search, role) => {
+  vi.stubGlobal("location", { pathname, search });
+  expect((await send<Me>("GET", "me")).role).toBe(role);
+  vi.unstubAllGlobals();
 });

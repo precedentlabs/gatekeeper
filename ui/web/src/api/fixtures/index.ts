@@ -2,8 +2,10 @@
 import * as service from "./service";
 import * as tenant from "./tenant";
 
-/** Whose role `me` has: a service admin's on the pages of the service. */
-const isServicePage = () => globalThis.location?.pathname.startsWith("/gatekeeper/service");
+/** Whose role `me` has: a service admin's with `?role=service` and on the pages of the service. */
+const isServiceAdmin = () =>
+  new URLSearchParams(globalThis.location?.search).get("role") === "service" ||
+  globalThis.location?.pathname.startsWith("/gatekeeper/service");
 
 export function respond(url: string, init: RequestInit): Response {
   const [address = "", query] = url.split("?");
@@ -14,7 +16,7 @@ export function respond(url: string, init: RequestInit): Response {
   const body = init.body ? (JSON.parse(init.body as string) as tenant.Body) : {};
   const result =
     method === "GET"
-      ? path === "me" && isServicePage()
+      ? path === "me" && isServiceAdmin()
         ? service.me
         : read(path, new URLSearchParams(query))
       : change(method, path, body);
