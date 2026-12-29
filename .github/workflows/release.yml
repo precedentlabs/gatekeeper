@@ -60,7 +60,7 @@ jobs:
           - runner: ubuntu-latest
             container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             target: x86_64-unknown-linux-gnu
-            bundles: appimage deb rpm
+            bundles: deb rpm
           - runner: ubuntu-24.04-arm
             container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             target: aarch64-unknown-linux-gnu
@@ -191,7 +191,7 @@ jobs:
           - runner: ubuntu-latest
             container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             target: x86_64-unknown-linux-gnu
-            bundles: appimage deb rpm
+            bundles: deb rpm
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
@@ -271,7 +271,6 @@ jobs:
           mkdir -p target/release-files
           for kind in $BUNDLES; do
             case $kind in
-              appimage) extension=AppImage ;;
               nsis) extension=exe ;;
               *) extension=$kind ;;
             esac

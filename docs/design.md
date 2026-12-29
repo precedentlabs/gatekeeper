@@ -431,7 +431,7 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
 | Part | Linux | Windows | macOS |
 |---|---|---|---|
 | Server and CLI (`gatekeeper`) | `x86_64`, `aarch64` as `.tar.gz`, glibc 2.35 or newer | `x86_64` as `.zip` | `aarch64`, `x86_64` as `.tar.gz` |
-| Desktop app | `x86_64` as `.AppImage`, `.deb`, `.rpm` | `x86_64` installer `.exe` | `aarch64`, `x86_64` as `.dmg` |
+| Desktop app | `x86_64` as `.deb`, `.rpm`; no AppImage, because it would contain LGPL libraries of the system | `x86_64` installer `.exe` | `aarch64`, `x86_64` as `.dmg` |
 
   Plus `SHA256SUMS`. Every archive holds `LICENSE.md`, `COMMERCIAL.md` and `THIRD-PARTY-LICENSES.md`.
 - **Signing:** the desktop files are signed (and notarised on macOS) when the repository has the certificates as secrets. Without them the build still succeeds, and the release notes say that Windows and macOS will warn.

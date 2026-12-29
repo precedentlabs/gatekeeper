@@ -4,10 +4,7 @@
     "resources": { "../../../target/notices/": "./" },
     "linux": {
       "deb": { "depends": ["libayatana-appindicator3-1"] },
-      "rpm": { "depends": ["libayatana-appindicator3.so.1()(64bit)"] },
-      "appimage": {
-        "files": { "/usr/lib/libayatana-appindicator3.so.1": "/usr/lib/x86_64-linux-gnu/libayatana-appindicator3.so.1" }
-      }
+      "rpm": { "depends": ["libayatana-appindicator3.so.1()(64bit)"] }
     }
   }
 }
