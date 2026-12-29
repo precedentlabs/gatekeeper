@@ -1,6 +1,8 @@
 //! The rule for names that admins and users choose.
 
-use crate::{audit::is_unsafe_to_display, error::ApiError};
+use gk_proto::display;
+
+use crate::error::ApiError;
 
 /// The name without surrounding white space.
 pub(super) fn valid(name: &str) -> Result<&str, ApiError> {
@@ -19,6 +21,6 @@ pub(super) fn valid_model(name: &str) -> Result<&str, ApiError> {
 fn check(name: &str, max: usize) -> Option<&str> {
     let name = name.trim();
     let is_valid =
-        !name.is_empty() && name.chars().count() <= max && !name.contains(is_unsafe_to_display);
+        !name.is_empty() && name.chars().count() <= max && !name.contains(display::is_unsafe);
     is_valid.then_some(name)
 }

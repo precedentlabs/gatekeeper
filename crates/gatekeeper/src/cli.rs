@@ -1,5 +1,6 @@
 //! The command line. Commands write their result to `out`; diagnostics go to the log.
 
+mod audit;
 mod init;
 mod invite;
 mod serve;
@@ -21,6 +22,7 @@ enum Command {
     Init(init::Args),
     Serve(serve::Args),
     Invite(invite::Args),
+    Audit(audit::Args),
 }
 
 impl Cli {
@@ -29,6 +31,7 @@ impl Cli {
             Command::Init(args) => args.run(out).await,
             Command::Serve(args) => args.run(out).await,
             Command::Invite(args) => args.run(out).await,
+            Command::Audit(args) => args.run(out).await,
         }
     }
 }

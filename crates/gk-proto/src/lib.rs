@@ -1,7 +1,9 @@
 //! What the `GateKeeper` server and its clients must agree on: the crypto profile, the invite
-//! format, the join request and its reply, the username rule and the names of the tunnel targets.
+//! format, the join request and its reply, the username rule, which characters are safe to display and
+//! the names of the tunnel targets.
 
 pub mod crypto;
+pub mod display;
 pub mod invite;
 pub mod join;
 pub mod private_file;

@@ -11,7 +11,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     config::Config,
     db::Db,
-    join, router,
+    export, join, retention, router,
     seal::Cipher,
     ssh::{self, Routers, Timing},
     state::AppState,
@@ -99,6 +99,11 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
         stop.clone()
             .run_until_cancelled_owned(write_audit_counts(Arc::clone(&state))),
     );
+    tasks.spawn(export::run(Arc::clone(&state), stop.clone()));
+    tasks.spawn(
+        stop.clone()
+            .run_until_cancelled_owned(retention::run(Arc::clone(&state))),
+    );
     Ok(Running {
         address,
         state,
@@ -133,18 +138,18 @@ impl Running {
         &self.state
     }
 
-    /// Ends every connection and request, then writes everything that is queued.
+    /// Ends every connection and request, then writes everything that is queued and exports it as far
+    /// as [`export::finish`] waits.
     pub async fn shutdown(self) -> anyhow::Result<()> {
         self.stop.cancel();
         self.tasks.close();
         self.tasks.wait().await;
         let state = self.state;
-        spawn_blocking(move || {
-            state.audit.flush();
-            state.db.close();
-        })
-        .await
-        .context("closing the database")
+        state.audit.flush();
+        export::finish(&state).await;
+        spawn_blocking(move || state.db.close())
+            .await
+            .context("closing the database")
     }
 }
 
@@ -157,6 +162,7 @@ pub mod testing {
         let mut config = Config::new("gate.example:2222".parse().expect("valid"));
         config.listen = "127.0.0.1:0".parse().expect("valid");
         config.data_dir = dir.path().join("data");
+        config.audit_file = Some(config.data_dir.join("audit.jsonl"));
         create(&config).expect("an empty folder");
         config
     }
@@ -174,13 +180,18 @@ pub mod testing {
 mod tests {
     use std::io;
 
+    use jiff::Timestamp;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpStream,
-        time::timeout,
+        time::{Instant, sleep, timeout},
     };
 
     use super::*;
+    use crate::store::{
+        audit::Stream,
+        testing::{add_entries, ids, write},
+    };
 
     /// Waits until the server closes the connection.
     async fn closed(mut stream: TcpStream) {
@@ -210,6 +221,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = testing::config(&dir);
         let database = database_path(&config);
+        let exported = config.data_dir.join("audit.jsonl");
         let timing = Timing {
             login_deadline: Duration::from_millis(300),
         };
@@ -239,6 +251,38 @@ mod tests {
             )
             .expect("a valid query");
         assert_eq!(entries, ("login.preauth_dropped timeout".to_owned(), 2, 8));
+        let exported = tokio::fs::read_to_string(exported)
+            .await
+            .expect("the export file");
+        assert_eq!(exported.lines().count(), 2, "{exported}");
+    }
+
+    #[tokio::test]
+    async fn a_running_server_exports_and_purges() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = testing::config(&dir);
+        let exported = config.data_dir.join("audit.jsonl");
+        let db = database(&config).expect("exists");
+        // The first has expired and was exported before the start.
+        add_entries(&db, [0, Timestamp::now().as_millisecond()]).await;
+        write(&db, |t| Ok(Stream::Audit.set_exported(t, 1)?))
+            .await
+            .expect("stored");
+        drop(db);
+        let running = start(config).await.expect("starts");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut is_exported, mut is_purged) = (false, false);
+        while !(is_exported && is_purged) {
+            let lines = tokio::fs::read_to_string(&exported).await;
+            is_exported = lines.is_ok_and(|lines| lines.contains("\"id\":2,"));
+            is_purged = ids(&running.state().db, "audit_event").await[0] == 2;
+            assert!(
+                Instant::now() < deadline,
+                "exported: {is_exported}, purged: {is_purged}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        running.shutdown().await.expect("stops");
     }
 
     #[tokio::test]

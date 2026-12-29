@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use russh::keys::ssh_key::Fingerprint;
 use serde::{Deserialize, Serialize};
 
-use crate::username;
+use crate::{display, username};
 
 const PREFIX: &str = "gk1_";
 
@@ -105,7 +105,7 @@ impl Invite {
 
 /// Whether an invite can carry the address: something to connect to that is safe to print.
 pub fn is_valid_address(host: &str, port: u16) -> bool {
-    let is_bad = |c: char| c.is_control() || c.is_whitespace();
+    let is_bad = |c: char| display::is_unsafe(c) || c.is_whitespace();
     port != 0 && !host.is_empty() && !host.contains(is_bad)
 }
 
@@ -184,6 +184,16 @@ mod tests {
             (
                 "escape sequence in the host",
                 with_host(r"a\u001b[2Jb"),
+                InviteError::Malformed,
+            ),
+            (
+                "invisible character in the host",
+                with_host("gate\u{200b}.example"),
+                InviteError::Malformed,
+            ),
+            (
+                "reordered host",
+                with_host("\u{202e}gate.example"),
                 InviteError::Malformed,
             ),
             (

@@ -153,7 +153,8 @@ CREATE TABLE usage (
 CREATE INDEX usage_ts ON usage (ts);
 CREATE INDEX usage_user_ts ON usage (user_id, ts);
 
--- Written only by `audit.rs`, never updated: each hash covers the entry before it.
+-- Rows are added and removed only by `audit/chain.rs`, never updated: each hash covers the entry
+-- before it.
 CREATE TABLE audit_event (
     id              INTEGER PRIMARY KEY,
     ts              INTEGER NOT NULL,
