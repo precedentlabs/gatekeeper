@@ -28,7 +28,7 @@ pub enum AppError {
     #[error("the clipboard cannot be used: {0}")]
     Clipboard(#[from] tauri_plugin_clipboard_manager::Error),
     #[error("the browser could not be opened: {0}")]
-    Browser(#[from] tauri_plugin_opener::Error),
+    Browser(Box<tauri_plugin_opener::Error>),
     #[error("an internal step failed: {0}")]
     Internal(#[from] tokio::task::JoinError),
 }
@@ -36,6 +36,13 @@ pub enum AppError {
 impl From<ClientError> for AppError {
     fn from(error: ClientError) -> Self {
         Self::Client(Box::new(error))
+    }
+}
+
+/// Boxed for its size on Linux.
+impl From<tauri_plugin_opener::Error> for AppError {
+    fn from(error: tauri_plugin_opener::Error) -> Self {
+        Self::Browser(Box::new(error))
     }
 }
 
