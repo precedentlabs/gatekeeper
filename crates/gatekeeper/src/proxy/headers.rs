@@ -30,6 +30,8 @@ pub fn credential(
 
 /// The headers of the request to `endpoint`: what the client sent, without its credentials and
 /// anything that is about its own connection or identity.
+///
+/// Nor may it say how to read the body: the endpoint could find another `model` than was checked.
 pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
     let mut headers = forwarded(client, |name| {
         matches!(
@@ -40,6 +42,8 @@ pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
                 | "cookie"
                 | "host"
                 | "content-length"
+                | "content-type"
+                | "content-encoding"
                 | "accept-encoding"
                 | "origin"
                 | "referer"
@@ -59,11 +63,18 @@ pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
     headers
 }
 
-/// The headers of the answer to the client. Cross-origin access is never granted, whatever the
-/// upstream says.
+/// The headers of the answer to the client, without what names the upstream or the operator's
+/// account there. Cross-origin access is never granted, whatever the upstream says.
 pub fn to_client(upstream: &HeaderMap) -> HeaderMap {
     forwarded(upstream, |name| {
-        name == "set-cookie" || name.starts_with("access-control-")
+        matches!(
+            name,
+            "set-cookie"
+                | "location"
+                | "openai-organization"
+                | "openai-project"
+                | "anthropic-organization-id"
+        ) || name.starts_with("access-control-")
     })
 }
 
@@ -136,6 +147,8 @@ mod tests {
             "cookie",
             "host",
             "content-length",
+            "content-type",
+            "content-encoding",
             "accept-encoding",
             "origin",
             "referer",
@@ -161,7 +174,6 @@ mod tests {
     #[test]
     fn other_request_headers_pass() {
         let client = [
-            ("content-type", "application/json"),
             ("user-agent", "codex"),
             ("anthropic-beta", "a"),
             ("anthropic-beta", "b"),
@@ -232,6 +244,10 @@ mod tests {
         ];
         let dropped = [
             ("set-cookie", "a=b"),
+            ("location", "http://10.0.0.7/v1"),
+            ("openai-organization", "o"),
+            ("openai-project", "p"),
+            ("anthropic-organization-id", "o"),
             ("access-control-allow-origin", "*"),
             ("access-control-expose-headers", "x"),
             ("connection", "keep-alive"),

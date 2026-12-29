@@ -1,0 +1,359 @@
+//! A pool of endpoints, its models and who may use them.
+
+use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
+
+use gatekeeper::{
+    audit::Actor,
+    catalog::{Api, AuthStyle, Kind},
+    config::Config,
+    prices::Prices,
+    ssh::Timing,
+    store::{
+        audit::Stream,
+        models::{self, ModelUpdate, ServedBy},
+        policies,
+        prices::{self, PriceRow},
+        providers::{self, ApiKeyUpdate, EndpointUpdate},
+    },
+};
+use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
+use http::Method;
+use jiff::Timestamp;
+use reqwest::RequestBuilder;
+use serde_json::Value;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use super::{
+    Client, Server, until,
+    upstream::{Gate, Reply, Upstream, gate},
+};
+
+/// The head of an event stream.
+pub const STREAM: &[(&str, &str)] = &[("content-type", "text/event-stream")];
+
+pub struct Gateway {
+    pub server: Server,
+    pub provider: i64,
+}
+
+impl Gateway {
+    pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    pub async fn start_with(change: impl FnOnce(&mut Config)) -> Self {
+        let server = Server::start_with(Timing::default(), change).await;
+        let provider =
+            server.write(|t| providers::create(t, Timestamp::now(), Actor::default(), "pool"));
+        let provider = provider.await;
+        Self { server, provider }
+    }
+
+    pub async fn stop(self) {
+        self.server.stop().await;
+    }
+
+    /// Call it after a write that changes what requests may do.
+    pub async fn reload(&self) {
+        self.server.state().reload().await.expect("reloads");
+    }
+
+    /// An endpoint that speaks every API and wants the key `sk-own`.
+    pub async fn endpoint(
+        &self,
+        name: &'static str,
+        address: SocketAddr,
+        change: impl FnOnce(&mut EndpointUpdate<'_>) + Send + 'static,
+    ) -> i64 {
+        let (provider, cipher) = (self.provider, Arc::clone(&self.server.state().cipher));
+        let id = self.server.write(move |t| {
+            let base_url = format!("http://{address}/v1");
+            let api_key = ApiKeyUpdate::Set {
+                api_key: "sk-own",
+                cipher: &cipher,
+            };
+            let mut endpoint = endpoint_update(name, &base_url, api_key);
+            change(&mut endpoint);
+            providers::create_endpoint(t, Timestamp::now(), Actor::default(), provider, &endpoint)
+        });
+        id.await
+    }
+
+    /// Takes one endpoint out of use.
+    pub async fn disable(&self, name: &'static str, address: SocketAddr, id: i64) {
+        self.server
+            .write(move |t| {
+                let base_url = format!("http://{address}/v1");
+                let mut update = endpoint_update(name, &base_url, ApiKeyUpdate::Keep);
+                update.enabled = false;
+                providers::update_endpoint(t, Timestamp::now(), Actor::default(), id, &update)
+            })
+            .await;
+        self.reload().await;
+    }
+
+    /// A published model called `up/<name>` upstream, for 1 USD per million tokens of input,
+    /// 0.1 of cache read, 2 of cache write and 10 of output.
+    pub async fn model(&self, name: &'static str, endpoints: &[i64]) -> i64 {
+        let (provider, endpoints) = (self.provider, endpoints.to_vec());
+        let served_by = {
+            let served_by = |&endpoint_id| ServedBy {
+                endpoint_id,
+                upstream_name: format!("up/{name}"),
+            };
+            endpoints.iter().map(served_by).collect()
+        };
+        let model = self.server.write(move |t| {
+            let model = ModelUpdate {
+                public_name: name.to_owned(),
+                display_name: format!("{name} (shown)"),
+                description: format!("About {name}."),
+                published: true,
+                endpoints: served_by,
+            };
+            models::create(t, Timestamp::now(), Actor::default(), provider, &model)
+        });
+        let model = model.await;
+        for endpoint in endpoints {
+            self.set_output_price(model, endpoint, 10_000_000).await;
+        }
+        model
+    }
+
+    pub async fn set_output_price(&self, model_id: i64, endpoint_id: i64, output: i64) {
+        let prices = Prices {
+            input: Some(1_000_000),
+            cache_read: Some(100_000),
+            cache_write: Some(2_000_000),
+            output: Some(output),
+        };
+        let row = PriceRow {
+            model_id,
+            endpoint_id,
+            prices,
+        };
+        self.server
+            .write(move |t| prices::put(t, Timestamp::now(), Actor::default(), &[row]))
+            .await;
+        self.reload().await;
+    }
+
+    /// Adds a policy with links between blocks named by their position.
+    pub async fn policy(
+        &self,
+        blocks: Vec<(Target, BlockSettings)>,
+        links: &[(usize, usize)],
+    ) -> Uuid {
+        let blocks: Vec<Block> = blocks
+            .into_iter()
+            .map(|(target, settings)| Block {
+                id: Uuid::new_v4(),
+                target,
+                settings,
+                x: 0.0,
+                y: 0.0,
+            })
+            .collect();
+        let link = |&(from, to): &(usize, usize)| Edge {
+            from: blocks[from].id,
+            to: blocks[to].id,
+        };
+        let policy = Policy {
+            id: Uuid::nil(),
+            name: Uuid::new_v4().to_string(),
+            timezone: "UTC".to_owned(),
+            enabled: true,
+            sort: 0,
+            version: 0,
+            edges: links.iter().map(link).collect(),
+            blocks,
+        };
+        let id = self
+            .server
+            .write(move |t| policies::create(t, Timestamp::now(), Actor::default(), policy))
+            .await;
+        self.reload().await;
+        id
+    }
+
+    /// The provider with all its models.
+    pub fn pool(&self) -> (Target, BlockSettings) {
+        let provider_id = self.provider;
+        let settings = BlockSettings {
+            all_models: true,
+            ..BlockSettings::default()
+        };
+        (Target::Provider { provider_id }, settings)
+    }
+
+    /// Connects a user who may use every model within `settings`.
+    pub async fn user(&self, name: &str, settings: BlockSettings) -> Client {
+        let user_id = self.server.user(name).await;
+        let user = (Target::User { user_id }, settings);
+        self.policy(vec![user, self.pool()], &[(0, 1)]).await;
+        self.server.connect(name, false).await
+    }
+
+    /// The usage records, once there are `count`. They are stored in the order of the requests' ends.
+    pub async fn usage(&self, count: usize) -> Vec<Value> {
+        until("a usage record", async || {
+            let lines = self
+                .server
+                .write(|t| Ok(Stream::Usage.lines_after(t, 0)?.map(|chunk| chunk.lines)));
+            let lines = lines.await.unwrap_or_default();
+            let lines = lines.split(|&byte| byte == b'\n').filter(|l| !l.is_empty());
+            let rows: Vec<Value> = lines
+                .map(|line| serde_json::from_slice(line).expect("JSON"))
+                .collect();
+            (rows.len() >= count).then_some(rows)
+        })
+        .await
+    }
+
+    /// The last of exactly `count` usage records, as [`row`] shows it.
+    pub async fn last_usage(&self, count: usize) -> String {
+        let rows = self.usage(count).await;
+        assert_eq!(rows.len(), count, "{rows:?}");
+        row(&rows[count - 1])
+    }
+
+    /// Requests running at the endpoint, and those that count for the user.
+    pub fn running(&self, endpoint: i64, user: i64) -> (u32, usize) {
+        let state = self.server.state();
+        let live = state.live.load();
+        let access = live
+            .policy
+            .describe(&state.counters, user, Timestamp::now());
+        let paths = access.iter().flat_map(|model| &model.paths);
+        let used = paths.filter_map(|path| path.concurrency).map(|c| c.used);
+        (state.balancer.load(endpoint).running, used.sum())
+    }
+
+    pub async fn waiting(&self, count: usize) {
+        let balancer = &self.server.state().balancer;
+        until("a waiting request", async || {
+            (balancer.waiting(self.provider) == count).then_some(())
+        })
+        .await;
+    }
+}
+
+/// `<api> <status> <error> <input>/<cache read>/<cache write>/<output> <nano-USD>`, with `~`
+/// in front of estimated tokens.
+pub fn row(row: &Value) -> String {
+    let estimated = if row["estimated"] == true { "~" } else { "" };
+    format!(
+        "{} {} {} {estimated}{}/{}/{}/{} {}",
+        row["api"].as_str().expect("text"),
+        row["status"],
+        row["error_code"].as_str().unwrap_or("-"),
+        row["tok_in"],
+        row["tok_cache_read"],
+        row["tok_cache_write"],
+        row["tok_out"],
+        row["cost_nusd"]
+    )
+}
+
+pub fn settings(change: impl FnOnce(&mut BlockSettings)) -> BlockSettings {
+    let mut settings = BlockSettings::default();
+    change(&mut settings);
+    settings
+}
+
+/// A chat request; `fields` start with a comma.
+pub fn chat(client: &Client, model: &str, fields: &str) -> RequestBuilder {
+    client
+        .request(Method::POST, "/v1/chat/completions")
+        .body(format!(r#"{{"model":"{model}"{fields}}}"#))
+}
+
+/// The status and the whole body.
+pub async fn text(request: RequestBuilder) -> (u16, String) {
+    let answer = request.send().await.expect("an answer");
+    let status = answer.status().as_u16();
+    (status, answer.text().await.expect("a complete body"))
+}
+
+pub const OK: &str = r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+
+pub fn ok() -> Reply {
+    Reply::default().head(200, &[]).send(OK)
+}
+
+pub fn status(status: u16) -> Reply {
+    Reply::default().head(status, &[])
+}
+
+pub fn max(limit: u32) -> Limit {
+    Limit::Max(limit.try_into().expect("above 0"))
+}
+
+/// Sends it in the background.
+pub fn spawn(request: RequestBuilder) -> JoinHandle<(u16, String)> {
+    tokio::spawn(text(request))
+}
+
+pub async fn running(upstream: &Upstream, count: usize) {
+    until("the endpoint", async || {
+        (upstream.running() == count).then_some(())
+    })
+    .await;
+}
+
+/// An endpoint with one slot, which `alice` holds until the gate opens.
+pub struct Busy {
+    pub gateway: Gateway,
+    pub upstream: Upstream,
+    pub endpoint: i64,
+    pub alice: Client,
+    pub gate: Gate,
+    pub holder: JoinHandle<(u16, String)>,
+}
+
+impl Busy {
+    pub async fn start() -> Self {
+        let gateway = Gateway::start().await;
+        let upstream = Upstream::start().await;
+        let endpoint = gateway.endpoint("gpu", upstream.address, one_slot).await;
+        gateway.model("m", &[endpoint]).await;
+        let alice = gateway.user("alice", BlockSettings::default()).await;
+        let gate = gate();
+        upstream.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
+        let holder = spawn(chat(&alice, "m", r#","who":"alice""#));
+        running(&upstream, 1).await;
+        Self {
+            gateway,
+            upstream,
+            endpoint,
+            alice,
+            gate,
+            holder,
+        }
+    }
+}
+
+fn endpoint_update<'a>(
+    name: &'a str,
+    base_url: &'a str,
+    api_key: ApiKeyUpdate<'a>,
+) -> EndpointUpdate<'a> {
+    EndpointUpdate {
+        name,
+        kind: Kind::Vllm,
+        base_url,
+        api_key,
+        auth_style: AuthStyle::Bearer,
+        apis: Api::ALL.into_iter().collect(),
+        priority: 0,
+        weight: NonZeroU32::MIN,
+        max_running: None,
+        enabled: true,
+    }
+}
+
+/// For [`Gateway::endpoint`].
+pub fn one_slot(endpoint: &mut EndpointUpdate<'_>) {
+    endpoint.max_running = Some(NonZeroU32::MIN);
+}

@@ -1,0 +1,193 @@
+//! Records of finished requests.
+
+use std::{sync::Arc, time::Duration};
+
+use http::HeaderValue;
+use jiff::Timestamp;
+use rusqlite::{Statement, Transaction, named_params};
+
+use crate::{
+    audit,
+    catalog::{Endpoint, Model},
+    prices::Usage,
+    ssh::Identity,
+};
+
+/// The `api` of a call that only counts tokens. Usage reports leave these out.
+pub const COUNT_TOKENS: &str = "count_tokens";
+
+const INSERT: &str = "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
+    provider_name, endpoint_id, endpoint_name, api, status, error_code, queued_ms, duration_ms, \
+    ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, \
+    user_agent, bytes_in, bytes_out) \
+    VALUES (:ts, :user_id, :username, :key_id, :model_id, :model_name, :provider_name, \
+    :endpoint_id, :endpoint_name, :api, :status, :error_code, :queued_ms, :duration_ms, :ttfb_ms, \
+    :tok_in, :tok_cache_read, :tok_cache_write, :tok_out, :cost_nusd, :estimated, :conn_id, :ip, \
+    :user_agent, :bytes_in, :bytes_out)";
+
+/// A request that was let through, at its end.
+pub struct Completion {
+    /// When it was let through.
+    pub ts: Timestamp,
+    pub identity: Identity,
+    pub model: Arc<Model>,
+    /// The one that was asked last, if any.
+    pub endpoint: Option<Arc<Endpoint>>,
+    pub api: &'static str,
+    /// What the client got; 499 if it left before the end.
+    pub status: u16,
+    pub error_code: Option<&'static str>,
+    /// Waiting for a free endpoint; part of the other two times.
+    pub queued: Duration,
+    pub duration: Duration,
+    /// Until the first byte of the answer's body.
+    pub ttfb: Option<Duration>,
+    pub usage: Usage,
+    pub cost_nusd: i64,
+    pub estimated: bool,
+    pub user_agent: Option<HeaderValue>,
+    /// Of the bodies.
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+pub fn insert(transaction: &Transaction<'_>, completions: &[Completion]) -> rusqlite::Result<()> {
+    let mut statement = transaction.prepare_cached(INSERT)?;
+    for completion in completions {
+        insert_one(&mut statement, completion)?;
+    }
+    Ok(())
+}
+
+fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlite::Result<()> {
+    let Completion {
+        identity,
+        model,
+        endpoint,
+        usage,
+        ..
+    } = completion;
+    let endpoint = endpoint.as_deref();
+    let user_agent = completion.user_agent.as_ref();
+    let user_agent =
+        user_agent.map(|value| audit::clean(&String::from_utf8_lossy(value.as_bytes())));
+    statement.execute(named_params! {
+        ":ts": completion.ts.as_millisecond(),
+        ":user_id": identity.user_id,
+        ":username": identity.username,
+        ":key_id": identity.key_id,
+        ":model_id": model.id,
+        ":model_name": model.public_name,
+        ":provider_name": model.provider,
+        ":endpoint_id": endpoint.map(|endpoint| endpoint.id),
+        ":endpoint_name": endpoint.map(|endpoint| &endpoint.name),
+        ":api": completion.api,
+        ":status": completion.status,
+        ":error_code": completion.error_code,
+        ":queued_ms": millis(completion.queued),
+        ":duration_ms": millis(completion.duration),
+        ":ttfb_ms": completion.ttfb.map(millis),
+        ":tok_in": saturated(usage.input_uncached),
+        ":tok_cache_read": saturated(usage.cache_read),
+        ":tok_cache_write": saturated(usage.cache_write),
+        ":tok_out": saturated(usage.output),
+        ":cost_nusd": completion.cost_nusd,
+        ":estimated": completion.estimated,
+        ":conn_id": saturated(identity.conn_id),
+        ":ip": identity.ip.to_string(),
+        ":user_agent": user_agent,
+        ":bytes_in": saturated(completion.bytes_in),
+        ":bytes_out": saturated(completion.bytes_out),
+    })?;
+    Ok(())
+}
+
+/// Token counts are whatever the upstream says, and SQLite has no unsigned numbers.
+fn saturated(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use crate::store::testing::NOW;
+
+    /// A chat request of bob that no endpoint was asked for.
+    pub fn completion() -> Completion {
+        Completion {
+            ts: NOW,
+            identity: Identity {
+                user_id: 1,
+                username: "bob".into(),
+                key_id: 2,
+                key_fingerprint: "SHA512:x".into(),
+                is_admin_key: false,
+                conn_id: 3,
+                ip: [192, 0, 2, 1].into(),
+            },
+            model: Arc::new(Model {
+                id: 4,
+                provider_id: 5,
+                public_name: "m".into(),
+                display_name: "".into(),
+                description: "".into(),
+                provider: "p".into(),
+                routes: Vec::new(),
+            }),
+            endpoint: None,
+            api: "chat",
+            status: 200,
+            error_code: None,
+            queued: Duration::ZERO,
+            duration: Duration::ZERO,
+            ttfb: None,
+            usage: Usage::default(),
+            cost_nusd: 0,
+            estimated: false,
+            user_agent: None,
+            bytes_in: 6,
+            bytes_out: 7,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{
+        audit::Stream,
+        testing::{open, write},
+    };
+
+    #[tokio::test]
+    async fn values_from_outside_do_not_lose_or_disguise_the_record() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = open(&dir);
+        let user_agent = [b"a\xe2\x80\xae\xff".as_slice(), &[b'x'; 300]].concat();
+        let completion = Completion {
+            duration: Duration::MAX,
+            usage: Usage {
+                input_uncached: u64::MAX,
+                ..Usage::default()
+            },
+            cost_nusd: i64::MAX,
+            user_agent: Some(HeaderValue::from_bytes(&user_agent).expect("a valid value")),
+            ..testing::completion()
+        };
+        let line = write(&db, move |t| {
+            insert(t, &[completion])?;
+            Ok(Stream::Usage.lines_after(t, 0)?.expect("a record").lines)
+        });
+        let line = line.await.expect("stored");
+        let line: serde_json::Value = serde_json::from_slice(&line).expect("JSON");
+        for field in ["tok_in", "duration_ms", "cost_nusd"] {
+            assert_eq!(line[field], i64::MAX, "{field}");
+        }
+        let expected = format!("a\\u{{202e}}\u{fffd}{}", "x".repeat(197));
+        assert_eq!(line["user_agent"], expected);
+    }
+}

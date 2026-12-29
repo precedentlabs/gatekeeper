@@ -4,6 +4,7 @@ use jiff::{RoundMode, SignedDuration, Timestamp, Unit, ZonedDateTimeRound, tz::T
 use rusqlite::{Connection, ToSql};
 use serde::{Deserialize, Serialize};
 
+use super::usage::COUNT_TOKENS;
 use crate::error::ApiError;
 
 /// The most hours or days one report covers: over ten years by day, or half a year by hour.
@@ -131,7 +132,7 @@ pub fn read(
            CAST(total(tok_cache_read) AS INTEGER), CAST(total(tok_cache_write) AS INTEGER), \
            CAST(total(tok_out) AS INTEGER), CAST(total(cost_nusd) AS INTEGER), \
            CAST(total(queued_ms) AS INTEGER) \
-         FROM usage WHERE {whose}ts >= ?1 AND ts < ?2 AND api <> 'count_tokens' \
+         FROM usage WHERE {whose}ts >= ?1 AND ts < ?2 AND api <> '{COUNT_TOKENS}' \
          GROUP BY 1 ORDER BY 1"
     ))?;
     let mut buckets = Vec::new();

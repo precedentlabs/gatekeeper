@@ -47,6 +47,7 @@ pub struct Upstream {
 #[derive(Default)]
 struct Shared {
     script: Mutex<VecDeque<Reply>>,
+    lists: Mutex<VecDeque<Reply>>,
     seen: Mutex<Vec<Seen>>,
     running: AtomicUsize,
 }
@@ -85,10 +86,10 @@ impl Reply {
     }
 
     /// Sends the status and headers. Comes before any [`Reply::send`].
-    pub fn head(self, status: u16, headers: &[(&'static str, &'static str)]) -> Self {
+    pub fn head(self, status: u16, headers: &[(&'static str, &str)]) -> Self {
         let headers = headers.iter().map(|&(name, value)| {
             let name = HeaderName::from_static(name);
-            (name, HeaderValue::from_static(value))
+            (name, HeaderValue::from_str(value).expect("a valid value"))
         });
         let status = StatusCode::from_u16(status).expect("a valid status");
         self.then(Step::Head(status, headers.collect()))
@@ -126,7 +127,14 @@ impl Upstream {
         self.shared.script.lock().push_back(reply);
     }
 
-    /// The requests since the last call.
+    /// Adds the reply to the next request for the list of models. The server asks for it whenever it
+    /// likes, so such a request takes no other reply, and without one of its own it gets an empty
+    /// list and is not [seen](Self::take_seen).
+    pub fn script_list(&self, reply: Reply) {
+        self.shared.lists.lock().push_back(reply);
+    }
+
+    /// The requests since the last call, also those without a reply.
     pub fn take_seen(&self) -> Vec<Seen> {
         std::mem::take(&mut self.shared.seen.lock())
     }
@@ -176,15 +184,24 @@ async fn answer(
     let running = Running::new(shared);
     let (head, body) = request.into_parts();
     let body = body.collect().await.map_err(io::Error::other)?;
-    let reply = running.0.script.lock().pop_front();
-    let Reply(mut steps) =
-        reply.unwrap_or_else(|| panic!("no reply for {} {}", head.method, head.uri));
-    running.0.seen.lock().push(Seen {
-        method: head.method,
-        uri: head.uri,
-        headers: head.headers,
-        body: body.to_bytes(),
-    });
+    let is_list = head.method == Method::GET && head.uri.path().ends_with("/models");
+    let script = if is_list {
+        &running.0.lists
+    } else {
+        &running.0.script
+    };
+    let reply = script.lock().pop_front();
+    let missing = format!("no reply for {} {}", head.method, head.uri);
+    if reply.is_some() || !is_list {
+        running.0.seen.lock().push(Seen {
+            method: head.method,
+            uri: head.uri,
+            headers: head.headers,
+            body: body.to_bytes(),
+        });
+    }
+    let empty = is_list.then(|| Reply::default().head(200, &[]).send(r#"{"data":[]}"#));
+    let Reply(mut steps) = reply.or(empty).expect(&missing);
 
     let (status, headers) = loop {
         match steps.pop_front() {

@@ -1,4 +1,5 @@
-//! The real server, tunnels to it, and an [`upstream`] that follows a script. A typical test:
+//! The real server, tunnels to it, and an [`upstream`] that follows a script; [`gateway`] puts them
+//! together for requests to models. A typical test:
 //!
 //! ```ignore
 //! let server = Server::start().await;
@@ -9,6 +10,7 @@
 //! server.stop().await;
 //! ```
 
+pub mod gateway;
 pub mod upstream;
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
