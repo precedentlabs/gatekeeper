@@ -172,10 +172,11 @@ impl Db {
 }
 
 // gatekeeper: state
-pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
+pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Arc<Cipher>,
     pub host_fingerprint: Fingerprint,        // goes into every invite
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
-    pub proxy: ProxyState }
+    pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
+    pub proxy: ProxyState }                    // what only the proxy handlers need (S09)
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 
@@ -590,7 +591,7 @@ impl Audit {                                                                    
 }
 ```
 
-`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as `<model> at <endpoint>`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
 
 | Kind | `detail` |
 |---|---|
