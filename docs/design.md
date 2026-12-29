@@ -271,7 +271,8 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 
 - **Visual language**, as CSS variables in `ui/shared` with a dark and a light set: flat tonal layers and 1px hairlines, no shadows or gradients; system font stack, 13px body, nothing below 11px; 32px controls, 6px control and 10px card corners; one blue accent for selection, primary action and the main series; amber, red and green only for state; fixed colours for input, output, cache read and cache write; tabular figures, numeric columns right-aligned, units muted. Motion is state feedback only and stops under `prefers-reduced-motion`. No web fonts or external assets.
 - **User pages:** Overview (own requests, tokens, cost over time), Models (allowed models, limits, current use, QoS class), Connect (copy-ready snippets using the browser's own host and port), Keys (read-only).
-- **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored.
+- **Connect snippets.** Codex: `model_provider = "gatekeeper"` and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=gatekeeper`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored. The snippet texts are files in `ui/shared/snippets/` with a placeholder for the address; the web UI and the server (step 13) read the same ones.
+- **For AI agents:** at the top of Connect, the skill URL (`http://127.0.0.1:8080/gatekeeper/skill.md`, with the browser's own address) with a button that copies it in one click, below it the sentence "Read <URL> and set up GateKeeper in this tool." with its own copy button, and a link to view the text.
 - **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage, Settings.
 - **Settings page:** public address and retention (step 12). Public address: the effective value, whether it comes from the config file or from here, and "Use the config file's value". It is written into invites created from then on; the page says that existing invites and connections already set up keep the old address, which users change in their client. A change is audited with severity warning.
 - **Prices page:** one table over all published models and their endpoints, filter by provider and text (rows with unsaved edits stay listed whatever the filter), four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its reported cost is incomplete.
@@ -294,7 +295,8 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Main window:** list of connections with status dot and local URL; Connect, Disconnect, Copy URL, Open dashboard (system browser).
 - **Add connection:** paste an invite; server, user name and fingerprint are filled in. The user picks a passphrase (required for admin), local address and port.
 - **Edit connection:** name, server address, user name, key file, local address, port, connect on start, remember passphrase (OS keychain through `keyring`; hidden for admin connections). Binding to a non-loopback address needs confirmation: "Anyone who can reach this address can use your models."
-- **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
+- The skill URL (step 13) is one click away too: "Copy agent skill URL" on each connection card and in the tray menu.
+- **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Copy agent skill URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
 - Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
 - Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite`, `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url`, `open_dashboard`; event `tunnel-status`.
 - If the keychain is unavailable, ask for the passphrase on each connect.
@@ -392,12 +394,26 @@ cargo build -p gatekeeper-desktop
 | 12 | 5,000 refused logins from one IP in a minute | A handful of entries whose counts add up to 5,000, plus `login.burst` |
 | 12 | Server killed during export, restarted | The file holds every entry at least once |
 | 12 | Audit retention set from 365 to 30 days in the web UI, then the daily purge | Entries older than 30 days are gone, `audit verify` still passes, `admin.changed` (warning) and `audit.purged` exist |
+| 13 | `curl http://127.0.0.1:8080/gatekeeper/skill.md` as two users with different policies | Each gets exactly the own models and only the tools these can serve; a new policy shows on the next call |
 | 9 | Playwright: drag user, provider and model, link them, set 10 rpm, save, reload | Graph is unchanged and `/v1/models` for that user now lists the model |
 
 Manual checks:
 
 - **Real clients:** Codex and Claude Code through the tunnel, one multi-turn session each, against a real endpoint.
 - **Desktop, on Windows, macOS and Linux:** join by invite, connect, `curl http://127.0.0.1:8080/v1/models`, turn the network off for 20 s, confirm automatic reconnect, check the tray icon and start on login.
+
+### 13. Skill for AI agents
+
+`GET /gatekeeper/skill.md` on the tunnel returns a skill file (`text/markdown`, front matter with `name: gatekeeper` and a `description` that says when to use it), written for the calling user at the time of the call. A user tells the coding agent to read it, and the agent sets itself up; saved as `SKILL.md` in a skills folder it stays available.
+
+- **Address:** built from the `Host` of the request, which the guard has checked, so another local port or an SSH port forward gives the right text.
+- **Models:** a table of the models this user has a path to: name to send, provider, description, the APIs it speaks (those of its enabled endpoints), limits per minute and at once, and the opening times if there are any. Users without a model get a text saying so and whom to ask.
+- **Setup:** one section per tool whose API at least one of these models speaks: Codex (`responses`), Claude Code (`messages`), OpenAI-compatible tools and SDKs (`chat`), with a model name from the table filled in. The setup snippets are those of the Connect page.
+- **Rules for the agent:** show the change and ask before editing a configuration file, keep a copy and all other settings, never put a real API key there (the value is a dummy), do not change the address to anything outside this computer.
+- **Check:** `GET /v1/models`, then one short request; a table of the error codes a client can meet with what to do (wait `retry-after`, ask the admin, start the tunnel).
+- **What changes:** models and limits hold for the time of the call; the text says so and names its own address to read it again.
+- It contains no key, fingerprint, other user, policy name, upstream address or price. Names and descriptions come from admins and upstreams: they are written as table cells, with line breaks and Markdown control characters escaped, so none can add an instruction of its own block.
+- Rendered with plain string writing from one template file; no template engine.
 
 ## Assumptions & contingencies
 
