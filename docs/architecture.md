@@ -90,7 +90,7 @@ None. The pinned seams below take its place.
 | `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts; `network`, the source all per-IP limits count by (IPv6: per /64) |
 | `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
 | `seal.rs` | `master.key`, API-key encryption |
-| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,name,column}.rs` | SQL only, functions over `&Connection` |
+| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column}.rs` | SQL only, functions over `&Connection` |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `discovery.rs` | 5-minute model polling |
 | `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
@@ -105,7 +105,7 @@ None. The pinned seams below take its place.
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
-| `api.rs`, `api/{me,users,groups,providers,models,policies,usage}.rs` | Management routes and their JSON types |
+| `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings}.rs` | Management routes and their JSON types |
 | `web.rs`, `../build.rs` | Embedded UI; added only by the embed card |
 
 **`ui/`**
@@ -180,7 +180,7 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 
-pub fn routes() -> axum::Router<Arc<AppState>>;   // exposed by proxy, api and web
+pub fn routes() -> axum::Router<Arc<AppState>>;   // exposed by proxy, api and web; api takes the state for its admin layer
 ```
 
 The spec's `ArcSwap<Compiled>` becomes one swap holding policy and catalog. A model change then cannot be half visible. The `reload` lock keeps an older read from overwriting a newer one.
