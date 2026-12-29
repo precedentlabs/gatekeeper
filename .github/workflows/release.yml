@@ -1,0 +1,357 @@
+# The release of design step 14. A pushed tag `v*` builds every file and publishes it; a run started
+# by hand builds the same files and publishes nothing. docs/releasing.md has the maintainer's side and
+# the secrets that sign the desktop app.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history: a tag must be on `main`.
+          fetch-depth: 0
+      # A tag that cannot be released fails here, before anything is built.
+      - id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "gatekeeper") | .version')
+          fail() { echo "::error::$1"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || fail "the tag is not v$version, the version in Cargo.toml"
+            git merge-base --is-ancestor HEAD origin/main || fail "the tag is not on main"
+            grep -qF "## [$version]" CHANGELOG.md || fail "CHANGELOG.md has no notes for $version"
+            [ -f THIRD-PARTY-LICENSES.md ] || fail "THIRD-PARTY-LICENSES.md is missing"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  ci:
+    needs: check
+    # actionlint does not know the `$/` form yet.
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+
+  # Compiles everything and sees no secret. No restored caches: what is attested comes from this run.
+  build:
+    needs: [check, ci]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds in Ubuntu 22.04, so the files run with glibc 2.35 or newer.
+          - runner: ubuntu-latest
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage deb rpm
+          - runner: ubuntu-24.04-arm
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+            target: aarch64-unknown-linux-gnu
+            bundles: ""
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - runner: macos-26-intel
+            target: x86_64-apple-darwin
+            bundles: dmg
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: bash .github/ubuntu-container.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # A runner's stable can be behind, and `channel = "stable"` does not update it.
+      - run: rustup update stable --no-self-update
+      # The server embeds the web UI.
+      - run: npm ci --ignore-scripts --prefix ui && npm run build --prefix ui
+
+      - name: Server and CLI
+        env:
+          # The Visual C++ runtime is linked in: Windows does not come with it.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --locked --release -p gatekeeper
+      - name: Archive
+        run: |
+          # THIRD-PARTY-LICENSES.md may be missing in a run by hand, never for a tag (job `check`).
+          mkdir -p target/notices
+          cp LICENSE.md COMMERCIAL.md target/notices/
+          if [ -f THIRD-PARTY-LICENSES.md ]; then cp THIRD-PARTY-LICENSES.md target/notices/; fi
+
+          name=gatekeeper-$VERSION-$TARGET
+          binary=target/release/gatekeeper
+          if [ "$RUNNER_OS" = Windows ]; then binary+=.exe; fi
+          mkdir -p "target/stage/$name" target/release-files
+          cp "$binary" target/notices/* "target/stage/$name/"
+          cd target/stage
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -bso0 "../release-files/$name.zip" "$name"
+          else
+            tar -czf "../release-files/$name.tar.gz" "$name"
+          fi
+      - name: Smoke test
+        run: |
+          binary=$PWD/target/stage/gatekeeper-$VERSION-$TARGET/gatekeeper
+          reported=$("$binary" --version)
+          echo "$reported"
+          [ "$reported" = "gatekeeper $VERSION" ]
+          mkdir target/smoke
+          cd target/smoke
+          # The invites it prints are credentials, even of a server that is thrown away.
+          "$binary" init --public-address gate.example:2222 --admin admin > /dev/null
+          if [ "$RUNNER_OS" = Linux ]; then
+            [[ $(ldd --version) == *2.35* ]] || { echo "::error::built with another glibc than 2.35"; exit 1; }
+          fi
+
+      - name: Desktop app
+        if: matrix.bundles != ''
+        run: npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle --ci -- --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-${{ matrix.target }}
+          path: target/release-files/
+          if-no-files-found: error
+          compression-level: 0
+      # What job `package` turns into installers.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.bundles != ''
+        with:
+          name: app-${{ matrix.target }}
+          path: |
+            target/release/gatekeeper-desktop
+            target/release/gatekeeper-desktop.exe
+            target/notices/
+          if-no-files-found: error
+
+  # The Linux files on a newer system than the one they were built in.
+  smoke:
+    needs: [check, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files-${{ matrix.target }}
+      - env:
+          NAME: gatekeeper-${{ needs.check.outputs.version }}-${{ matrix.target }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          tar -xzf "$NAME.tar.gz"
+          [ "$("./$NAME/gatekeeper" --version)" = "gatekeeper $VERSION" ]
+
+  # The installers, on a fresh runner: nothing is compiled here and only the Tauri CLI runs, so the
+  # signing secrets meet no build script. A run by hand gets none of them and signs nothing.
+  package:
+    needs: build
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage deb rpm
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - runner: macos-26-intel
+            target: x86_64-apple-darwin
+            bundles: dmg
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    env:
+      BUNDLES: ${{ matrix.bundles }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: bash .github/ubuntu-container.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --prefix ui
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-${{ matrix.target }}
+          path: target
+      # The project's own build of the signer Tauri's documentation names, checked byte for byte.
+      - name: Windows signing tool
+        if: runner.os == 'Windows'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfLO https://github.com/levminer/artifact-signing-cli/releases/download/0.12.0/artifact-signing-cli.exe
+          echo 'dd6fa95a0367cbd32ea520037c3df72d1ed8f523a5b07883b0c2a4034e918a53  artifact-signing-cli.exe' | sha256sum --check
+      - name: Installers
+        env:
+          APPLE_CERTIFICATE: ${{ github.event_name == 'push' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name == 'push' && runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ github.event_name == 'push' && runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_P8: ${{ github.event_name == 'push' && runner.os == 'macOS' && secrets.APPLE_API_KEY_P8 || '' }}
+          AZURE_CLIENT_ID: ${{ github.event_name == 'push' && runner.os == 'Windows' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ github.event_name == 'push' && runner.os == 'Windows' && secrets.AZURE_CLIENT_SECRET || '' }}
+          AZURE_TENANT_ID: ${{ github.event_name == 'push' && runner.os == 'Windows' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          # An artifact keeps no file modes.
+          chmod +x target/release/gatekeeper-desktop*
+          signing=()
+          if [ "$RUNNER_OS" = macOS ]; then
+            if [ -z "$APPLE_CERTIFICATE" ]; then
+              # Tauri takes an empty variable for a certificate. An ad-hoc signature, without which
+              # Apple silicon calls a downloaded app damaged.
+              unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_ISSUER APPLE_API_KEY
+              export APPLE_SIGNING_IDENTITY=-
+            elif [ -z "$APPLE_API_KEY" ]; then
+              unset APPLE_API_ISSUER APPLE_API_KEY
+            else
+              export APPLE_API_KEY_PATH=$RUNNER_TEMP/notarisation.p8
+              printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH"
+            fi
+          elif [ -n "$AZURE_CLIENT_ID" ]; then
+            jq -n --arg tool "$RUNNER_TEMP/artifact-signing-cli.exe" --arg endpoint "$AZURE_SIGNING_ENDPOINT" \
+              '{bundle: {windows: {signCommand: {cmd: $tool, args: ["-e", $endpoint, "-d", "GateKeeper", "%1"]}}}}' \
+              > "$RUNNER_TEMP/signing.json"
+            signing=(--config "$RUNNER_TEMP/signing.json")
+          fi
+          npm run tauri --workspace @gatekeeper/desktop --prefix ui -- bundle --ci --bundles "${BUNDLES// /,}" \
+            --config src-tauri/tauri.release.conf.json "${signing[@]}"
+          mkdir -p target/release-files
+          for kind in $BUNDLES; do
+            case $kind in
+              appimage) extension=AppImage ;;
+              nsis) extension=exe ;;
+              *) extension=$kind ;;
+            esac
+            cp target/release/bundle/"$kind"/*."$extension" target/release-files/
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-desktop-${{ matrix.target }}
+          path: target/release-files/
+          if-no-files-found: error
+          compression-level: 0
+
+  # Runs only when every platform succeeded.
+  release:
+    needs: [check, smoke, package]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+      id-token: write # signs the provenance
+      attestations: write # stores it
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          merge-multiple: true
+          path: release-files
+      - name: Checksums and notes
+        env:
+          SIGNED_WINDOWS: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' }}
+          NOTARISED_MACOS: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_API_KEY != '' }}
+        run: |
+          # No pipe: `tee` could create the file before the names are expanded.
+          (cd release-files && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+          windows='not code-signed'
+          if [ "$SIGNED_WINDOWS" = true ]; then windows='code-signed'; fi
+          macos='not notarised'
+          if [ "$NOTARISED_MACOS" = true ]; then macos='signed and notarised'; fi
+          {
+            awk -v heading="## [$VERSION]" 'index($0, heading) == 1 { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md
+            if [[ $VERSION == 0.* ]]; then
+              printf '\nBefore 1.0, a new minor version may change the configuration, the database or the tunnel protocol.\n'
+            fi
+            printf '\n## Signing\n\n'
+            printf 'In this release the server and CLI files are not code-signed, the Windows installer is %s and the macOS app is %s.\n' "$windows" "$macos"
+            cat .github/release-notes-footer.md
+          } | tee notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checksums-and-notes
+          path: |
+            release-files/SHA256SUMS
+            notes.md
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event_name == 'push'
+        with:
+          subject-checksums: release-files/SHA256SUMS
+      # A draft until every file is there. A second run replaces the draft and its files.
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            [ "$draft" = true ] || { echo "::error::$tag is published already"; exit 1; }
+            gh release delete "$tag" --yes
+          fi
+          kind=()
+          if [[ $VERSION == *-* ]]; then kind=(--prerelease); fi
+          gh release create "$tag" --draft --verify-tag --title "GateKeeper $VERSION" --notes-file notes.md "${kind[@]}" release-files/*
+          gh release edit "$tag" --draft=false
