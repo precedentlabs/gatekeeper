@@ -512,9 +512,9 @@ PATH: bolt-on
 
 ---
 
-# 7. Amendments: prices for reporting, QoS queue, no cost limits
+# 7. Amendments: prices, QoS queue
 
-GateKeeper reports cost and never limits it. There are no spend counters, no `spend` table and no budget error. Where this section differs from sections 1-6, this section applies.
+This section applies where it differs from sections 1-6. Monthly limits on cost and tokens, and one set of prices per model, came later: section 9.
 
 ## Prices
 
@@ -737,3 +737,389 @@ type TokenCheck = { outcome: 'accepted' | 'refused' | 'unknown' }
 | `PUT …/tokens/{provider_id}` with `TokenInput` | the `ProviderToken`; 404 for an unknown user or provider, a switch that is off, and for `/me` a provider without access |
 | `DELETE …/tokens/{provider_id}` | 204; 404 without a stored token |
 | `POST …/tokens/{provider_id}/check` | `TokenCheck`; 404 without a usable token |
+
+---
+
+# 9. Amendment: tenants, global providers, monthly limits
+
+Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where this section differs from sections 1-8, this section applies.
+
+**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's `gk_policy::Counters` under one lock. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): it is held for reading while the key is checked in `service.db` and the tenant's write runs, and for writing by every change in the service realm. No per-endpoint prices.
+
+## Data flow
+
+**Start.** 
+1. Open `service.db` and load the service's snapshot and assignments.
+2. Finish interrupted deletions.
+3. For each tenant: open the database, restore the counters, `reload`.
+4. Start the listener and the shared loops.
+
+**Login.**
+1. `login::parse(user)` gives `join`, `service/<name>` or `<slug>/<name>`.
+2. The realm is looked up in `Tenants`.
+3. `keys::owner` runs on that realm's database.
+4. `conns.register(max)`.
+5. The key row and the tenant's standing are read again.
+6. The connection serves that realm's `router`.
+
+**A service admin in a tenant.**
+1. `/gatekeeper/api/service/tenants/{slug}/admin/{*path}` on the service router.
+2. Look up the tenant; the first visit of this connection writes `admin.opened` to the tenant's log.
+3. Build a **new** request (method, headers, body, `Identity`) for `/gatekeeper/api/admin/{path}` and `oneshot` the tenant's router.
+4. A new request is required. axum appends outer path parameters to inner ones, which would break `Ids<i64>`. An outer `nest` would also change the audited path.
+
+**A change.** Gate, check the key, change, commit, cut, `reload`, answer. A change in the service realm then reloads the service snapshot, refreshes the global balancer, swaps, and reloads the tenants (8 at once).
+
+**A request to a global model.**
+1. `find_model` on the tenant's snapshot.
+2. 503 if the ledger is not writable.
+3. `admit(.., Some(&assigned))`: policy and assignment in one step.
+4. `shared.balancer.acquire`.
+5. Send with the unrestricted client.
+6. `Meter::drop`: charge the counters, `ledger.add`, queue the usage row. The slot is freed after that, so the next waiting request sees the charge.
+
+**Join.** Preview on one join-only connection, join on a second one. Such a connection lives 20 s, too short for typing a name.
+
+## State and realms
+
+```rust
+// realm.rs
+#[derive(Clone, Copy, PartialEq, Eq, Hash)] pub enum Realm { Service, Tenant(i64) }
+
+// state.rs
+pub struct Shared {
+    pub config: Config, pub host_fingerprint: Fingerprint, pub zone: TimeZone,
+    pub public_address: ArcSwap<PublicAddress>,       // service setting, else the config's
+    pub upstream: Upstreams,                          // section "Public addresses"
+    pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
+    pub user_lists_at_once: Arc<Semaphore>,           // 32 in all; per tenant 16 as today
+    pub service_db: Arc<Db>,
+    pub rights: tokio::sync::RwLock<()>,              // the gate, see Shape
+    pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
+    pub ledger: Ledger, pub conn_ids: Arc<AtomicU64>,
+}
+pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
+                     pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
+pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
+    /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm */
+    tenants: Weak<Tenants> }                          // set only for the service: whom its reload reloads
+pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<Timestamp>,
+    pub max_users: Option<NonZeroU32>, pub max_connections: Option<NonZeroU32>,
+    pub max_providers: Option<NonZeroU32>, pub public_only: bool, pub warn_percent: u8 }
+
+// tenants.rs
+pub struct Served { pub state: Arc<AppState>, pub router: Router }
+pub struct Tenants { pub service: Served, /* ArcSwap<HashMap<Arc<str>, Arc<Served>>>, change lock, TaskTracker, stop */ }
+impl Tenants { pub fn new(service: Served, tenants: impl IntoIterator<Item = Served>) -> Arc<Self>;
+    pub fn get(&self, slug: &str) -> Option<Arc<Served>>; pub fn realms(&self) -> Vec<Arc<AppState>>; }
+
+// ssh/identity.rs: Identity gains `realm: Realm`; for a service admin `username` is "service/<name>"
+// Actor::from(&Identity): user_id is None for a service admin, in every log
+// conns.rs: one `Conns` per realm, all with Shared.conn_ids
+pub fn register(self: &Arc<Self>, who: Holder, max: Option<NonZeroU32>) -> Result<ConnGuard, Full>; // Full::{Key, Tenant}
+pub struct Holder { pub user_id: i64, pub key_id: i64, pub ends_at: Option<Timestamp> }
+pub fn close_all(&self);  pub fn close_ended(&self, now: Timestamp);  pub fn first_visit(&self, conn_id: u64, tenant: i64) -> bool;
+
+// seal.rs: associated data = b"service" or b"tenant" ++ id (big-endian i64), then today's bytes
+impl MasterKey { pub fn load(path: &Path) -> anyhow::Result<Self>; pub fn cipher(&self, realm: Realm) -> Cipher; }
+// server
+pub struct FirstTenant<'a> { pub slug: &'a str, pub name: &'a str }
+pub fn create(config: &Config, first: &FirstTenant<'_>) -> anyhow::Result<()>;
+impl Running { pub fn tenants(&self) -> &Arc<Tenants>; }
+```
+
+- **Own-connection check in `run_and_cut`** must also compare realms. Otherwise service admin 1 disabling tenant user 1 closes their own connection.
+- **`Right::check`** takes `&Connection`.
+
+## Policy engine
+
+```rust
+pub struct Monthly<T> { pub budget: T, pub tokens_in: T, pub tokens_out: T }  // one container for all three
+pub type Spent = Monthly<u64>;                          // nano-USD, tokens, tokens
+pub enum MonthlyKind { Budget, TokensIn, TokensOut }    // "budget" | "tokens_in" | "tokens_out"
+pub enum Limit<N = NonZeroU32> { Unlimited, Max(N) }
+// BlockSettings gains, required in JSON: budget (micro-USD), tokens_in, tokens_out: Option<Limit<NonZeroU64>>; compile turns the budget into nano-USD
+pub struct Month { pub year: i16, pub month: i8 }       // text "2027-01"
+pub struct Assigned { pub provider: i64, pub rpm: Option<NonZeroU32>, pub concurrency: Option<NonZeroU32>,
+                      pub monthly: Monthly<Option<NonZeroU64>>, pub zone: TimeZone, pub warn_percent: u8 }
+pub enum Counted { Block { block: Uuid, scope: Scope }, Assigned { provider: i64 } }   // the key
+pub enum Scope { User(i64), Group(i64) }
+
+pub fn admit(&self, c: &Counters, user: i64, model: i64, assigned: Option<&Assigned>, now: Timestamp) -> Result<Permit, Denial>;
+impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;   // no allocation when nothing is crossed
+              pub fn charges(&self) -> [Option<(Counted, Month)>; 3]; }               // what tenant.db stores
+pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64 }
+impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
+Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool }
+// PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, resets: ZonedDateTime }>
+```
+
+- **Take, under the tenant's one lock:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
+- **Month:** a request counts in the month it was admitted. The entry keeps label and end; a zone change with the same label keeps the sum; a clock set back never resets it.
+- **An assignment is always counted**, also without a limit, so a budget set later covers the whole month. Its key is the service's provider id, so withdrawing and assigning again resets nothing.
+
+## Balancer
+
+```rust
+pub struct Want<'a> { pub tenant: i64, pub class: Qos, /* rest as today */ }
+// queue key: model.pool(); pin key gains tenant
+queues: HashMap<i64, Queue>   // by provider
+struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize }
+```
+
+- `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
+- **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans from the start on each release, so 200 × 256 waiters would mean a long scan under the lock.
+- **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as QoS does today.
+
+## Catalog and proxy
+
+```rust
+pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
+pub struct Model { /* as today */ pub prices: Prices, pub routes: Arc<[Route]>, pub global: Option<Global> }
+pub struct Global { pub provider_id: i64, pub model_id: i64, pub assignment: Arc<Assignment> }   // service ids
+impl Model { pub fn pool(&self) -> i64; }                       // provider id at the owner
+pub struct EndpointKey { pub global: bool, pub id: i64 }        // in proxy::responses::Owner
+```
+
+- **`EndpointKey` is a security fix.** `relay` accepts a stored response when the endpoint *id* matches. Own endpoint 3 and service endpoint 3 would match, and a tenant admin's own endpoint can return any response id, including another tenant's.
+- **`to_client`** must drop `*ratelimit*` headers for global models. They show the shared account's use.
+
+## Public addresses
+
+```rust
+// public_address.rs
+pub fn is_public(ip: IpAddr) -> bool;
+pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
+pub struct NotPublic;   // the error, found again in the source chain by Test
+// state.rs
+pub struct Upstreams { any: reqwest::Client, public: reqwest::Client }
+impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<&reqwest::Client, NotPublic>; }
+```
+
+Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.
+
+- So `client()` checks `Url::host()` for a literal, and the resolver filters names. Both request sites go through it: `proxy/upstream.rs` and `discovery.rs`.
+- **Reuse after the switch:** two clients have two pools. The public one never opened a private connection, so nothing needs flushing. Running requests finish.
+- **IPv4 refused:** 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/3, and 168.63.129.16 (Azure's host service).
+- **IPv6:** only 2000::/3, without 2001::/23, 2001:db8::/32, 2002::/16 (6to4) and 3fff::/20. IPv4-mapped and 64:ff9b::/96 are judged by the IPv4 address inside; 64:ff9b:1::/48 is refused.
+
+## SQL
+
+`schema/base.sql` = today's two files merged with these changes. Both databases start with it. In `service.db` the group, policy, token and usage tables stay empty.
+
+```sql
+user:      + ends_at INTEGER                      -- NULL = no end
+provider:  + service_id INTEGER UNIQUE            -- NULL = own;  name no longer UNIQUE
+model:     + service_id INTEGER UNIQUE, + price_in, price_cache_read, price_cache_write, price_out;  public_name no longer UNIQUE
+model_endpoint: - the four prices
+usage:     + global INTEGER NOT NULL
+CREATE UNIQUE INDEX provider_name ON provider (name) WHERE service_id IS NULL;
+CREATE UNIQUE INDEX model_name ON model (public_name) WHERE service_id IS NULL;
+CREATE TABLE monthly_use (block_id TEXT NOT NULL, scope TEXT NOT NULL, scope_id INTEGER NOT NULL, month TEXT NOT NULL,
+  cost_nusd INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
+  PRIMARY KEY (block_id, scope, scope_id, month)) STRICT, WITHOUT ROWID;     -- no foreign key: saving a policy re-inserts its blocks
+CREATE TABLE seat_invite (id INTEGER PRIMARY KEY AUTOINCREMENT, code_hash BLOB NOT NULL UNIQUE, seats INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL, access_ends_at INTEGER, created_at INTEGER NOT NULL, created_by TEXT, closed_at INTEGER) STRICT;
+CREATE TABLE seat_invite_group (invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
+  group_id INTEGER NOT NULL REFERENCES grp (id) ON DELETE CASCADE, PRIMARY KEY (invite_id, group_id)) STRICT, WITHOUT ROWID;
+CREATE TABLE seat (id INTEGER PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
+  user_id INTEGER REFERENCES user (id) ON DELETE SET NULL, username TEXT NOT NULL, joined_at INTEGER NOT NULL) STRICT;
+```
+
+`schema/service.sql`, after the base:
+
+```sql
+CREATE TABLE tenant (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, name TEXT NOT NULL, company TEXT NOT NULL,
+  contact TEXT NOT NULL, email TEXT NOT NULL, note TEXT NOT NULL, created_at INTEGER NOT NULL, suspended INTEGER NOT NULL,
+  ends_at INTEGER, deleted_at INTEGER, max_users INTEGER, max_connections INTEGER, max_providers INTEGER,
+  public_only INTEGER NOT NULL) STRICT;                          -- a deleted row stays, contact fields emptied
+CREATE UNIQUE INDEX tenant_slug ON tenant (slug) WHERE deleted_at IS NULL;
+CREATE TABLE assignment (tenant_id INTEGER NOT NULL REFERENCES tenant (id), provider_id INTEGER NOT NULL REFERENCES provider (id) ON DELETE CASCADE,
+  all_models INTEGER NOT NULL, rpm INTEGER, concurrency INTEGER, budget INTEGER, tokens_in INTEGER, tokens_out INTEGER, -- NULL = unlimited
+  class TEXT NOT NULL, warn_percent INTEGER NOT NULL, PRIMARY KEY (tenant_id, provider_id)) STRICT, WITHOUT ROWID;
+CREATE TABLE assignment_model (tenant_id INTEGER NOT NULL, provider_id INTEGER NOT NULL, model_id INTEGER NOT NULL REFERENCES model (id) ON DELETE CASCADE,
+  PRIMARY KEY (tenant_id, model_id), FOREIGN KEY (tenant_id, provider_id) REFERENCES assignment ON DELETE CASCADE) STRICT, WITHOUT ROWID;
+CREATE TABLE ledger (tenant_id INTEGER NOT NULL, day TEXT NOT NULL, provider_id INTEGER NOT NULL, model_id INTEGER NOT NULL,
+  provider_name TEXT NOT NULL, model_name TEXT NOT NULL, requests INTEGER NOT NULL, estimated INTEGER NOT NULL, tok_in INTEGER NOT NULL,
+  tok_cache_read INTEGER NOT NULL, tok_cache_write INTEGER NOT NULL, tok_out INTEGER NOT NULL, cost_nusd INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, day, provider_id, model_id)) STRICT, WITHOUT ROWID;   -- day in the server's timezone
+```
+
+- `ON CONFLICT (name)` and `ON CONFLICT (public_name)` need the index's `WHERE service_id IS NULL`.
+- Mirrors must be excluded in `providers::{list,get,provider_name,set_token_options}`, `models::{list,get,catalog}`. Then every change to one is 404.
+
+## Routes and JSON
+
+| Connection | Routes under `/gatekeeper/api` |
+|---|---|
+| Service admin | `/me`, `/me/keys`; `/service/{users,providers,endpoints,models,prices,audit,settings}…` (today's modules); `/service/tenants`, `/service/tenants/{slug}/assignments`, `/service/invoices`, `/service/usage`; `/service/tenants/{slug}/admin/*` |
+| Tenant | Today's, plus `GET /me/budgets`, `GET /admin/assigned-providers`, `/admin/seat-invites`. `/service/*` answers 403 `service_admin_required` and is audited as `admin.denied` |
+
+```ts
+type Me = { role: 'user' | 'admin' | 'service'; user_id: number; username: string; display_name: string; key_id: number;
+            organization: { slug: string; name: string } | null }        // null: service admin; `is_admin_key` goes
+type User   // gains ends_at: number | null; UserCreate and UserUpdate require it
+type BlockSettings   // gains budget, tokens_in, tokens_out: Limit | null
+
+// GET, POST /service/tenants; PUT, DELETE /service/tenants/{slug}
+type TenantUpdate = { name: string; company: string; contact: string; email: string; note: string; suspended: boolean; ends_at: number | null;
+                      max_users: Limit; max_connections: Limit; max_providers: Limit; public_only: boolean }
+type TenantCreate = Omit<TenantUpdate, 'suspended'> & { slug: string }
+type Tenant = TenantUpdate & { id: number; slug: string; created_at: number; status: 'active' | 'suspended' | 'ended';
+                               users: number; connections: number; providers: number }
+
+// GET /service/tenants/{slug}/assignments; PUT, DELETE …/assignments/{provider_id}. budget is micro-USD
+type AssignmentInput = { models: 'all' | number[]; rpm: Limit; concurrency: Limit; budget: Limit; tokens_in: Limit; tokens_out: Limit;
+                         class: Qos; warn_percent: number }
+type Assignment = AssignmentInput & { tenant: string; provider_id: number; provider: string; monthly: MonthlyLimit[] }
+
+// GET /me/budgets. id is stable: "<block>:<user|group>:<id>:<kind>" or "assignment:<provider_id>:<kind>"
+// limit and used: micro-USD for `budget`, else tokens; the server decides `state` on nano-USD
+type MonthlyLimit = { id: string; source: 'policy' | 'assignment'; name: string; kind: 'budget' | 'tokens_in' | 'tokens_out'; shared: boolean;
+                      limit: number; used: number; month: string; resets_at: number; warn_percent: number; state: 'ok' | 'warning' | 'used_up' }
+
+// GET /admin/assigned-providers. Ids are the tenant's, as policies use them
+type AssignedProvider = { id: number; name: string; assigned: boolean; health: 'healthy' | 'unhealthy';
+  rpm: LimitUse | null; concurrency: LimitUse | null; monthly: MonthlyLimit[];
+  models: (PriceFields & { id: number; public_name: string; display_name: string; description: string; apis: Api[];
+                           assigned: boolean; hidden_by_own: boolean })[] }
+
+type PriceUpdate = PriceFields & { model_id: number }                   // PUT …/prices answers Model[]; GET …/prices and PriceListing go
+type ModelEndpoint = { endpoint_id: number; upstream_name: string }      // Model gains PriceFields and unpriced: boolean
+type EndpointTest   // gains not_public: boolean
+
+// GET, POST /admin/seat-invites; POST /admin/seat-invites/{id}/close
+type SeatInviteCreate = { seats: number; expires_at: number; access_ends_at: number | null; group_ids: number[] }   // answer: InviteCreated
+type SeatInvite = SeatInviteCreate & { id: number; used: number; created_at: number; created_by: string | null; closed_at: number | null;
+                                       joined: { username: string; joined_at: number; deleted: boolean }[] }
+
+// GET /service/invoices?month=2027-01 and /service/invoices.csv
+type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: string; model: string; requests: number; estimated: number;
+                    tok_in: number; tok_cache_read: number; tok_cache_write: number; tok_out: number; cost_nusd: number }
+// GET /service/usage?from&to&group_by=tenant|provider|model → UsageBucket[], by day, queued_ms 0
+// /service/settings: { public_address, audit_retention_days }; /admin/settings: { audit_retention_days, usage_retention_days, warn_percent }
+```
+
+- **An admin invite for a tenant** needs no new route: `/service/tenants/{slug}/admin/users`, then `/users/{id}/invites`.
+- **New errors:**
+  - 403 `monthly_limit_reached`, 403 `service_admin_required`
+  - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `prices_missing` (publishing a global model without all four)
+- **Ledger not writable:** existing 503 `no_endpoint_available`; the reason is only logged.
+- **New audit kinds:** `admin.opened`, `limit.warning`, `limit.used_up`.
+- **New reasons:**
+  - login: `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `access_ended`, `tenant_connections`
+  - close: `tenant_suspended`, `tenant_ended`, `access_ended`
+  - invite: `unknown_tenant`, `tenant_suspended`, `full`, `closed`, `name_taken`, `quota`
+  - access: `monthly_limit`
+
+## Invite and join (`gk-proto`)
+
+```rust
+// login.rs: owns "<realm>/<name>"
+pub const SERVICE: &str = "service";
+pub fn parse(login: &str) -> Option<(&str, &str)>;  pub fn format(realm: &str, name: &str) -> String;
+// username.rs: pub fn is_valid_slug(s: &str) -> bool;     // is_valid, and not SERVICE
+// invite.rs: "gk2_" + base64url of {"h","p","f","t","c"} plus {"u","a"} for one person; without "u" it is a seat
+pub struct Invite { pub host: String, pub port: u16, pub fingerprint: Fingerprint, pub tenant: String, pub code: [u8; 32], pub kind: InviteFor }
+pub enum InviteFor { Person { username: String, is_admin: bool }, Seat }
+InviteError::Old   // "gk1_": "this invite is from an older version of GateKeeper, ask for a new one"
+// join.rs, both on the channel to `join:80`
+// POST /join/preview {tenant, code}                    → {organization: string | null}        null: the service
+// POST /join {tenant, code, key_name, person: {first_name, last_name, username} | null}
+//                                                      → {login, is_admin}       login: "acme/alice", "service/anna"
+```
+
+Refusals: 400 `invalid_invite` (also for an unknown or suspended tenant), 409 `name_taken` or `quota_reached` (seat code only, no seat used), 429 `join_rate_limited`.
+
+## Client
+
+```rust
+// gk-client
+pub async fn look_up(invite: &Invite) -> Result<Preview, ClientError>;   // POST /join/preview with a throwaway key
+pub async fn join(invite: &Invite, new: NewProfile<'_>, person: Option<Person>, passphrase: Option<&str>) -> Result<Profile, ClientError>;
+pub fn default_name(invite: &Invite) -> String;      // "acme", "acme-admin", "gate.example-service"
+impl Profiles { pub fn free_port(&self, is_admin: bool) -> u16; }
+impl Tunnel { pub fn limits(&self) -> LimitsWatch; }
+impl LimitsWatch { pub async fn next(&mut self) -> Option<Vec<MonthlyLimit>>; }   // None: the tunnel is over
+// desktop
+pub enum Change { Status(Status), Profiles, Limits { id: String, limits: Vec<MonthlyLimit> } }
+impl Notices { pub fn open(dir: &Path) -> Self;
+    pub fn due<'a>(&mut self, server: &Fingerprint, limits: &'a [MonthlyLimit]) -> Vec<&'a MonthlyLimit>; } // recorded before it returns
+```
+
+`Profile.username` holds the whole login (`acme/alice`); the profile file keeps its fields.
+
+## Web UI
+
+| Base | Who | API | Page |
+|---|---|---|---|
+| `admin/` | tenant admin | `/gatekeeper/api/admin/users` | `/gatekeeper/admin/users` |
+| `service/` | service admin | `/gatekeeper/api/service/providers` | `/gatekeeper/service/providers` |
+| `service/tenants/<slug>/admin/` | service admin in a tenant | the same with this prefix | the same with this prefix |
+
+```ts
+// api/scope.ts
+export type Base = "admin/" | "service/" | `service/tenants/${string}/admin/`;
+export const ScopeContext = createContext<Base>("admin/");
+// api/query.ts
+useAdminGet<T>(path: string, refetchInterval?: number)            // request and cache key: base + path
+useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bound to the base
+```
+
+- The provider of the context has `key={base}`: nothing typed in one tenant's page survives into another's.
+- The shell asks `GET /me` first. Role `service` outside `/service` goes to `/service/tenants`.
+
+## Tenant life
+
+| Step | Order | After a crash |
+|---|---|---|
+| Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
+| Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
+| End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
+| Delete | Set `deleted_at`, remove from the registry, wait for its records task, flush ledger, audit and export, close the database, remove the folder | Start removes folders of rows with `deleted_at` |
+
+**Shutdown order:** connections → each tenant's records task → ledger flush → audit counts of all realms → export → tenant databases → `service.db` last.
+
+## Cost of an idle tenant (200 tenants)
+
+| Item | Before | With tenants |
+|---|---|---|
+| Export | Polls each second, two reads per database: 400 reads/s | One loop; skips a database whose in-process commit counter has not moved; full look once a minute, for the command line |
+| Idle readers | Up to 8 connections each: 1,600 | Closed after 1 minute unused. Per realm at most 16 reads at once, so one tenant cannot fill the blocking pool that logins need |
+| Threads | 1 writer | 1 writer, blocked on its channel |
+| Discovery, retention, audit counts | 1 task each | Shared loops, 16 tenants at once for discovery; suspended tenants are not asked |
+| moka caches | 5; each allocates two channels of 384 slots at creation | Same, per tenant: isolation by construction |
+
+Expected, to be measured with the change that introduces realms: about 1 MB and 3 file descriptors per idle tenant.
+
+## Monthly limits
+
+| Question | Answer |
+|---|---|
+| What `Meter` reports | Existing `usage`, `cost_nusd`, `now`, plus `permit.charges()` |
+| Restart | Policy use from `monthly_use`; assignment use = ledger sum of tenant and provider for days of this month |
+| Ledger write | `Ledger::add` merges into a map in memory, bounded by tenants × models × days. A task writes the whole map in one transaction as soon as there is something |
+| Write fails | The map is merged back and retried each second; until one succeeds, new requests to global models get 503 |
+| Crash between the databases | The two writes do not depend on each other. Each loses at most what was not committed; nothing counts twice. Ledger and usage can differ by the last batch |
+| Tenant write fails | As today the usage batch is lost and logged; memory still counts it until a restart |
+
+## Join limits for a class of 20
+
+- **Attempts:** `allow` counts before the outcome is known, so the sixth person is refused. Split it into `is_full` (before) and `count` (after an invalid code or body).
+- **A valid code** is limited separately to 60 calls per minute, because `name_taken` tells which login names exist.
+- **Pre-auth:** 8 per IP and 64 in total. Twenty people clicking at once exceed 8. Use 32 per IP and 256 in total, the same ratio as today.
+
+## Resolved details
+
+| # | Issue | Resolution |
+|---|---|---|
+| R1 | Saving a policy deletes and inserts its blocks; a foreign key would erase the month | `monthly_use` has no foreign keys |
+| R2 | Rate limit of joins counts before the outcome is known | Check whether the source is full before, count after a failure |
+| R3 | An own connection is recognised by user id when a change closes connections | Compare the realm too |
+| R4 | Retry of a join could take a second seat | Retry only before the code of `POST /join` was sent |
+| R5 | A lost notification or a repeated one | The desktop records first (`notified.json`: host fingerprint, limit id, state, month end), then shows; the banner is the reliable place |
+| R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
+| R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
+| R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
+
+**Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed).

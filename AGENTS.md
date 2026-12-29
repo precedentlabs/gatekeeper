@@ -2,7 +2,8 @@
 
 Coding guideline for `gatekeeper`: a self-hosted LLM gateway reached only through a post-quantum
 SSH tunnel. A user's SSH key is the identity; admins decide in a visual policy editor who may use
-which model, when, how fast and with what priority. It reports cost but never limits it. Cargo
+which model, when, how fast and with what priority. It reports cost and can limit money and tokens
+per month. One installation serves one or many tenants, each with a database of its own. Cargo
 workspace plus npm workspaces.
 **Edition 2024.**
 
@@ -62,7 +63,7 @@ Layer boundaries, not an index: open the crate's `//!` header for detail.
 |---|---|
 | `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, shared constants |
 | `crates/gk-policy` | policy engine: compile, admit, counters. Pure: no I/O, no clock, time is passed in |
-| `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses tunnel traffic; only the join exchange speaks HTTP |
+| `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses what local programs send; speaks HTTP only on channels it opened itself: joining and monthly limits |
 | `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL |
 | `ui/shared`, `ui/web`, `ui/desktop` | shared components and API types, web UI, Tauri front end |
 | `ui/e2e` | browser tests: the web UI on the server of `crates/gatekeeper/examples/demo`, through real tunnels |
@@ -76,6 +77,7 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
   it; nothing weakens it, and there is no setting, feature or fallback that does.
 - **Identity is created in `crates/gatekeeper/src/ssh.rs` and nowhere else.** No header, query or
   body value is ever trusted as identity.
+- Code that works for a tenant holds only that tenant's database; nothing takes a tenant id beside it.
 - The server never opens a TCP connection on a client's behalf.
 - Secrets (invite codes, API keys, user tokens, passphrases, private keys, `master.key`) and prompt or response
   text never reach a log line, an error message, a table or an API response. Types holding a

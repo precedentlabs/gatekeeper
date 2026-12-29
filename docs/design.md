@@ -2,7 +2,7 @@
 
 ## Context
 
-Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper replaces them: a user's SSH key is their identity, and after connecting they get `http://127.0.0.1:8080/v1` locally with no token. Admins register providers (OpenAI, Anthropic, vLLM, SGLang, llama.cpp) and decide, in a visual flow editor, which user may use which **model**, when, how fast and with what priority. It is an access gateway: it reports cost but never limits it; a cost limit belongs to a system behind it. Target: one self-hosted server, about 50 users, source-available, no SSO.
+Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper replaces them: a user's SSH key is their identity, and after connecting they get `http://127.0.0.1:8080/v1` locally with no token. Admins register providers (OpenAI, Anthropic, vLLM, SGLang, llama.cpp) and decide, in a visual flow editor, which user may use which **model**, when, how fast and with what priority. It reports cost and can limit money and tokens per month. One installation serves one organization or many (**tenants**, step 15). Target: one self-hosted server with one tenant of about 50 users, or a hosted service with up to 200 tenants; source-available, no SSO.
 
 **Prior art (researched 2026-12-28):** no project combines SSH-key identity with per-model access control in one binary. Closest: Tailscale Aperture (needs a tailnet), Octelium (needs Kubernetes, own WireGuard/QUIC client). LiteLLM and many Rust gateways still issue bearer keys. The new part is the tunnel identity and the policy editor, so the proxy itself stays a thin pass-through with no format translation.
 
@@ -12,7 +12,7 @@ Handing out bearer tokens for OpenAI-style endpoints is painful. GateKeeper repl
 
 ## Approach
 
-Steps are ordered. Each ends with a building tree and its own passing tests. Steps 1-7 are the server, 8-9 the web UI, 10 the desktop app, 11 the README. Step 10 depends only on steps 1-2 and can run in parallel with 3-9.
+Steps are ordered. Each ends with a building tree and its own passing tests. Steps 1-7 are the server, 8-9 the web UI, 10 the desktop app, 11 the README. Step 10 depends only on steps 1-2 and can run in parallel with 3-9. Step 15 came after the first releases; the earlier steps already say what it changed.
 
 ### 1. Workspace and crypto profile
 
@@ -63,11 +63,11 @@ Fingerprints everywhere use `HashAlg::Sha512`. Keys are created with `PrivateKey
 
 **SSH server** (`crates/gatekeeper/src/ssh.rs`). Own accept loop calling `russh::server::start_stream`, whose future ends the session when dropped; not `run_stream`, which detaches, and not `Server::run_on_socket`, which has no pre-auth limits.
 
-- Pre-auth limits: 64 unauthenticated connections in total, 8 per IP (IPv6: per /64), 20 s from accept to authenticated (including `start_stream`), then drop. A join-only connection counts as unauthenticated until it closes, with the same 20 s limit. `accept()` errors: log, sleep 100 ms, continue.
+- Pre-auth limits: 256 unauthenticated connections in total, 32 per IP (IPv6: per /64; a class behind one address joins at the same moment), 20 s from accept to authenticated (including `start_stream`), then drop. A join-only connection counts as unauthenticated until it closes, with the same 20 s limit. `accept()` errors: log, sleep 100 ms, continue.
 - `server::Config`: `methods` = PublicKey only, `max_auth_attempts` 3, `max_channels` 256 (the server counts running channel tasks itself, because russh forgets a closed channel whose task still holds data; a join-only connection gets one), at most 16 connections per key, `inactivity_timeout` None, `keepalive_interval` 30 s, `keepalive_max` 3, `nodelay` true, `server_id` `SSH-2.0-GateKeeper`.
-- `auth_publickey_offered` and `auth_publickey`: look up the key by fingerprint; accept only if its owner is enabled and the owner's username equals the SSH username. SSH username `join` accepts any `ssh-mldsa87-p384` key but marks the connection as join-only.
+- `auth_publickey_offered` and `auth_publickey`: the SSH username is `<tenant>/<username>` or `service/<name>` (step 15) and names the database in which the key is looked up by fingerprint; accept only if its owner is enabled and has that username. SSH username `join` accepts any `ssh-mldsa87-p384` key but marks the connection as join-only.
 - `channel_open_direct_tcpip`: accept only `gatekeeper:80` (normal connection) or `join:80` (join-only connection). Everything else gets `ChannelOpenFailure::AdministrativelyProhibited`. The server never opens a TCP connection on a client's behalf. Session, X11, streamlocal and reverse-forward requests are rejected.
-- An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { user_id, username, key_id, key_fingerprint, is_admin_key, conn_id, ip }`. This is the only source of identity; no header is trusted.
+- An accepted channel becomes `channel.into_stream()` and is served by hyper HTTP/1.1 with the axum router. The request extension carries `Identity { realm, user_id, username, key_id, key_fingerprint, is_admin_key, conn_id, ip }`. This is the only source of identity; no header is trusted.
 - A registry maps `conn_id` to `(user_id, key_id, CancellationToken)`. Disabling a user, deleting a key or changing its admin flag commits first, then cancels the token; the connection task tries `handle.disconnect(...)` for at most 500 ms and then drops the session future. After login the key row is read again once the connection is registered, so a disable cannot race with a login.
 
 **Local-request guard** (middleware on every route). The tunnel port is reachable by web pages and local programs, so:
@@ -76,40 +76,40 @@ Fingerprints everywhere use `HashAlg::Sha512`. Keys are created with `PrivateKey
 - If `Origin` is present it must equal `http://` + `Host`. Otherwise 403 `origin_not_allowed`. No CORS headers are ever sent.
 - Non-GET requests under `/gatekeeper/api` must carry `x-gatekeeper-csrf: 1`.
 
-**Storage** (`db.rs`). SQLite in WAL mode, migrations by `PRAGMA user_version`, foreign keys on. One writer thread fed by a channel; reads through `spawn_blocking`. Times are unix milliseconds. `schema.sql` is the schema of v0.1.0 (version 1) and never changes; every later change is a numbered migration file run after it (`migration_2.sql`: per-user tokens), so a database of a released version opens in a newer one, and keys sealed before still open.
+**Storage** (`db.rs`). SQLite in WAL mode, migrations by `PRAGMA user_version`, foreign keys on. One writer thread fed by a channel; reads through `spawn_blocking`. Times are unix milliseconds. There is one database per tenant and one for the service (step 15). `schema/base.sql` is what each of them starts with, `schema/service.sql` what the service's has besides. Once a release contains them, every later change is a numbered migration file run after them. Data folders of versions before tenants are refused.
 
 ```sql
-user(id, username UNIQUE, display_name, enabled, created_at)            -- username matches [a-z0-9._-]{1,32}, never 'join'
+user(id, username UNIQUE, display_name, enabled, created_at, ends_at NULL)   -- username matches [a-z0-9._-]{1,32}, never 'join'; ends_at: access ends
 user_key(id, user_id CASCADE, name, public_key, fingerprint UNIQUE, is_admin, created_at, last_used_at)
 invite(id, user_id CASCADE, code_hash UNIQUE, is_admin, expires_at, used_at)
 grp(id, name UNIQUE);  grp_member(group_id CASCADE, user_id CASCADE, PK both)
-provider(id, name UNIQUE, per_user_token DEFAULT 0, tokens_on_new_host NULL)   -- 'delete' | 'keep'; NULL until the switch is first turned on
+provider(id, name UNIQUE among own, service_id NULL UNIQUE, per_user_token DEFAULT 0, tokens_on_new_host NULL)   -- service_id: mirror of a global provider (step 15); 'delete' | 'keep'; NULL until the switch is first turned on
 endpoint(id, provider_id CASCADE, name UNIQUE per provider, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, max_running NULL, enabled)
 user_token(id AUTOINCREMENT, user_id CASCADE, provider_id CASCADE, token_enc, set_at, UNIQUE(user_id, provider_id))   -- id never reused: it names the token's value in caches
 discovered_model(endpoint_id CASCADE, upstream_name, last_seen, PK both)
-model(id, provider_id CASCADE, public_name UNIQUE, display_name, description, published)
-model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, price_in, price_cache_read, price_cache_write, price_out, PK(model_id, endpoint_id))
+model(id, provider_id CASCADE, public_name UNIQUE among own, service_id NULL UNIQUE, display_name, description, published, price_in, price_cache_read, price_cache_write, price_out)
+model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, PK(model_id, endpoint_id))
 policy(id TEXT, name UNIQUE, timezone, enabled, sort, version)
 policy_block(id TEXT, policy_id CASCADE, kind, user_id/group_id/provider_id/model_id NULL CASCADE, settings JSON, x, y)
 policy_edge(policy_id CASCADE, from_block CASCADE, to_block CASCADE, PK(from_block, to_block))
 usage(id, ts, user_id, username, key_id, model_id, model_name, provider_name, endpoint_id, endpoint_name, api, status, error_code,
       queued_ms, duration_ms, ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated,
-      conn_id, ip, user_agent, bytes_in, bytes_out)   -- no foreign keys; indexes on (ts) and (user_id, ts)
+      conn_id, ip, user_agent, bytes_in, bytes_out, global)   -- global: served by a global provider; no foreign keys; indexes on (ts) and (user_id, ts)
 audit_event(id, ts, severity, kind, user_id, username, key_fingerprint, conn_id, ip, target, detail JSON, count, hash)   -- step 12; no foreign keys; never updated
 audit_anchor(id, hash)      -- one row: last entry removed by retention
 export_cursor(stream, last_id)
-setting(key PRIMARY KEY, value JSON)   -- set in the web UI: public_address, audit_retention_days, usage_retention_days; and last_purge, when retention last ran
+setting(key PRIMARY KEY, value JSON)   -- set in the web UI: public_address (service only), audit_retention_days, usage_retention_days, warn_percent; and last_purge, when retention last ran
 ```
 
-Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
+A model has one set of prices, whichever endpoint serves it: integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Budgets are integer micro-USD, recorded costs integer nano-USD. No table or log line ever contains prompt or response text.
 
-**Upstream API keys** are encrypted at rest with AES-256-GCM (aws-lc-rs, random 96-bit nonce prefixed, endpoint id as associated data). The 32-byte key lives in `data_dir/master.key`. The API never returns a stored key, only `has_api_key: true`. An API key or user token is trimmed, not empty, at most 8,192 bytes and valid as a header value, else 400 `invalid_request` "A key or token is empty, too long or has characters that cannot be sent."
+**Upstream API keys** are encrypted at rest with AES-256-GCM (aws-lc-rs, random 96-bit nonce prefixed; associated data: `service`, or `tenant` and the tenant id as big-endian i64, then the endpoint id). The 32-byte key lives in `data_dir/master.key`. The API never returns a stored key, only `has_api_key: true`. An API key or user token is trimmed, not empty, at most 8,192 bytes and valid as a header value, else 400 `invalid_request` "A key or token is empty, too long or has characters that cannot be sent."
 
 **Per-user tokens.** An admin can mark a provider **Per-user token required** (`provider.per_user_token`, off by default), so that a system such as LiteLLM behind it can track usage and set limits per person:
 
 - While the switch is on, every request of a user to this provider carries that user's own token instead of the endpoint's API key. The endpoint's key serves only discovery and Test; it is never a fallback for a user. One token per user and provider, for all endpoints of the provider; a user still needs a policy path, and an endpoint with authentication `none` gets no token.
 - An admin sets or removes the token of any user; a user sets or removes their own, with any of their keys, for providers a policy lets them reach. The last change wins. No token can be written while the switch is off (404 `not_found`). Turning the switch off keeps the stored tokens, unused and not listed; removing one still works.
-- Tokens are sealed like API keys, with the associated data `user-token` followed by user id and provider id as big-endian i64. The API never returns a token. A token that cannot be opened counts as not set and is logged by user and provider id only. Replacing a token deletes its row and inserts a new one: the row id, never reused, identifies the token's value.
+- Tokens are sealed like API keys, with the associated data of its database (as above) and `user-token` followed by user id and provider id as big-endian i64. The API never returns a token. A token that cannot be opened counts as not set and is logged by user and provider id only. Replacing a token deletes its row and inserts a new one: the row id, never reused, identifies the token's value.
 - **New host.** An endpoint write (create or update, also of a disabled endpoint, also while the switch is off) that brings a scheme, host and port that no endpoint of the provider had just before is a new host. `provider.tokens_on_new_host` says what then happens to the provider's stored user tokens: `delete` (all of them) or `keep` (they are sent there). It is required when the switch is first turned on and never changes again; before that it is `null`, and without a stored choice tokens are deleted. The effect happens in the same transaction and is written into the endpoint's audit entry with severity warning.
 
 **Config** `gatekeeper.toml`: `listen` (`0.0.0.0:2222`), `data_dir`, `public_address` (required; host and port that clients reach, written into invites; a value saved in the web UI wins over it), `timezone` (`UTC`), `extra_allowed_hosts` (`[]`), `max_body_mib` (64), `session_idle_minutes` (60), `audit_file` (`<data_dir>/audit.jsonl`, empty = off), `audit_file_max_mib` (100), `audit_file_keep` (10).
@@ -118,23 +118,23 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 
 | Command | Effect |
 |---|---|
-| `gatekeeper init --config F --public-address H:P --admin NAME` | Creates config, database, host key, master key and the user; prints one admin invite and one everyday invite. Refuses if the database exists. Secret files 0600 on Unix |
+| `gatekeeper init --config F --public-address H:P --organization NAME [--tenant SLUG] --admin NAME` | Creates config, host key, master key, the service's database with the service admin NAME, and the first tenant (SLUG by default made from the organization's name); prints one invite, for the service admin. Refuses if the data folder has a database. Secret files 0600 on Unix |
 | `gatekeeper serve --config F` | Runs the server |
-| `gatekeeper invite NAME [--admin] --config F` | New invite on the server host; recovery path for a lost admin key |
-| `gatekeeper audit verify --config F` | Checks the audit log's hash chain; names the first broken entry and exits non-zero |
-| `gatekeeper join INVITE [--profile P] [--dir D]` | Creates a key, registers it, saves a connection called P (default: the server's host, with `-admin` for an admin key) in D (default: `gatekeeper` in the user's configuration folder) |
+| `gatekeeper invite TENANT/NAME [--admin] --config F` | New invite on the server host for a user of a tenant; recovery path for a lost admin key. `service/NAME` invites a service admin and creates one that does not exist |
+| `gatekeeper audit verify --config F` | Checks the hash chain of the service's audit log and of every tenant's; names the first broken entry and exits non-zero |
+| `gatekeeper join INVITE [--profile P] [--dir D]` | Creates a key, registers it, saves a connection called P (default: the tenant's slug, `<host>-service` for the service, with `-admin` for a tenant's admin key) in D (default: `gatekeeper` in the user's configuration folder). A seat code asks for first name, last name and login name, or takes `--first-name`, `--last-name` and `--username`; without a terminal a missing one ends the command before anything is registered |
 | `gatekeeper connect [--profile P] [--dir D]` | Runs the tunnel in the foreground, for headless machines and tests; P is needed when there are several connections. Without a terminal, both read the passphrase as one line of standard input |
 
-**Invite:** `gk1_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, u: username, c: 32 random bytes, a: is_admin}`. The server stores only SHA-384 of the code. Valid once, for 72 h.
+**Invite:** `gk2_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, t: tenant slug or "service", c: 32 random bytes}` and, for one person, `{u: username, a: is_admin}`; without `u` it is a seat code (step 15). The server stores only SHA-384 of the code. An invite for one person is valid once, for 72 h. `gk1_` is refused with "This invite is from an older version of GateKeeper. Ask for a new one."
 
-**Join flow:** client generates a key, connects with the host key pinned to `f`, authenticates as `join`, opens `join:80`, sends `POST /join {code, key_name}`. The server binds the key that authenticated the connection, sets `used_at` in the same transaction, returns `{username, is_admin}`. Bad, used or expired codes, and codes for a disabled user, all return 400 `invalid_invite`; a disabled user's code stays unused. Limit: 5 attempts per minute per IP (IPv6: per /64), then 429.
+**Join flow:** the client connects with the host key pinned to `f` and a throwaway key, authenticates as `join`, opens `join:80` and sends `POST /join/preview {tenant, code}`; the answer `{organization}` (`null`: the service) is shown as "You are joining <organization>" before anything is registered. Then it generates the real key and, on a new connection that this key authenticates (a join-only connection lives 20 s, too short for typing), sends `POST /join {tenant, code, key_name, person}`. The server binds that key, uses up the invite or a seat in the same transaction, and returns `{login, is_admin}`. `person` is `{first_name, last_name, username}` for a seat code, else `null`. Bad, used, closed or expired codes, codes of an unknown or suspended tenant, and codes for a disabled user, all return 400 `invalid_invite`; a disabled user's code stays unused. A seat code also knows 409 `name_taken` and 409 `quota_reached`; both use no seat. Limits: 5 **failed** attempts per minute per IP (IPv6: per /64) and 60 calls per minute with a valid code, then 429. While the server's pre-auth limit is full the client tries again for up to 15 s, but never after it has sent the code of a `POST /join`.
 
 **Admin is a property of a key.** For an admin invite the client requires a passphrase, stores the profile separately (default local port 8081) and never offers to remember that passphrase.
 
 **`gk-client`:** `Profile { id, name, server_host, server_port, host_fingerprint, username, key_path, bind_addr, bind_port, is_admin, connect_on_start }` in `<config dir>/gatekeeper/client.toml`, keys in `keys/` beside it; `client.lock` guards changes to the file. States: `Disconnected, Connecting, Connected, Reconnecting{attempt, next_in}, Failed{reason}`.
 
 - The local listener binds first and stays bound while reconnecting. A connection arriving while the tunnel is down waits up to 30 s, then receives a plain `HTTP/1.1 503`.
-- Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and copies both ways; when the server has answered and closed, the rest of an upload is drained so that the answer is readable. At most 256 local connections at once; more wait in the listen backlog. The client never parses tunnel traffic; only the join exchange speaks HTTP.
+- Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and copies both ways; when the server has answered and closed, the rest of an upload is drained so that the answer is readable. At most 256 local connections at once; more wait in the listen backlog. The client never parses what local programs send. It speaks HTTP only on channels it opened itself: joining, and asking for the monthly limits (step 15).
 - Backoff 1, 2, 4 ... 30 s with jitter; it starts over only after a session of at least 30 s. Keepalive every 15 s, 2 misses means reconnect. A connection that takes no data for 60 s, or a server that sends more than 64 MiB while it takes none, also means reconnect.
 - Wrong host key, rejected login or a server without the required algorithms (such as a plain OpenSSH server): `Failed` with the reason, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
 
@@ -177,6 +177,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 | Model unknown **or** not allowed (same text) | 404 | `model_not_found` | `not_found_error` |
 | Provider requires a per-user token and the user has none; message names the provider | 403 | `user_token_required` | `permission_error` |
 | Outside time window; message names the next opening | 403 | `outside_time_window` | `permission_error` |
+| A monthly limit is used up; message names the limit and when the month ends | 403 | `monthly_limit_reached` | `permission_error` |
 | Requests per minute | 429 + `retry-after` | `rate_limit_exceeded` | `rate_limit_error` |
 | Too many running | 429 + `retry-after: 2` | `concurrency_limit_exceeded` | `rate_limit_error` |
 | Endpoints full and no slot within the queue time, or the queue is full | 429 + `retry-after: 5` | `endpoint_busy` | `rate_limit_error` |
@@ -186,7 +187,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 ### 4. Load balancing with session pinning
 
-A **provider** is a pool of one or more endpoints. A model belongs to one provider and may be served by several of its endpoints, each with its own upstream name and prices. Failover to another vendor is done by adding that vendor's endpoint to the same pool at a lower priority. Priority 0 is tried first.
+A **provider** is a pool of one or more endpoints. A model belongs to one provider and may be served by several of its endpoints, each with its own upstream name. Failover to another vendor is done by adding that vendor's endpoint to the same pool at a lower priority. Priority 0 is tried first.
 
 **Session key**, first match wins:
 
@@ -224,6 +225,9 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
   "concurrency": null | "unlimited" | 4,
   "windows": null | "any" | [{ "days": ["mon","fri"], "from": "08:00", "to": "18:00" }],
   "qos": null | "high" | "normal" | "low",      // null = inherit; "normal" if nothing sets it
+  "budget": null | "unlimited" | 50000000,      // micro-USD per calendar month
+  "tokens_in": null | "unlimited" | 1000000,    // per calendar month: uncached, cache read and cache write together
+  "tokens_out": null | "unlimited" | 1000000,   // per calendar month
   "all_models": false,                          // provider blocks only
   "counting": "per_member" }                    // group blocks only; or "shared"
 ```
@@ -234,16 +238,17 @@ A policy is a graph: **subject** (user or group) -> **provider** -> **model**. B
 
 **Limits on a path**
 
-- `rpm`, `concurrency`, `windows`, `qos`: the value nearest the model wins. If nothing sets it, unlimited, or `normal` for `qos`.
+- `rpm`, `concurrency`, `windows`, `qos`, `budget`, `tokens_in`, `tokens_out`: each on its own, the value nearest the model wins. If nothing sets it, unlimited, or `normal` for `qos`.
 - A counter belongs to the block that set the value and is shared by everything below it that does not override it. Its scope is `user:<id>`, or `group:<id>` when the path enters through a group with `counting: "shared"`.
+- **Monthly limits** (`budget`, `tokens_in`, `tokens_out`) are one mechanism. A request is refused when what was used has reached the limit; running requests finish, so the overshoot is what was running. A request counts in the month it was admitted, in the policy's timezone. A raised limit works at once. A limit set in mid-month, or moved to another block, counts from then on. Money weighs the token kinds by price; the token limits are for models priced 0, which spend nothing. Step 15 says how the count survives a restart.
 
 **Several paths for one user and model:** a path from the user's own block replaces all group paths, so an individual setting can tighten or loosen a group's. Otherwise group paths are tried in order of policy `sort`, then block id, and the first one that admits is used and charged. If all refuse, return the refusal with the shortest wait.
 
 **Time windows** use the policy's IANA timezone (required; the editor preselects the browser's zone). The server's `timezone` is for usage reports. `to <= from` crosses midnight and belongs to the start day. Where a clock change skips a window's start or end, the jump takes its place; a repeated hour counts the first time. An unknown timezone is refused when a policy is saved. Requests already running are not cut off.
 
-API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, concurrency, RPM; an RPM slot is consumed only when all others pass. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
+API: `Engine::compile(&PolicySet) -> Compiled` and `Compiled::admit(&Counters, user, model, now) -> Result<Permit, Denial>`. The server holds `ArcSwap<Compiled>`, replaced after any policy, group, user or model change. `Counters` sit behind one mutex so check-and-take is atomic. Check order: window, concurrency, monthly limits, RPM, each for the policy and for the assignment of a global provider (step 15); everything is checked before anything is counted. RPM is an exact sliding 60 s log. Dropping `Permit` frees the concurrency slot. `Counters` survive a policy reload because they are keyed by block id.
 
-`/v1/messages/count_tokens` needs access and an open window, but consumes no RPM or concurrency.
+`/v1/messages/count_tokens` needs access and an open window, but consumes no RPM, concurrency or monthly limit.
 
 ### 6. Usage and cost
 
@@ -256,7 +261,7 @@ Normalise usage to `{input_uncached, cache_read, cache_write, output}`:
 | messages | `message_start.message.usage`, overwritten by the latest `message_delta.usage`; `input_tokens` already excludes cache |
 | embeddings, rerank | `usage.prompt_tokens`, else `usage.total_tokens` |
 
-`cost_nusd = ceil(sum(tokens * price) / 1000)`, using the serving endpoint's prices from when the request was admitted; a missing price counts as 0 and the model is reported as unpriced (step 7), because its reported cost is incomplete. Cost is for reports only. The SSE parser buffers at most 1 MiB per event and skips larger ones.
+`cost_nusd = ceil(sum(tokens * price) / 1000)`, using the model's prices from when the request was admitted; a missing price counts as 0 and the model is reported as unpriced (step 7), because its cost is incomplete. The SSE parser buffers at most 1 MiB per event and skips larger ones.
 
 If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`, so reports do not miss aborted requests.
 
@@ -266,22 +271,22 @@ On completion one `usage` row is stored per admitted request, whatever ended it.
 
 JSON under `/gatekeeper/api`; `ui/shared/src/api.ts` with its golden fixtures is the wire contract. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`.
 
-Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DELETE` returns 204. Keys live at `/admin/users/{id}/keys/{key_id}`. A username and the provider of an endpoint or model never change after creation. The server creates a policy's id, the client its block ids. `PUT /admin/prices` returns the whole list, an endpoint test `{reachable, status, duration_ms}`, a discovery the endpoint.
+Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DELETE` returns 204. Keys live at `/admin/users/{id}/keys/{key_id}`. A username and the provider of an endpoint or model never change after creation. The server creates a policy's id, the client its block ids. An endpoint test answers `{reachable, status, duration_ms, not_public}`, a discovery the endpoint.
 
-- User: `GET /me`, `/me/models` (with effective limits and current use), `/me/usage?from&to&bucket=hour|day`, `/me/keys`, `/me/tokens` (below).
+- User: `GET /me` (with `role` `user`, `admin` or `service` and the organization), `/me/budgets` (step 15), `/me/models` (with effective limits and current use), `/me/usage?from&to&bucket=hour|day`, `/me/keys`, `/me/tokens` (below).
 - Admin CRUD: `/admin/users`, `/users/{id}/keys` (including pasted public keys; only `ssh-mldsa87-p384` accepted, else 400 `unsupported_key_type`), `/users/{id}/invites`, `/users/{id}/tokens` (below), `/groups`, `/providers`, `/endpoints` (+ `POST /{id}/test`, `POST /{id}/discover`), `/models`, `/policies`.
 - **Providers** carry `per_user_token` and `tokens_on_new_host` (step 2). `POST` and `PUT /admin/providers` take `{name, per_user_token, tokens_on_new_host}`, all three required (a missing one is 400 `invalid_request`), and apply them in one transaction. With a stored choice another value (also `null`) is 400 "What happens to user tokens on a new host cannot be changed."; without one, turning the switch on needs a choice (400 "Choose what happens to user tokens on a new host.") and a choice without the switch is 400 "This choice belongs to a provider that requires user tokens." Each provider in `GET /admin/providers` lists in `tokens_missing` (by username) the enabled users that have a path to one of its published models and no usable token; the list is empty while the switch is off.
 - **User tokens.** `GET /me/tokens` and `GET /admin/users/{id}/tokens` answer `[{provider_id, provider, has_access, set_at}]` by provider name for the providers with the switch on; `has_access` says whether the user has a policy path to one of the provider's published models, `set_at` is `null` without a usable token. Under `/me` only providers with access or a stored token are listed. `PUT …/tokens/{provider_id}` with `{token}` stores the token (step 2) and answers that object; 404 `not_found` for an unknown user or provider, a switch that is off, and under `/me` a provider without access. `DELETE …/tokens/{provider_id}` answers 204, 404 without a stored token. `POST …/tokens/{provider_id}/check` asks, now, each enabled endpoint that serves a published model of the provider and takes a credential for `GET /models` with the token: any 401 is `refused`, else any complete or incomplete list is `accepted`, else `unknown` (also without such an endpoint). The server fetches at most 16 lists with users' tokens at once, for all users together; more wait, and the 5 s of a list (step 3) start with its turn. It answers only `{outcome}`, never the provider's text, refreshes the kept lists (step 3), and is 404 without a usable token.
 - **Own changes.** Changes and checks under `/me` run like admin changes (below), but need only that the acting key still exists and its user is enabled, else 404 `not_found`. At most 20 per user and minute, then 429 `too_many_changes` with `retry-after: 60` and the text "Too many changes. Try again in a minute." Admin routes have no such limit.
 - `PUT /admin/policies/{id}` takes the whole graph plus `version`; a stale version returns 409 `policy_changed`. Deleting a user, group, provider or model removes its blocks and raises the version of the policies that had one. Block ids are client-generated UUIDs and stay stable, so running counters survive edits.
-- **Prices:** `GET /admin/prices` lists every model-endpoint pair with its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, endpoint_id, price_in, price_cache_read, price_cache_write, price_out}]` and applies all rows in one transaction; negative or non-integer values return 400 `invalid_price` naming the row. New prices apply to requests starting from then on, without a restart; recorded costs never change.
+- **Prices:** each model of `GET /admin/models` carries its four prices and `unpriced: true` when input or output has none. `PUT /admin/prices` takes `[{model_id, price_in, price_cache_read, price_cache_write, price_out}]`, applies all rows in one transaction and answers all models; it is the only writer of prices. Negative or non-integer values, an unknown or a repeated model return 400 `invalid_price` naming the row. New prices apply to requests starting from then on, without a restart; recorded costs never change.
 - `GET /admin/usage?from&to&bucket&group_by=user|model|provider`. A usage report covers at most 4,000 hours or days and leaves empty ones out.
 - A display name is trimmed, at most 100 characters, without characters unsafe to display; it may be empty. Management bodies are at most 2 MB.
 - A change reads the acting key again in its transaction, commits, closes the connections it affects, comes into force and answers, in a task the request does not own. The connection it came through (an admin disables or demotes themselves) is closed 500 ms after the commit, so that the answer is sent first.
 - At most 4 usage reports run at once; others wait. All answers under `/gatekeeper/api` carry `nosniff` and `no-store`. A model's description is one line of at most 1,000 characters.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 - `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12). Each model path of the review says `token_missing`: the provider requires per-user tokens and the user has no usable one.
-- `GET /admin/settings` and `PUT /admin/settings`: `{public_address, audit_retention_days, usage_retention_days}`; `PUT` changes only the fields it is sent, in one transaction. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
+- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days, warn_percent}` (1-99, default 80); the service's (`/service/settings`, step 15): `{public_address, audit_retention_days}`; `PUT` changes only the fields it is sent, in one transaction. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
 
 ### 8. Web UI
 
@@ -292,10 +297,10 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - **Provider tokens.** One list, the same on the user's Models page (card "Provider tokens" above the models) and in the admin's user sheet (section "Provider tokens" below Keys); hidden when empty. A row without a token shows the provider, a warning badge "token missing" and a password field "Token for <provider>" with "Save"; on the own page with the text "<provider> needs your own token. Until you set it, its models are not listed and requests to it are refused." A row with a token shows "Set <date>" and "Check", "Replace" (the same field, with "Cancel") and "Remove" (confirmation "Requests to <provider> are refused until a new token is set."). A row without access says "No policy gives access to this provider now." The field is empty after saving and when it goes away; a server error stands at the field and keeps the text. After saving, Check runs by itself and its outcome is a toast: "<provider> accepts the token", "<provider> refuses the token" (error), "<provider> did not say whether it accepts the token" (warning). With no models but a missing token the Models page says "No model can be used yet. Set the token above." instead of asking an admin. The desktop app has no account pages and does not change.
 - **Connect snippets.** Codex: `model_provider = "gatekeeper"`, `web_search = "disabled"` (other model servers have no such tool) and `[model_providers.gatekeeper]` with `name`, `base_url = "http://127.0.0.1:8080/v1"`, `wire_api = "responses"`. Claude Code: the `env` block of `settings.json` with `ANTHROPIC_BASE_URL` (`http://127.0.0.1:8080`), `ANTHROPIC_AUTH_TOKEN` (`gatekeeper`) and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` (`1`). OpenAI SDK: `OPENAI_BASE_URL`, `OPENAI_API_KEY=gatekeeper`. The page says the key is a dummy value that is ignored. The snippet texts are files in `ui/shared/snippets/` with a placeholder for the address; the web UI and the server (step 13) read the same ones.
 - **For AI agents:** at the top of Connect, the skill URL (`http://127.0.0.1:8080/gatekeeper/skill.md`, with the browser's own address) with a button that copies it in one click, below it the sentence "Read <URL> and set up GateKeeper in this tool." with its own copy button, and a link to view the text.
-- **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable, provider tokens), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage, Settings.
+- **Admin pages:** Security and Access review (step 12), Dashboard (totals by user, model, provider), Users (keys, invites, enable/disable, provider tokens), Groups, Providers (endpoints with maximum running requests, health, running and waiting requests, discovered models, publish), Prices, Policies, Usage, Settings. The pages of a service admin are in step 15.
 - **Providers page, per-user tokens.** The provider dialog ("Edit provider", opened by the card's "Edit") has a switch "Per-user token required" with the help "Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models." While it is on or a choice is stored, a select "When an endpoint moves to a new host" offers "Delete all user tokens" (preselected) and "Keep the user tokens and send them there", help "Cannot be changed later."; once stored it is disabled with the help "Fixed since the switch was first turned on." The card shows a badge "per-user tokens" while the switch is on and, with users missing a token, a warning badge "<n> without a token" that opens their usernames. In the endpoint dialog of such a provider the API key's help is "Only for discovering models and for Test. Requests carry each user's own token."; with authentication "None" it notes "Without authentication no user token is sent."; when a choice is stored and the typed address has an origin none of the provider's endpoints has, it warns "This is a new host. All stored user tokens of <provider>, if any, are deleted when you save." (`delete`) or "This is a new host. Stored user tokens of <provider> will be sent to it." (`keep`). The Access review shows a badge "token missing" at such a model and has the filter "With a missing token".
-- **Settings page:** public address and retention (step 12). Public address: the effective value, whether it comes from the config file or from here, and "Use the config file's value". It is written into invites created from then on; the page says that existing invites and connections already set up keep the old address, which users change in their client. A change is audited with severity warning.
-- **Prices page:** one table over all published models and their endpoints, filter by provider and text (rows with unsaved edits stay listed whatever the filter), four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free, and "Copy to all endpoints of this model" fills the sibling rows. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its reported cost is incomplete.
+- **Settings page:** retention (step 12) and the warning level of monthly limits; for the service, public address and retention. Public address: the effective value, whether it comes from the config file or from here, and "Use the config file's value". It is written into invites created from then on; the page says that existing invites and connections already set up keep the old address, which users change in their client. A change is audited with severity warning.
+- **Prices page:** one table with a row per published model, filter by provider and text (rows with unsaved edits stay listed whatever the filter), four editable columns (input, cache read, cache write, output) in USD per 1M tokens with up to 6 decimals. Edits are collected and saved together; an empty field means not priced, `0` means free. Publishing a model asks for its prices in the same form. An unpriced model carries an "unpriced" tag here and on Providers, saying that its cost is incomplete and that a budget does not limit it.
 
 ### 9. Visual policy editor
 
@@ -304,8 +309,9 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - One canvas per policy, flowing left to right: subjects, providers, models. Toolbar: policy name, timezone, enabled, Tidy (dagre layout), Save, Discard.
 - Left palette with search: Users, Groups, Providers, each provider expanding to its published models. Drag an item onto the canvas to create a block. Items already used where only one is allowed are greyed out. Dropping a model links it automatically when exactly one block of its provider is on the canvas.
 - Connections are checked while dragging with `isValidConnection`, using the graph rules from step 5.
-- Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, time windows and QoS class. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; QoS is Inherit / High / Normal / Low; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
-- Blocks without a complete path show a warning state and "grants nothing".
+- Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, per month (budget and token limits in one row, `$500, 10M in`), time windows and QoS class. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; QoS is Inherit / High / Normal / Low; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
+- Blocks without a complete path show a warning state and "grants nothing". So does a block of a global provider or model that is not assigned any more ("No longer assigned to your organization.") or that an own model of the same name hides; the palette leaves these out.
+- Where a budget applies to a model that is unpriced or priced 0 and no token limit applies on that path, the block with the budget names the model and offers the token limits.
 - Edits stay local until Save. Leaving with unsaved changes asks first. A 409 offers Reload or Overwrite. Server validation errors highlight the named block.
 
 ### 10. Desktop app
@@ -313,12 +319,14 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart` and `single-instance`. Rust side calls `gk-client`; the web view never touches keys or the network.
 
 - **Main window:** list of connections with status dot and local URL; Connect, Disconnect, Copy URL, Open dashboard (system browser).
-- **Add connection:** paste an invite; server, user name and fingerprint are filled in. The user picks a passphrase (required for admin), local address and port.
+- **Add connection:** paste an invite; server, user name and fingerprint are filled in, and the app asks the server and shows "You are joining <organization>". For a seat code the user also enters first name, last name and login name; a login name that is taken is asked again and uses no seat. The user picks a passphrase (required for admin), local address and port.
 - **Edit connection:** name, server address, user name, key file, local address, port, connect on start, remember passphrase (OS keychain through `keyring`; hidden for admin connections). Binding to a non-loopback address needs confirmation: "Anyone who can reach this address can use your models."
 - The skill URL (step 13) is one click away too: "Copy agent skill URL" on each connection card and in the tray menu.
 - **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Copy agent skill URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
 - Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
-- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite`, `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url` (the base URL or the skill URL), `open_dashboard`; event `tunnel-status`.
+- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite` (asks the server), `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url` (the base URL or the skill URL), `open_dashboard`; event `tunnel-status`.
+- **Notifications:** a system notification when a monthly limit of a connected connection reaches its warning level and when it is used up, once per limit, state and month, also across restarts (step 15).
+- A service admin's connection has no "Copy URL" and no skill URL.
 - If the keychain is unavailable, ask for the passphrase on each connect.
 
 ### 11. README
@@ -332,7 +340,7 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Quick start:** server (`init`, `serve`), admin (join, add provider, publish model, draw policy), user (paste invite, connect). Each block copy-ready and executed as written before commit.
 - **Use it with:** Codex, Claude Code and OpenAI SDK snippets, the same text as the Connect page.
 - **Reference:** supported providers and APIs, configuration table, CLI table, crypto profile table.
-- **Honest limits:** stock OpenSSH cannot connect and why, local programs share the user's access, costs are estimates and never limited, no FIPS validation.
+- **Honest limits:** stock OpenSSH cannot connect and why, local programs share the user's access, costs are estimates and a monthly limit can be passed by the requests that were running, no FIPS validation.
 - **Development:** build prerequisites and gate commands link to `AGENTS.md`; design links to `docs/design.md`.
 
 Screenshots come from the Playwright run (`ui/e2e`) with seeded demo data, so they can be regenerated. No emoji headings, no invented numbers, no badge for a service that does not exist yet.
@@ -351,7 +359,9 @@ GateKeeper is a door into company systems, so it records who came in, from where
 | `tunnel.refused` | warning | requested host, port or channel type |
 | `invite.created`, `invite.used`, `invite.refused` | info; warning for admin invites and refusals | for whom, admin or not, created by, joining key |
 | `guard.blocked` | warning | which check failed, the Host or Origin value |
-| `admin.denied` | warning | everyday key on an admin route, or a change by a key that has just lost its admin rights: method and path |
+| `admin.opened` | info | a service admin opened a tenant's admin pages; in the tenant's log, once per connection |
+| `limit.warning`, `limit.used_up` | warning | which monthly limit, amount and use; once when a charge crosses the level or the limit |
+| `admin.denied` | warning | everyday key on an admin route, a tenant's key on a service route, or a change by a key that has just lost its admin rights: method and path |
 | `admin.changed` | info; warning when it creates an admin key, an admin invite, changes an API key, or deletes or redirects user tokens on a new host | object, old and new values; an API key only as "changed"; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` |
 | `token.changed` | info for one's own token, warning for another user's | written by admins and users: object `token`, target `<username>/<provider>`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null` |
 | `access.refused` | info | requested model, reason: unknown model, not allowed, outside window, rate, streams, endpoint busy, no token |
@@ -368,7 +378,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 
 ## Architecture and resolved details
 
-`docs/architecture.md` is binding for module layout (section 1), shared seams (2), request lifecycle and guard ownership (3), hot files (4), and the resolutions B1-B8, G1-G27 (6) and P1-P8 (7) for points this document leaves open. Section 7 supersedes earlier sections where they differ on prices and QoS; section 8 holds the shapes of per-user tokens.
+`docs/architecture.md` is binding for module layout (section 1), shared seams (2), request lifecycle and guard ownership (3), hot files (4), and the resolutions B1-B8, G1-G27 (6) and P1-P8 (7) for points this document leaves open. Section 7 supersedes earlier sections where they differ on prices and QoS; section 8 holds the shapes of per-user tokens, section 9 those of tenants, global providers and monthly limits; section 9 supersedes the earlier ones where they differ.
 
 ## Critical files & anchors
 
@@ -403,7 +413,7 @@ cargo build -p gatekeeper-desktop
 | 3 | Provider with per-user tokens; Alice has token `sk-alice`, Bob none; both send a chat request | Upstream sees only `Bearer sk-alice`, also after failover and for `count_tokens`; Bob gets 403 `user_token_required`, audit `access.refused` reason `no_token`, nothing reaches the upstream |
 | 3 | Same provider: `/v1/models` for Alice and Bob; then the switch is turned off | Alice sees the models, Bob not; after the switch is off both send the endpoint's key again |
 | 3 | Two users whose tokens list different models upstream | Each sees only the own models in `/v1/models`, `/me/models` and the skill; a request for the hidden model still reaches the upstream |
-| 2 | Database of v0.1.0 with a provider and a stored key opened by the new build | Version 2, provider kept with the switch off, Test still authenticates |
+| 2 | Data folder of a version before tenants | `serve` refuses it and says to set up a new one |
 | 2 | Endpoint of a provider with stored choice `delete` moved to a new host; with `keep` | All its user tokens deleted, endpoint audit entry warning `user_tokens: deleted`; tokens kept, `sent to a new host` |
 | 7 | Everyday key sets, replaces, checks and removes its token; 21st change within a minute | Each works and is audited as `token.changed`; the 21st is 429 `too_many_changes` with `retry-after: 60`; another user and an admin are not limited |
 | 7 | Check against upstream answers 200 list, 401, 403, hang-up, 200 and 401 mixed | `accepted`, `refused`, `unknown`, `unknown`, `refused` |
@@ -427,6 +437,17 @@ cargo build -p gatekeeper-desktop
 | 13 | `curl http://127.0.0.1:8080/gatekeeper/skill.md` as two users with different policies | Each gets exactly the own models and only the tools these can serve; a new policy shows on the next call |
 | 13 | Skill for a user lacking a required per-user token | Names the provider and sends the user to the Models page; contains no token |
 | 9 | Playwright: drag user, provider and model, link them, set 10 rpm, save, reload | Graph is unchanged and `/v1/models` for that user now lists the model |
+| 15 | Tenants `a` and `b`, each with a user `alice` and equal ids; Alice of `a` asks for everything of `b` | Nothing of `b` in any answer; `b`'s log unchanged |
+| 15 | Assignment 100 rpm, policy 60 rpm per user, three users | 101st request within a minute is 429; none of the refused ones counts for its user |
+| 15 | Budget of an assignment used up; server restarted; budget raised | 403 `monthly_limit_reached`, still after the restart; 200 at once after the raise |
+| 15 | Model priced 0 with `tokens_out` 1000 | Refused once 1,000 output tokens are used, whatever the budget |
+| 15 | `service.db` cannot be written, then can again | Global models 503, own models 200; afterwards the ledger holds every request once |
+| 15 | Tenant suspended with open connections | All closed within 1 s, logins refused; resumed: logins work |
+| 15 | Own endpoint `http://internal.example`, name resolves to 10.0.0.5; literal `http://[::ffff:127.0.0.1]` | With "public addresses only" no connection is opened; Test says `not_public` |
+| 15 | Own endpoint with the id of a global one returns another tenant's response id | 400 `previous_response_not_found` |
+| 15 | Seat code with one seat left, two people join at once | One joins, the other gets `invalid_invite`; one user was created |
+| 15 | 20 people join within a minute from one address | All join |
+| 15 | Service admin's key deleted while their change in a tenant waits | The change is refused; nothing in the tenant changed |
 
 Manual checks:
 
@@ -453,7 +474,7 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
 
 - **CI** (`.github/workflows/ci.yml`) on every push to `main` and every pull request: the checks of `AGENTS.md`, with the tests on Linux, Windows and macOS. A weekly run repeats the vulnerability and licence checks, because new advisories appear without a commit.
 - **Safety of the pipeline:** third-party actions are pinned to a commit, workflows get read access only and a job asks for more where it needs it, no workflow runs code of a pull request with secrets, release files carry a build provenance attestation.
-- **Version:** semantic versioning, one version for server, CLI and desktop app, written once in `[workspace.package]` of the root `Cargo.toml`; everything else reads it from there. Before 1.0 a minor version may change configuration, database or tunnel protocol; the notes say so. A database is only ever migrated forward, and a newer client works with an older server of the same minor version and the other way round.
+- **Version:** semantic versioning, one version for server, CLI and desktop app, written once in `[workspace.package]` of the root `Cargo.toml`; everything else reads it from there. Before 1.0 a minor version may change configuration, database or tunnel protocol; the notes say so. A database is only ever migrated forward (except into the version that introduced tenants, which starts over), and a newer client works with an older server of the same minor version and the other way round.
 - **Release cycle:** commits follow Conventional Commits (`feat:`, `fix:`, `!` for a breaking change). **Pushing a tag `vX.Y.Z` triggers the release.** `scripts/release.sh VERSION` prepares it on a clean, current `main`: it writes the version to `Cargo.toml` and `Cargo.lock`, turns the `[Unreleased]` section of `CHANGELOG.md` (Keep a Changelog) into the notes of this version, commits, creates the tag and prints the push command; it pushes nothing itself. The release workflow then checks that the tag is on `main` and equals the version in `Cargo.toml`, runs the CI workflow, builds every file, collects them in a draft release and publishes the draft only when every platform succeeded. After a failure the same run is started again. A version with a suffix (`0.2.0-rc.1`) becomes a pre-release: `[Unreleased]` stays in place and serves as its notes. Started by hand, the workflow builds everything and publishes nothing. Tags `v*` cannot be moved or deleted. A fix for a released version goes to `main` and is released from there.
 - **Files:**
 
@@ -465,16 +486,64 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
   Plus `SHA256SUMS`. Every archive holds `LICENSE.md`, `COMMERCIAL.md` and `THIRD-PARTY-LICENSES.md`.
 - **Signing:** the desktop files are signed (and notarised on macOS) when the repository has the certificates as secrets. Without them the build still succeeds, and the release notes say that Windows and macOS will warn.
 
+### 15. Tenants, global providers and monthly limits
+
+**Terms.** The **service** is one installation. A **tenant** is one organization in it; there is always at least one, also on premises. A **service admin** manages tenants and global providers, a **tenant admin** one tenant, a **user** uses models. A **global provider** belongs to the service and is assigned to tenants; an **own provider** belongs to a tenant.
+
+**Storage.** `data_dir/service.db` and `data_dir/tenants/<tenant id>/tenant.db`; an id is never used again. Code that works for a tenant holds only that tenant's database, so no query can name another tenant. One `master.key`; what it seals is bound to its database (step 2).
+
+**Tenant**
+
+- `slug` (rule of a username, unique, never changes; `service` and `join` are reserved), `name` (shown to people), and optional contact data: company, contact person, email, note.
+- **Suspend** and the optional **end date** refuse logins and close every connection of the tenant at once. Data stays, retention goes on, discovery stops; both can be undone. A client that was refused must be connected again by hand.
+- **Delete** needs a suspended tenant and is refused for the last one (409 `tenant_active`, `last_tenant`). It removes the folder, empties the contact data and keeps slug, name and ledger rows for invoices. The slug is free again.
+- **Quotas**, each a number or unlimited: users, connections at once, own providers. A change beyond one is 409 `quota_reached`; a login beyond the connection quota ends before it is answered, so that the client tries again later. A lowered quota removes nothing.
+- **Public addresses only:** endpoints of own providers are reached at public addresses only. It is decided on the address each connection is opened to, not when an endpoint is saved, because a name can change its address; literal addresses are checked too. IPv4 forms inside IPv6 count as that IPv4 address. Off for the tenant that `init` creates, on for later ones; global providers are exempt. An operator's own NAT64 prefix and internal hosts with public IPv6 addresses look public: keeping those apart is a firewall's work.
+
+**Login.** `<tenant>/<username>` or `service/<name>`. Two tenants may both have an `alice`. A service admin has only admin keys, no models and no `/v1`; of `/me` only `GET /me` and `/me/keys`.
+
+**Full access of service admins.** A service admin may do in every tenant what its admin may, through the same routes and pages under `/service/tenants/<slug>/admin/`. Everything is in the tenant's audit log with the actor `service/<name>`, and so is opening its admin pages. The tenant's Settings page says that service admins have full access. A service admin's right is checked in the service's database at the moment of the change: once the removal of a key or a service admin is answered, no change of theirs commits in any tenant.
+
+**Global providers.** The service admin manages endpoints, models and prices by the same rules, routes and pages as a tenant admin manages own ones, under `/service/`. Per-user tokens are for own providers only. A global model is published only with all four prices (0 is allowed), else 409 `prices_missing`.
+
+- **Assignment** to a tenant: all published models or a chosen set; `rpm`, `concurrency`, `budget`, `tokens_in`, `tokens_out`, each a number or unlimited; a class `high`, `normal` or `low`; a warning level in percent (1-99, default 80).
+- An assignment gives nobody access: the tenant's policies do. A request must pass the policy **and** the assignment, whose counters the whole tenant shares, so a policy can tighten and never loosen. Both are checked and taken in one step: a refused request counts nowhere.
+- An assignment counts also without a limit, so a budget set later covers the whole month. Withdrawing and assigning again resets nothing.
+- **Tenant admins see** the provider's name, its models with APIs and prices, whether it is healthy, and their own limits and use. Never address, key, endpoints, class, load, or anything of other tenants. Headers with an upstream's rate limits are removed from answers.
+- **Withdrawing** a provider or model keeps the policy blocks; they grant nothing until it is assigned again.
+- A tenant's **own model wins** over a global one of the same public name; the admin sees that the global one is hidden.
+- **Isolation at the shared key:** session pins, stored responses and their owners are kept per tenant, and a stored response is bound to its endpoint *and* the endpoint's owner. A prompt cache of a model server is shared: `cache_read` and the response time can tell that someone sent the same beginning of a prompt before, never what or who.
+
+**Priority on shared endpoints.** Slots, health and the queue of a global endpoint belong to all tenants. A free slot goes to the best assignment class; within it tenants take turns, where every slot a tenant gets counts as its turn; within a tenant to the order of step 4. At most 256 requests wait per provider and tenant, and beyond 4,096 per provider only tenants with fewer than 16 waiting may add one; else `endpoint_busy`. A lower class can wait behind a higher one until its 30 s are over.
+
+**Monthly limits** (step 5 for the rule)
+
+- An assignment's month is in the server's `timezone`, a policy's in the policy's.
+- What policies counted is stored in the tenant's database together with the usage rows; two months are kept.
+- **Ledger:** what tenants used of global models, in `service.db`: per tenant, day, provider and model the requests, how many of them were estimated, the four token counts and the cost. It is what invoices come from and what an assignment's month is counted from after a restart. It names no user, no retention removes it, and no tenant admin can change it.
+- Spending waits in memory until it is written. While it cannot be written, requests to global models get 503 `no_endpoint_available`; amounts are not lost while the server runs and never counted twice; a crash loses at most what was not written yet.
+- 403 `monthly_limit_reached`, not 429, because clients repeat a 429. The text names the limit (budget, input tokens, output tokens), says "your organization's" for an assignment, and gives the end of the month.
+- **Warnings:** state `warning` from the level on, `used_up` at the limit. The level is a field of the assignment, and one setting of the tenant for its policies. `GET /me/budgets` lists the caller's limits, on an admin key also the assignments'. The web UI shows them with a banner; the desktop app asks every 5 minutes and after each connect, and notifies. A limit lowered below its use writes no `limit.*` entry; the change itself is audited.
+
+**Invites.** Creating one asks: **One person** or **Several people (seats)**.
+
+- A seat code has 1-1,000 seats, an expiry date at most a year ahead, groups the new users join, and an optional date on which their access ends. It never makes an admin. Each join creates a user (display name "<first name> <last name>") and takes one seat in one transaction. The admin sees seats used and who joined, and can close the code. A deleted user gives no seat back; a second computer needs an invite for one person.
+- A user may have an **access end date**, set by the seat code and editable by the admin; after it the user counts as disabled and connections close. Users with an end date do not count as the last admin.
+
+**Pages of a service admin:** Tenants (list, create, detail with status, contact, quotas, assignments and "Invite an admin"; "Open" shows the tenant's admin pages under a bar "You are in <name> as service admin. Changes are in its audit log."), Providers, Prices, Invoices (month and tenant, CSV) and usage, Service admins, Security, Settings. A tenant admin sees global providers read-only on Providers and uses them in the policy editor like own ones.
+
+**Audit and export.** The service's log holds what service admins change in the service, logins of service admins and dropped logins; each tenant's log everything of that tenant. One export file; every line has `tenant` (slug, `null` for the service). A login for an unknown tenant is in the service's log.
+
 ## Assumptions & contingencies
 
 - **Individual beats group:** a user's own path replaces group paths for that model, instead of the two adding up. Chosen so one person can be restricted below their group.
 - **Group limits count per member** unless the block is set to shared.
-- **Costs are estimates** from prices the admin enters. Provider extras such as web-search fees are not included.
+- **Costs are estimates** from prices the admin enters, and so is what a budget compares. A model has one set of prices, so an own model with a fallback at another vendor reports one price for both. Provider extras such as web-search fees are not included.
 - **Provider certificates:** OpenAI, Anthropic and OpenRouter use P-256 certificates and reject P-384 post-quantum exchange (tested 2026-12-28). Accepted, because upstream encryption is not enforced.
 - **No FIPS validation:** russh takes ML-KEM and P-384 from unvalidated Rust crates. This is an internal security target, not a certification.
 - **`ssh-mldsa87-p384` is still an IETF draft.** If a russh upgrade changes the format, users re-join with new invites and the server gets a new host key.
 - **Local programs share the user's access.** Anything running on a user's computer can use the open port and spend that user's limits. The guard blocks web pages, not local processes.
-- **`item_reference` in Responses input** names an item stored under the upstream key (shared, unless the provider requires per-user tokens) and is passed on without an ownership check, because common SDKs send it for every stored conversation. The ids are long random values that appear only in the owner's own traffic.
+- **`item_reference` in Responses input** names an item stored under the upstream key (shared, unless the provider requires per-user tokens) and is passed on without an ownership check, because common SDKs send it for every stored conversation. The ids are long random values that appear only in the owner's own traffic. For global providers this holds across tenants too.
 - **Provider features change.** A provider can add a field or tool that chooses a model GateKeeper does not know about. An admin who depends on a model staying closed also restricts the provider key itself.
 - **Per-user tokens: the choice is fixed when the switch is first turned on,** not when the provider is added: providers that exist before have no choice yet, and no token can exist before that moment.
 - **"Keep" trusts admin sessions with tokens:** a stolen admin session can collect the tokens of such a provider by moving an endpoint. The admin accepts this per provider; the move is a warning in the audit log. With `delete` an admin session never learns a stored token.
