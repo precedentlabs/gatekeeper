@@ -7,6 +7,7 @@ use gk_policy::Target;
 use jiff::Timestamp;
 use reqwest::Url;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{Change, column, name, name_is_free, policies};
@@ -36,6 +37,7 @@ pub struct Provider {
 }
 
 /// An endpoint without its API key.
+#[derive(Serialize)]
 pub struct Endpoint {
     pub id: i64,
     pub provider_id: i64,
@@ -55,6 +57,7 @@ pub struct Endpoint {
     pub discovered: Vec<Discovered>,
 }
 
+#[derive(Serialize)]
 pub struct Discovered {
     pub upstream_name: String,
     /// Unix milliseconds.

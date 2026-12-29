@@ -72,19 +72,25 @@ impl Conns {
         })
     }
 
-    /// Call after the change is committed.
-    pub fn close_user(&self, user_id: i64) {
-        self.close(|conn| conn.user_id == user_id);
+    /// Call after the change is committed. The connection `spared` stays open.
+    pub fn close_user(&self, user_id: i64, spared: Option<u64>) {
+        self.close(|id, conn| conn.user_id == user_id && Some(id) != spared);
     }
 
-    /// Call after the change is committed.
-    pub fn close_key(&self, key_id: i64) {
-        self.close(|conn| conn.key_id == key_id);
+    /// Call after the change is committed. The connection `spared` stays open.
+    pub fn close_key(&self, key_id: i64, spared: Option<u64>) {
+        self.close(|id, conn| conn.key_id == key_id && Some(id) != spared);
     }
 
-    fn close(&self, matches: impl Fn(&Conn) -> bool) {
-        for conn in self.open.lock().values().filter(|conn| matches(conn)) {
-            conn.close.cancel();
+    pub fn close_conn(&self, conn_id: u64) {
+        self.close(|id, _| id == conn_id);
+    }
+
+    fn close(&self, matches: impl Fn(u64, &Conn) -> bool) {
+        for (&id, conn) in &*self.open.lock() {
+            if matches(id, conn) {
+                conn.close.cancel();
+            }
         }
     }
 }
@@ -107,17 +113,27 @@ mod tests {
     }
 
     #[test]
-    fn closes_only_the_connections_of_the_user_or_key() {
+    fn closes_only_the_connections_it_is_asked_for() {
         let conns = Arc::new(Conns::new(STARTED));
         let laptop = register(&conns, 1, 10);
         let desktop = register(&conns, 1, 11);
+        let second = register(&conns, 1, 11);
         let other = register(&conns, 2, 20);
-        let closed = || [&laptop, &desktop, &other].map(|conn| conn.close.is_cancelled());
+        let all = [&laptop, &desktop, &second, &other];
+        let closed = || all.map(|conn| conn.close.is_cancelled());
 
-        conns.close_key(11);
-        assert_eq!(closed(), [false, true, false]);
-        conns.close_user(1);
-        assert_eq!(closed(), [true, true, false]);
+        conns.close_key(11, Some(desktop.conn_id));
+        assert_eq!(closed(), [false, false, true, false]);
+        conns.close_user(1, Some(laptop.conn_id));
+        assert_eq!(closed(), [false, true, true, false]);
+        conns.close_conn(laptop.conn_id);
+        assert_eq!(closed(), [true, true, true, false]);
+
+        let [key, user] = [register(&conns, 3, 30), register(&conns, 4, 40)];
+        conns.close_key(30, None);
+        conns.close_user(4, None);
+        assert!(key.close.is_cancelled() && user.close.is_cancelled());
+        assert!(!other.close.is_cancelled());
     }
 
     #[test]

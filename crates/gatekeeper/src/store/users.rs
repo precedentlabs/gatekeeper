@@ -4,15 +4,17 @@ use gk_policy::Target;
 use gk_proto::username;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Change, keep_an_admin, name_is_free, policies};
+use super::{Change, keep_an_admin, name, name_is_free, policies};
 use crate::{audit::Actor, error::ApiError};
 
 /// The rule of [`username::is_valid`], for people.
 pub const USERNAME_RULE: &str = "A username has 1 to 32 characters: a-z, 0-9, dot, hyphen and \
                                  underscore. The name join is reserved.";
 
+#[derive(Serialize)]
 pub struct User {
     pub id: i64,
     pub username: String,
@@ -23,6 +25,7 @@ pub struct User {
 }
 
 /// Everything about a user that can change.
+#[derive(Deserialize)]
 pub struct UserUpdate {
     pub display_name: String,
     pub enabled: bool,
@@ -80,6 +83,7 @@ pub fn create(
     if !username::is_valid(username) {
         return Err(ApiError::InvalidRequest(USERNAME_RULE));
     }
+    let display_name = name::display(display_name)?;
     name_is_free(
         transaction
             .prepare_cached(
@@ -110,6 +114,7 @@ pub fn update(
         display_name,
         enabled,
     } = update;
+    let display_name = name::display(display_name)?;
     keep_an_admin(transaction, || {
         transaction
             .prepare_cached("UPDATE user SET display_name = ?2, enabled = ?3 WHERE id = ?1")?

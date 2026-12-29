@@ -60,6 +60,22 @@ test("publishing again after refused prices makes no second model", async () => 
   ]);
 });
 
+test("a long upstream name leaves a display name that the server takes", () => {
+  // 200 characters, each two UTF-16 units: cutting by units would leave 50, or half of one.
+  const upstream = "\u{1f999}".repeat(200);
+  show(
+    <ModelDialog
+      provider={golden.providers[0]!}
+      target={{ upstream }}
+      models={golden.models}
+      prices={golden.prices}
+      onClose={vi.fn()}
+    />,
+  );
+  const name = screen.getByLabelText<HTMLInputElement>("Display name");
+  expect(name.value).toBe("\u{1f999}".repeat(100));
+});
+
 test.each<[string, (user: UserEvent) => Promise<void>, string | null]>([
   ["a new key", (user) => user.type(screen.getByLabelText("API key"), "sk-new"), "sk-new"],
   [

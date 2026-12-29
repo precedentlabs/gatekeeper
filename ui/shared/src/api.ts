@@ -1,5 +1,6 @@
 /**
- * JSON of the management API under `/gatekeeper/api`; mirrors `crates/gatekeeper/src/api/*.rs`.
+ * JSON of the management API under `/gatekeeper/api`. The server's side is the serde types of
+ * `crates/gatekeeper/src/api/*.rs` and `crates/gatekeeper/src/store/*.rs`.
  * Times are unix milliseconds, prices integer micro-USD, costs integer nano-USD. Writes answer with
  * the stored resource, deletes with 204.
  */

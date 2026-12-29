@@ -301,8 +301,8 @@ export const golden = {
           running: 1,
           health: "healthy",
           discovered: [
-            { upstream_name: "claude-sonnet-4-5", last_seen: 1_798_455_600_000 },
             { upstream_name: "claude-haiku-4-5", last_seen: 1_798_455_600_000 },
+            { upstream_name: "claude-sonnet-4-5", last_seen: 1_798_455_600_000 },
           ],
         },
       ],
@@ -563,12 +563,12 @@ export const golden = {
           to: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002",
         },
         {
-          from: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002",
-          to: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
-        },
-        {
           from: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001",
           to: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+        },
+        {
+          from: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0002",
+          to: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0003",
         },
       ],
     },
@@ -929,6 +929,17 @@ export const golden = {
             concurrency: 4,
             windows: "always",
             qos: "high",
+          },
+          {
+            public_name: "qwen3-coder",
+            provider: "local",
+            via: "group",
+            policy: "Engineering",
+            block_id: "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+            rpm: null,
+            concurrency: null,
+            windows: "always",
+            qos: "normal",
           },
           {
             public_name: "qwen3-coder",

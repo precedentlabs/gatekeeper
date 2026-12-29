@@ -6,6 +6,7 @@ use gk_proto::crypto;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use russh::keys::PublicKey;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -17,8 +18,10 @@ use crate::{
     error::ApiError,
 };
 
+#[derive(Serialize)]
 pub struct UserKey {
     pub id: i64,
+    #[serde(skip)]
     pub user_id: i64,
     pub name: String,
     pub fingerprint: String,
@@ -35,6 +38,7 @@ pub struct NewKey<'a> {
 }
 
 /// Everything about a key that can change.
+#[derive(Deserialize)]
 pub struct KeyUpdate {
     pub name: String,
     pub is_admin: bool,

@@ -14,6 +14,7 @@ pub mod policies;
 pub mod prices;
 pub mod providers;
 pub mod settings;
+pub mod usage_report;
 pub mod users;
 
 use jiff::Timestamp;

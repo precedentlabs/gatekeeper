@@ -3,7 +3,8 @@
 use foldhash::{HashSet, HashSetExt as _};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 
 use super::Change;
 use crate::{audit::Actor, error::ApiError, prices::Prices};
@@ -15,6 +16,7 @@ pub struct PriceRow {
     pub prices: Prices,
 }
 
+#[derive(Serialize)]
 pub struct PriceListing {
     pub model_id: i64,
     pub endpoint_id: i64,
@@ -25,6 +27,7 @@ pub struct PriceListing {
     pub provider: String,
     pub endpoint_name: String,
     pub upstream_name: String,
+    #[serde(flatten)]
     pub prices: Prices,
 }
 
@@ -109,7 +112,7 @@ pub fn put(
                 prices.cache_write,
                 prices.output
             ])?;
-        Change::edited("price", &target, audited(&old), audited(prices)).append(
+        Change::edited("price", &target, json!(old), json!(prices)).append(
             transaction,
             now,
             actor,
@@ -133,16 +136,6 @@ fn stored(
         Ok((row.get(0)?, from_row(row, 1)?))
     })
     .optional()
-}
-
-/// The prices under their names in the API.
-fn audited(prices: &Prices) -> Value {
-    json!({
-        "price_in": prices.input,
-        "price_cache_read": prices.cache_read,
-        "price_cache_write": prices.cache_write,
-        "price_out": prices.output,
-    })
 }
 
 #[cfg(test)]

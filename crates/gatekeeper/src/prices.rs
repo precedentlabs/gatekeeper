@@ -1,6 +1,8 @@
 //! Prices and the cost formula, for reports only: no request is refused because of its cost. The
 //! only place that knows "not priced" from "free".
 
+use serde::Serialize;
+
 /// Tokens of one request, each counted in exactly one field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -11,11 +13,15 @@ pub struct Usage {
 }
 
 /// Micro-USD per 1M tokens, never negative. `None` is not priced, `Some(0)` is free.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Prices {
+    #[serde(rename = "price_in")]
     pub input: Option<i64>,
+    #[serde(rename = "price_cache_read")]
     pub cache_read: Option<i64>,
+    #[serde(rename = "price_cache_write")]
     pub cache_write: Option<i64>,
+    #[serde(rename = "price_out")]
     pub output: Option<i64>,
 }
 
