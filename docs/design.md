@@ -363,7 +363,7 @@ Run from the repo root. Prerequisites: current stable Rust, Node 26 LTS, `cargo 
 
 ```
 npm ci --ignore-scripts --prefix ui && npm run build --prefix ui
-cargo test --workspace --exclude gatekeeper-desktop
+cargo test --workspace
 npm test --prefix ui
 npm run e2e --prefix ui
 cargo build -p gatekeeper-desktop
