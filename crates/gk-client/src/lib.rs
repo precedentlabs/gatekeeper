@@ -28,7 +28,7 @@ pub enum ClientError {
     #[error("the server did not answer in time")]
     Timeout,
     #[error("connection failed: {0}")]
-    Connection(#[from] russh::Error),
+    Connection(#[from] Box<russh::Error>),
     #[error("the join request failed: {0}")]
     Http(#[from] hyper::Error),
     /// The server's own error code and message, for example `invalid_invite`.
@@ -36,4 +36,10 @@ pub enum ClientError {
     InviteRefused { code: String, message: String },
     #[error("the server gave an unexpected answer to the invite")]
     UnexpectedReply,
+}
+
+impl From<russh::Error> for ClientError {
+    fn from(error: russh::Error) -> Self {
+        Self::Connection(Box::new(error))
+    }
 }

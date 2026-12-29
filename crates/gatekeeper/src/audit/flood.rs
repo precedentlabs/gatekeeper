@@ -34,6 +34,10 @@ pub(super) struct Source {
 
 /// The sources whose first refusal was written less than [`WINDOW`] ago.
 #[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "clients choose the keys; SipHash resists collision attacks"
+)]
 pub(super) struct Flood {
     /// Refusals that were not written, by source.
     counts: HashMap<Arc<Source>, i64>,

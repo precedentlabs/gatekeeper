@@ -1,7 +1,8 @@
 //! The policy document: one shape for the database, the management API and the engine.
 
-use std::{collections::HashMap, num::NonZeroU32};
+use std::num::NonZeroU32;
 
+use foldhash::HashMap;
 use jiff::civil::Time;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

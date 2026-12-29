@@ -33,8 +33,8 @@ Lints are configured in `[workspace.lints]` (root `Cargo.toml`, inherited by eve
 this file does not repeat them. Never pass `-W clippy::…` group flags: they override the `allow`
 entries. The run must be clean. A duplicate crate version goes into `allowed-duplicate-crates` only
 when no newer upstream release clears it. Fix lints in code; `#[expect(lint, reason = "…")]` only on
-the narrowest item when a fix makes the code worse, never on a crate or module. A new rule a lint can
-enforce goes into that configuration, not here.
+the narrowest item when a fix makes the code worse, never on a crate or module (a test module may carry
+one). A new rule a lint can enforce goes into that configuration, not here.
 
 Iterate with `cargo check -p <crate>` or a filtered `cargo test -p <crate> <name>`; run the full
 gate once before you finish. Parallel agents build with their own `CARGO_TARGET_DIR=target/<name>`.

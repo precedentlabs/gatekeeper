@@ -1,10 +1,8 @@
 //! The rules a policy graph has to follow.
 
-use std::{
-    collections::{HashMap, HashSet},
-    hash::BuildHasher,
-};
+use std::hash::BuildHasher;
 
+use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use uuid::Uuid;
 
 use crate::document::{Block, Policy, Target};
@@ -39,9 +37,10 @@ pub enum GraphRule {
 
 /// Checks every graph rule; `model_provider` maps each model to its provider. Blocks without links
 /// are fine: they grant nothing. The error is the first broken rule.
+#[expect(clippy::disallowed_types, reason = "the caller chooses the hasher")]
 pub fn validate<S: BuildHasher>(
     policy: &Policy,
-    model_provider: &HashMap<i64, i64, S>,
+    model_provider: &std::collections::HashMap<i64, i64, S>,
 ) -> Result<(), GraphError> {
     let mut blocks = HashMap::with_capacity(policy.blocks.len());
     let mut subjects = HashSet::new();
@@ -142,7 +141,7 @@ pub mod tests {
     }
 
     fn check(policy: &Policy) -> Result<(), Broken> {
-        let model_provider = HashMap::from([(100, 10), (101, 10), (200, 20)]);
+        let model_provider = HashMap::from_iter([(100, 10), (101, 10), (200, 20)]);
         validate(policy, &model_provider)
             .map_err(|error| (error.block.map(|id| id.as_u128()), error.rule))
     }

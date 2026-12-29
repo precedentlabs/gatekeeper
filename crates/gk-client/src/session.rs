@@ -98,12 +98,12 @@ impl Session {
             _ended: ended.clone().drop_guard(),
         };
         let socket = Socket::new(stream, &ended);
-        let mut handle = client::connect_stream(Arc::new(config()), socket, handler)
+        let mut handle = Box::pin(client::connect_stream(Arc::new(config()), socket, handler))
             .await
             .map_err(|error| match error {
                 russh::Error::UnknownKey => ClientError::HostKeyMismatch,
                 russh::Error::NoCommonAlgo { .. } => ClientError::NoCommonAlgorithm,
-                error => ClientError::Connection(error),
+                error => error.into(),
             })?;
 
         match handle
@@ -139,7 +139,7 @@ impl Session {
         &self,
         host: &str,
         originator: SocketAddr,
-    ) -> Result<Channel<Msg>, russh::Error> {
+    ) -> Result<Channel<Msg>, Box<russh::Error>> {
         self.handle
             .channel_open_direct_tcpip(
                 host,
@@ -148,6 +148,7 @@ impl Session {
                 originator.port().into(),
             )
             .await
+            .map_err(Box::new)
     }
 }
 

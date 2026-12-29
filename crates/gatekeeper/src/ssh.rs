@@ -6,7 +6,6 @@
 mod accept;
 
 use std::{
-    collections::HashMap,
     future::ready,
     net::IpAddr,
     sync::{
@@ -18,6 +17,7 @@ use std::{
 
 use anyhow::Context as _;
 use axum::{Extension, Router};
+use foldhash::HashMap;
 use gk_proto::{JOIN_HOST, JOIN_USER, TUNNEL_HOST, TUNNEL_PORT, crypto, username};
 use http::Extensions;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
@@ -373,7 +373,7 @@ impl Handler {
             verified: None,
             access: None,
             channels,
-            running: HashMap::new(),
+            running: HashMap::default(),
             login: Some(login),
         }
     }
@@ -724,7 +724,7 @@ mod tests {
         let mut config = client::Config::default();
         config.preferred = crypto::preferred();
         config.window_size = 0;
-        let mut handle = client::connect(Arc::new(config), running.address(), Client)
+        let mut handle = Box::pin(client::connect(Arc::new(config), running.address(), Client))
             .await
             .expect("connects");
         let key = PrivateKeyWithHashAlg::new(Arc::clone(key), None);

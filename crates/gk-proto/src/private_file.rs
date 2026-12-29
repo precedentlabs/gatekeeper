@@ -28,6 +28,10 @@ pub fn create(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// Reads the secret at `path`. On Unix it fails with `PermissionDenied` when anyone but the owner
 /// has access to the file.
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous by contract: for CLI commands, server start on the blocking pool and client keys"
+)]
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     #[cfg(unix)]
@@ -50,6 +54,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        unix,
+        expect(clippy::disallowed_methods, reason = "a test without a runtime")
+    )]
     fn creates_once_and_never_overwrites() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("secret");

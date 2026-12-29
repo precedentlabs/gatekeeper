@@ -7,12 +7,29 @@ too-many-arguments-threshold = 5
 too-many-lines-threshold = 100
 cognitive-complexity-threshold = 20
 excessive-nesting-threshold = 4
+# Below the defaults: compact async state machines, errors, enums and arguments.
+future-size-threshold = 4096
+large-error-threshold = 65 # rusqlite::Error has 64, and its closures must return it
+enum-variant-size-threshold = 128
+pass-by-value-size-limit = 128
+avoid-breaking-exported-api = false # no crate is published; without this, `pub` functions escape the limits
 
 disallowed-types = [
     { path = "std::sync::Mutex", reason = "use parking_lot::Mutex: no poisoning paths, faster uncontended" },
     { path = "std::sync::RwLock", reason = "use parking_lot::RwLock: no poisoning paths, faster uncontended" },
     { path = "std::sync::Condvar", reason = "use parking_lot::Condvar" },
     { path = "std::collections::LinkedList", reason = "terrible cache locality; use VecDeque or Vec" },
+    # Foldhash does not claim to resist an interactive attacker, in either variant.
+    { path = "std::collections::HashMap", reason = "SipHash is slow; use foldhash::HashMap, but keep SipHash with an #[expect] where anyone without an admin key chooses the keys" },
+    { path = "std::collections::HashSet", reason = "SipHash is slow; use foldhash::HashSet, but keep SipHash with an #[expect] where anyone without an admin key chooses the keys" },
+    { path = "tokio::sync::Mutex", reason = "heavyweight; use parking_lot::Mutex or message passing unless held across .await" },
+    { path = "tokio::sync::RwLock", reason = "heavyweight; use parking_lot::RwLock, ArcSwap or watch unless held across .await" },
+    # Blocking I/O: an #[expect] says why it is off the runtime (CLI, start, blocking pool).
+    { path = "std::fs::File", reason = "blocks a runtime thread; use tokio::fs::File or spawn_blocking" },
+    { path = "std::net::TcpStream", reason = "blocks a runtime thread; use tokio::net::TcpStream" },
+    { path = "std::net::TcpListener", reason = "blocks a runtime thread; use tokio::net::TcpListener" },
+    { path = "std::net::UdpSocket", reason = "blocks a runtime thread; use tokio::net::UdpSocket" },
+    { path = "std::process::Command", reason = "blocks a runtime thread; use tokio::process::Command" },
 ]
 
 # Added: enforce design and AGENTS.md rules that were prose.
@@ -21,6 +38,19 @@ disallowed-methods = [
     { path = "russh::server::run_stream", reason = "detaches the session; use start_stream, which ends when dropped" },
     { path = "russh::server::Server::run_on_socket", reason = "no pre-auth limits; use the accept loop in ssh/accept.rs" },
     { path = "russh::server::Server::run_on_address", reason = "no pre-auth limits; use the accept loop in ssh/accept.rs" },
+    { path = "reqwest::get", reason = "a new Client per call, without pool; share the reqwest::Client of AppState" },
+    { path = "reqwest::Client::new", reason = "no timeouts, follows redirects; share the reqwest::Client of AppState" },
+    # `allow-invalid`: the `blocking` feature is off.
+    { path = "reqwest::blocking::get", allow-invalid = true, reason = "blocks a runtime thread and builds a new Client per call" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "synchronous DNS blocks a runtime thread; use tokio::net::lookup_host" },
+    { path = "std::fs::read", reason = "blocks a runtime thread; use tokio::fs::read or spawn_blocking" },
+    { path = "std::fs::read_to_string", reason = "blocks a runtime thread; use tokio::fs::read_to_string or spawn_blocking" },
+    { path = "std::fs::write", reason = "blocks a runtime thread; use tokio::fs::write or spawn_blocking" },
+    { path = "std::fs::metadata", reason = "blocks a runtime thread; use tokio::fs::metadata or spawn_blocking" },
+    { path = "std::fs::read_dir", reason = "blocks a runtime thread; use tokio::fs::read_dir or spawn_blocking" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "no backpressure, unbounded memory with a slow client; use a bounded mpsc::channel" },
+    { path = "serde_json::from_reader", reason = "reads byte by byte without a buffer; read into memory, then from_slice or from_str" },
+    { path = "regex::Regex::new", reason = "expensive to compile; keep it in a std::sync::LazyLock with an #[expect]" },
 ]
 
 # Upstream duplicates only; re-check for a newer release before adding one.

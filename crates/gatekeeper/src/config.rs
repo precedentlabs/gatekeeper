@@ -117,6 +117,10 @@ impl Config {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only CLI commands read the config, before any server task exists"
+    )]
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let context = || format!("reading the config {}", path.display());
         let text = std::fs::read_to_string(path).with_context(context)?;
@@ -136,6 +140,10 @@ impl Config {
     }
 
     /// Creates the file; never overwrites one.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "only `gatekeeper init` writes the config; no server runs in that process"
+    )]
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(self).context("rendering the config")?;
         File::create_new(path)
@@ -202,6 +210,7 @@ impl From<PublicAddress> for String {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "tests without a runtime")]
 mod tests {
     use super::*;
 

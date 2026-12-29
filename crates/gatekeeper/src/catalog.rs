@@ -1,7 +1,8 @@
 //! Published models and the endpoints that serve them, as the proxy sees them.
 
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{num::NonZeroU32, sync::Arc};
 
+use foldhash::HashMap;
 use http::{HeaderName, HeaderValue};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};

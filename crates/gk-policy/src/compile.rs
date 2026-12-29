@@ -1,12 +1,8 @@
 //! Turns policy graphs into the paths of every user to every model.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    num::NonZeroU32,
-    slice,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, num::NonZeroU32, slice, sync::Arc};
 
+use foldhash::{HashMap, HashMapExt as _};
 use uuid::Uuid;
 
 use crate::{
@@ -269,8 +265,8 @@ pub mod tests {
     pub fn compile(policies: Vec<Policy>) -> Compiled {
         let set = PolicySet {
             policies,
-            group_members: HashMap::from([(1, vec![1, 2]), (2, vec![1, 2])]),
-            published: HashMap::from([(100, 10), (101, 10), (200, 20)]),
+            group_members: HashMap::from_iter([(1, vec![1, 2]), (2, vec![1, 2])]),
+            published: HashMap::from_iter([(100, 10), (101, 10), (200, 20)]),
         };
         for policy in &set.policies {
             validate(policy, &set.published).expect("a valid policy");
@@ -394,7 +390,7 @@ pub mod tests {
 
         let mut set = PolicySet {
             policies: vec![direct(ALICE, GPT)],
-            published: HashMap::from([(100, 10)]),
+            published: HashMap::from_iter([(100, 10)]),
             ..PolicySet::default()
         };
         assert!(Engine::compile(&set).can_use(1, 100));

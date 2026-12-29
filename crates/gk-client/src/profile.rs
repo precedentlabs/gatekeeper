@@ -140,6 +140,10 @@ impl Profiles {
 }
 
 /// Waits for other processes that change the profiles in `dir`; dropping the result lets them on.
+#[expect(
+    clippy::disallowed_types,
+    reason = "synchronous profile API: no tunnel task calls it, only the CLI or a blocking pool"
+)]
 fn lock(dir: &Path) -> Result<fs::File, ClientError> {
     let path = dir.join(LOCK_NAME);
     let lock = || {
@@ -152,6 +156,10 @@ fn lock(dir: &Path) -> Result<fs::File, ClientError> {
 }
 
 impl File {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous profile API: no tunnel task calls it, only the CLI or a blocking pool"
+    )]
     fn read(dir: &Path) -> Result<Self, ClientError> {
         let path = dir.join(FILE_NAME);
         match fs::read_to_string(&path) {
@@ -181,6 +189,7 @@ impl File {
 }
 
 #[cfg(test)]
+#[expect(clippy::disallowed_methods, reason = "tests without a runtime")]
 mod tests {
     use super::*;
 

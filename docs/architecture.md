@@ -200,8 +200,8 @@ pub struct Window { pub days: Vec<Weekday>, pub from: Time, pub to: Time }
 pub enum Qos { High, Normal, Low }                // Ord: High first; default Normal
 pub enum Counting { PerMember, Shared }
 
-pub struct PolicySet { pub policies: Vec<Policy>, pub group_members: HashMap<i64, Vec<i64>>,
-                       pub published: HashMap<i64, i64> }      // model_id -> provider_id
+pub struct PolicySet { pub policies: Vec<Policy>, pub group_members: foldhash::HashMap<i64, Vec<i64>>,
+                       pub published: foldhash::HashMap<i64, i64> }      // model_id -> provider_id
 pub fn validate(p: &Policy, model_provider: &HashMap<i64, i64>) -> Result<(), GraphError>;
 pub struct GraphError { pub block: Option<Uuid>, pub rule: GraphRule }
 

@@ -904,6 +904,7 @@ dependencies = [
  "bytes",
  "clap",
  "directories",
+ "foldhash",
  "futures-util",
  "gk-client",
  "gk-policy",
@@ -1004,6 +1005,7 @@ dependencies = [
 name = "gk-policy"
 version = "0.1.0"
 dependencies = [
+ "foldhash",
  "jiff",
  "parking_lot 0.13.0",
  "serde",
