@@ -654,6 +654,7 @@ async fn an_occupied_port_is_named() {
         ("all IPv6 addresses", all_v6, true, v6, false),
         ("all addresses, for IPv6", all_v6, false, v6, false),
         ("another address", v6, true, v4, true),
+        ("all IPv6 addresses, for IPv4", all_v6, true, v4, true),
     ] {
         let holder = SocketAddr::new(holder, 0);
         let occupied = Socket::new(Domain::for_address(holder), Type::STREAM, None);
