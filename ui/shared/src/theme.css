@@ -41,6 +41,13 @@
   --kind-cache-write: light-dark(#8f4fc4, #c39be6);
 }
 
+/* Paper is light. */
+@media print {
+  :root {
+    color-scheme: light;
+  }
+}
+
 /* Tailwind's own palette, shadows and scales are removed, so only the roles above are usable. */
 @theme inline {
   --color-*: initial;
