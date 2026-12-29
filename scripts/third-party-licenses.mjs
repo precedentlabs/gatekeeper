@@ -63,6 +63,12 @@ const outside = [
     user: "nsis_tauri_utils 0.6.1 (Windows installer; built with the crates nsis-plugin, semver and windows-sys, MIT or Apache-2.0)",
   },
   {
+    // Tauri's bundler puts it into every Linux package.
+    licence: "MIT",
+    file: "scripts/licences/tauri-gstreamer-plugin.txt",
+    user: "gst-plugin-tauri 0.0.2 (Linux packages of the desktop app; built with the crates gstreamer, gstreamer-base, glib, futures and percent-encoding, MIT or Apache-2.0)",
+  },
+  {
     licence: "MIT",
     file: "scripts/licences/shadcn-ui.txt",
     user: "shadcn/ui (components copied into ui/shared/src/components)",

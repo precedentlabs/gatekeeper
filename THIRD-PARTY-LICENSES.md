@@ -10,7 +10,7 @@ node scripts/third-party-licenses.mjs
 ```
 
 It covers 545 Rust crates, linked into the server or the desktop app on at least one of the
-released platforms, 92 npm packages in the web UI and the desktop app, and 5 components that come in
+released platforms, 92 npm packages in the web UI and the desktop app, and 6 components that come in
 neither. A crate that offers a choice of licences is listed under the one taken; an npm package under
 the expression it states. The source of every crate and package, those under MPL-2.0 included, is the
 published one of the named version on <https://crates.io> or <https://www.npmjs.com>.
@@ -23,7 +23,7 @@ published one of the named version on <https://crates.io> or <https://www.npmjs.
 | BSD-3-Clause | 11 |
 | BSL-1.0 | 2 |
 | ISC | 21 |
-| MIT | 218 |
+| MIT | 219 |
 | MIT AND ISC AND BSD-3-Clause | 1 |
 | MIT OR Apache-2.0 | 1 |
 | MPL-2.0 | 5 |
@@ -8457,6 +8457,34 @@ Used by: get-nonce 1.0.1 (npm)
 MIT License
 
 Copyright (c) 2020 Anton Korzunov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+````
+
+### MIT
+
+Used by: gst-plugin-tauri 0.0.2 (Linux packages of the desktop app; built with the crates gstreamer, gstreamer-base, glib, futures and percent-encoding, MIT or Apache-2.0)
+
+````text
+MIT License
+
+Copyright (c) 2017 - Present Tauri Apps Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
