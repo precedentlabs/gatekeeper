@@ -131,6 +131,10 @@ impl Tunnel {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "bind and listen on a local address return at once; the socket is then non-blocking"
+)]
 fn bind(addr: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
     #[cfg(windows)]
     if is_held_on_all_addresses(addr) {
@@ -263,12 +267,14 @@ async fn serve(mut local: TcpStream, peer: SocketAddr, mut current: watch::Recei
                 let _ = channel.close().await;
                 return finish(local, carried).await;
             }
-            Ok(Err(russh::Error::ChannelOpenFailure(reason))) => {
-                tracing::warn!(?reason, "the server refused a channel");
-                break;
-            }
-            // The connection broke; the next one can still serve this.
-            Ok(Err(_)) => session.ended().cancelled().await,
+            Ok(Err(error)) => match *error {
+                russh::Error::ChannelOpenFailure(reason) => {
+                    tracing::warn!(?reason, "the server refused a channel");
+                    break;
+                }
+                // The connection broke; the next one can still serve this.
+                _ => session.ended().cancelled().await,
+            },
             Err(_) => {
                 let refused = local.write_all(UNAVAILABLE).await;
                 finish(local, refused).await;

@@ -220,6 +220,11 @@ fn interrupted() -> rusqlite::Error {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "a test writes and reads its log file on its own runtime"
+)]
 mod tests {
     use std::{
         fs::{self, File},

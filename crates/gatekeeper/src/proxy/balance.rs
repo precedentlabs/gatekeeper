@@ -7,13 +7,14 @@
 //! when a new request or the timer of a waiting one finds that the time has come.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     hash::{DefaultHasher, Hash as _, Hasher as _},
     num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
 
+use foldhash::{HashMap, HashMapExt as _};
 use gk_policy::Qos;
 use moka::sync::Cache;
 use parking_lot::Mutex;

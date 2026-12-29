@@ -195,7 +195,7 @@ pub mod harness {
                 if let Ok((_handle, session)) = server::start_stream(config, stream, handler).await
                 {
                     // A client that leaves is no error here.
-                    let _ = session.await;
+                    let _ = Box::pin(session).await;
                 }
             }
         }
@@ -267,7 +267,7 @@ pub mod harness {
 
     async fn serve_channel(channel: ChannelStream<Msg>, mode: Mode, ends: watch::Sender<usize>) {
         if mode == Mode::AnswerEarly {
-            answer_early(channel).await;
+            Box::pin(answer_early(channel)).await;
         } else {
             echo(channel).await;
         }
@@ -369,6 +369,10 @@ pub mod harness {
     }
 
     /// How many keys a join left in `dir`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test helper: lists a small folder on the test's own runtime"
+    )]
     pub(super) fn key_files(dir: &tempfile::TempDir) -> usize {
         match fs::read_dir(dir.path().join("keys")) {
             Ok(entries) => entries.count(),

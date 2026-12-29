@@ -60,6 +60,10 @@ pub async fn run(server: Arc<Server>, listener: TcpListener, tasks: TaskTracker)
 
 /// Connections without a login, by [`network`]. A join-only connection stays one until it closes.
 #[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "clients choose the keys; SipHash resists collision attacks"
+)]
 pub(super) struct Preauth(Mutex<HashMap<IpAddr, usize>>);
 
 /// A place among the unauthenticated connections; dropping it frees the place.
@@ -148,7 +152,7 @@ impl Connection {
         if let Err(error) = socket.set_nodelay(self.server.config.nodelay) {
             tracing::debug!(%error, "setting TCP_NODELAY failed");
         }
-        let login = self.session(socket, permit).await;
+        let login = Box::pin(self.session(socket, permit)).await;
         // The session is dropped, so nothing can open another channel.
         self.channels.close().await;
         if let Some((login, end)) = login {

@@ -174,6 +174,10 @@ pub mod testing {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test lists its folder on its own runtime"
+)]
 mod tests {
     use std::io;
 

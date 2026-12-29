@@ -24,7 +24,7 @@ use crate::{
 const CSRF_HEADER: &str = "x-gatekeeper-csrf";
 
 struct Blocked<'a> {
-    error: ApiError,
+    error: &'static ApiError,
     reason: &'static str,
     /// The header that was refused.
     value: Option<&'a HeaderValue>,
@@ -73,7 +73,7 @@ fn inspect<'a>(
     for origin in headers.get_all(ORIGIN) {
         if origin.as_bytes().strip_prefix(b"http://") != Some(host.as_bytes()) {
             return Err(Blocked {
-                error: ApiError::OriginNotAllowed,
+                error: &ApiError::OriginNotAllowed,
                 reason: "origin",
                 value: Some(origin),
             });
@@ -84,7 +84,7 @@ fn inspect<'a>(
         && headers.get(CSRF_HEADER).is_none_or(|value| value != "1")
     {
         return Err(Blocked {
-            error: ApiError::CsrfRequired,
+            error: &ApiError::CsrfRequired,
             reason: "csrf",
             value: None,
         });
@@ -94,7 +94,7 @@ fn inspect<'a>(
 
 const fn host_not_allowed(value: Option<&HeaderValue>) -> Blocked<'_> {
     Blocked {
-        error: ApiError::HostNotAllowed,
+        error: &ApiError::HostNotAllowed,
         reason: "host",
         value,
     }
