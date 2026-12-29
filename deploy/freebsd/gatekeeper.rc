@@ -1,0 +1,48 @@
+#!/bin/sh
+#
+# The GateKeeper server. Install in the jail as /usr/local/etc/rc.d/gatekeeper, 0755.
+#
+# PROVIDE: gatekeeper
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# rc.conf(5):
+#   gatekeeper_enable  (bool) YES to start at boot. Default NO.
+#   gatekeeper_config  (path) The config file. Default /var/db/gatekeeper/gatekeeper.toml.
+#
+# daemon(8) runs the server as `gatekeeper`, starts it again 5 s after any exit and passes on the
+# SIGTERM of a stop. The supervisor writes the log (-o) and opens it anew on newsyslog's SIGHUP (-H).
+
+. /etc/rc.subr
+
+name=gatekeeper
+desc="GateKeeper LLM gateway"
+rcvar=gatekeeper_enable
+
+load_rc_config $name
+
+: "${gatekeeper_enable:=NO}"
+: "${gatekeeper_config:=/var/db/gatekeeper/gatekeeper.toml}"
+
+gatekeeper_server=/opt/gatekeeper/current/gatekeeper
+gatekeeper_run_dir=/var/run/gatekeeper
+gatekeeper_log=/var/log/gatekeeper/server.log
+
+pidfile=${gatekeeper_run_dir}/daemon.pid
+procname=/usr/sbin/daemon
+command=/usr/sbin/daemon
+command_args="-f -H -r -R 5 -u gatekeeper -P ${pidfile} -p ${gatekeeper_run_dir}/server.pid \
+-o ${gatekeeper_log} /usr/bin/env NO_COLOR=1 ${gatekeeper_server} serve --config ${gatekeeper_config}"
+required_files="${gatekeeper_config} ${gatekeeper_server}"
+
+start_precmd=gatekeeper_precmd
+
+gatekeeper_precmd()
+{
+	install -d -o root -g wheel -m 0755 "${gatekeeper_run_dir}" "${gatekeeper_log%/*}" || return 1
+	if [ ! -e "${gatekeeper_log}" ]; then
+		install -o root -g wheel -m 0640 /dev/null "${gatekeeper_log}" || return 1
+	fi
+}
+
+run_rc_command "$1"

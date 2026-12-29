@@ -131,6 +131,8 @@ Download the archive for your system from the
 On a Linux system that takes neither `.deb` nor `.rpm` packages, such as Arch, use the command-line
 client, or build the desktop app from source with the command in [AGENTS.md](AGENTS.md).
 
+For a server on FreeBSD, build it with the scripts in [deploy/freebsd](deploy/freebsd/README.md).
+
 The files are not code-signed, so Windows and macOS warn about them. The release notes say how to
 verify a download with `SHA256SUMS` and its build provenance, and how to start it.
 
