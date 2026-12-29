@@ -7,6 +7,9 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { UsageReport } from "../api/usage";
 import { RangePicker } from "./RangePicker";
 
+// Before the imports: modules create date formatters when they load.
+vi.hoisted(() => vi.stubEnv("TZ", "Europe/Berlin"));
+
 vi.mock("recharts", async (original) => ({
   ...(await original<typeof import("recharts")>()),
   // jsdom has no layout to measure.
