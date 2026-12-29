@@ -1,0 +1,247 @@
+//! Which headers pass between client and upstream, and the endpoint's own credential.
+
+use http::{
+    HeaderMap, HeaderName, HeaderValue,
+    header::{AUTHORIZATION, CONNECTION, InvalidHeaderValue},
+};
+
+use crate::catalog::{AuthStyle, Endpoint, Kind};
+
+const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
+
+/// The header that carries `api_key`, if this style sends one. It is marked as sensitive.
+pub fn credential(
+    style: AuthStyle,
+    api_key: &str,
+) -> Result<Option<(HeaderName, HeaderValue)>, InvalidHeaderValue> {
+    let (name, value) = match style {
+        AuthStyle::Bearer => (
+            AUTHORIZATION,
+            HeaderValue::try_from(format!("Bearer {api_key}")),
+        ),
+        AuthStyle::XApiKey => (X_API_KEY, HeaderValue::from_str(api_key)),
+        AuthStyle::None => return Ok(None),
+    };
+    let mut value = value?;
+    value.set_sensitive(true);
+    Ok(Some((name, value)))
+}
+
+/// The headers of the request to `endpoint`: what the client sent, without its credentials and
+/// anything that is about its own connection or identity.
+pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
+    let mut headers = forwarded(client, |name| {
+        matches!(
+            name,
+            "authorization"
+                | "x-api-key"
+                | "api-key"
+                | "cookie"
+                | "host"
+                | "content-length"
+                | "accept-encoding"
+                | "origin"
+                | "referer"
+                | "openai-organization"
+                | "openai-project"
+                | "forwarded"
+        ) || name.starts_with("x-forwarded-")
+    });
+    if endpoint.kind == Kind::Anthropic {
+        headers
+            .entry(ANTHROPIC_VERSION)
+            .or_insert(HeaderValue::from_static("2023-06-01"));
+    }
+    if let Some((name, value)) = &endpoint.credential {
+        headers.insert(name.clone(), value.clone());
+    }
+    headers
+}
+
+/// The headers of the answer to the client. Cross-origin access is never granted, whatever the
+/// upstream says.
+pub fn to_client(upstream: &HeaderMap) -> HeaderMap {
+    forwarded(upstream, |name| {
+        name == "set-cookie" || name.starts_with("access-control-")
+    })
+}
+
+/// A copy without the headers that only concern one connection and those that are `dropped`.
+fn forwarded(headers: &HeaderMap, dropped: impl Fn(&str) -> bool) -> HeaderMap {
+    let mut kept = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        let hop_by_hop = matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade"
+        ) || name.as_str().starts_with("proxy-");
+        if !hop_by_hop && !dropped(name.as_str()) {
+            kept.append(name.clone(), value.clone());
+        }
+    }
+    // `Connection: x-a, x-b` makes those headers hop-by-hop too. One pass over the list, which the
+    // client can make long.
+    for named in headers.get_all(CONNECTION) {
+        for token in named.as_bytes().split(|&byte| byte == b',') {
+            if let Ok(name) = std::str::from_utf8(token.trim_ascii()) {
+                kept.remove(name);
+            }
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::ApiSet;
+
+    fn endpoint(kind: Kind, style: AuthStyle) -> Endpoint {
+        Endpoint {
+            id: 1,
+            name: "e".into(),
+            kind,
+            base_url: "http://upstream/v1".parse().expect("a URL"),
+            credential: credential(style, "secret").expect("a valid key"),
+            apis: ApiSet::default(),
+            priority: 0,
+            weight: 1,
+            max_running: None,
+            enabled: true,
+        }
+    }
+
+    fn map(headers: &[(&'static str, &'static str)]) -> HeaderMap {
+        headers
+            .iter()
+            .map(|&(name, value)| {
+                (
+                    HeaderName::from_static(name),
+                    HeaderValue::from_static(value),
+                )
+            })
+            .collect()
+    }
+
+    fn sent(client: &[(&'static str, &'static str)], kind: Kind, style: AuthStyle) -> HeaderMap {
+        to_upstream(&map(client), &endpoint(kind, style))
+    }
+
+    #[test]
+    fn client_credentials_and_connection_details_stay_here() {
+        for name in [
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "cookie",
+            "host",
+            "content-length",
+            "accept-encoding",
+            "origin",
+            "referer",
+            "openai-organization",
+            "openai-project",
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "proxy-authorization",
+            "proxy-connection",
+            "connection",
+            "keep-alive",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            let sent = sent(&[(name, "x")], Kind::Vllm, AuthStyle::None);
+            assert!(sent.is_empty(), "{name}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn other_request_headers_pass() {
+        let client = [
+            ("content-type", "application/json"),
+            ("user-agent", "codex"),
+            ("anthropic-beta", "a"),
+            ("anthropic-beta", "b"),
+            ("x-forwarded", "x"),
+            ("accept", "text/event-stream"),
+        ];
+        assert_eq!(sent(&client, Kind::Vllm, AuthStyle::None), map(&client));
+    }
+
+    #[test]
+    fn headers_named_by_connection_are_dropped() {
+        let headers = map(&[
+            ("connection", "close, X-Hop"),
+            ("connection", "x-other"),
+            ("x-hop", "1"),
+            ("x-other", "2"),
+            ("x-kept", "3"),
+        ]);
+        let kept = map(&[("x-kept", "3")]);
+        let vllm = endpoint(Kind::Vllm, AuthStyle::None);
+        assert_eq!(to_upstream(&headers, &vllm), kept);
+        assert_eq!(to_client(&headers), kept);
+    }
+
+    #[test]
+    fn only_the_endpoints_credential_is_sent() {
+        let client = [("authorization", "Bearer mine"), ("x-api-key", "mine")];
+        for (style, expected) in [
+            (
+                AuthStyle::Bearer,
+                map(&[("authorization", "Bearer secret")]),
+            ),
+            (AuthStyle::XApiKey, map(&[("x-api-key", "secret")])),
+            (AuthStyle::None, HeaderMap::new()),
+        ] {
+            let sent = sent(&client, Kind::Custom, style);
+            assert_eq!(sent, expected, "{style:?}");
+            assert!(sent.values().all(HeaderValue::is_sensitive), "{style:?}");
+        }
+        assert!(credential(AuthStyle::Bearer, "a\nb").is_err());
+    }
+
+    #[test]
+    fn anthropic_requests_have_a_version() {
+        let version = |client: &[_], kind| {
+            let sent = sent(client, kind, AuthStyle::None);
+            sent.get(ANTHROPIC_VERSION)
+                .map(|version| version.to_str().expect("text").to_owned())
+        };
+        let own = [("anthropic-version", "2030-01-01")];
+        assert_eq!(version(&[], Kind::Anthropic).as_deref(), Some("2023-06-01"));
+        assert_eq!(
+            version(&own, Kind::Anthropic).as_deref(),
+            Some("2030-01-01")
+        );
+        assert_eq!(version(&[], Kind::OpenAi), None);
+    }
+
+    #[test]
+    fn response_headers() {
+        let kept = [
+            ("content-type", "text/event-stream"),
+            ("content-length", "5"),
+            ("content-encoding", "gzip"),
+            ("retry-after", "7"),
+            ("x-should-retry", "false"),
+            ("request-id", "r"),
+        ];
+        let dropped = [
+            ("set-cookie", "a=b"),
+            ("access-control-allow-origin", "*"),
+            ("access-control-expose-headers", "x"),
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("trailer", "x"),
+            ("upgrade", "h2c"),
+            ("proxy-authenticate", "Basic"),
+        ];
+        let upstream = map(&[&kept[..], &dropped[..]].concat());
+        assert_eq!(to_client(&upstream), map(&kept));
+    }
+}

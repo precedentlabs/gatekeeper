@@ -143,6 +143,7 @@ pub struct Route {
 
 pub struct Model {
     pub id: i64,
+    pub provider_id: i64,
     pub public_name: Box<str>,
     pub display_name: Box<str>,
     pub description: Box<str>,
@@ -160,6 +161,10 @@ pub struct Catalog {
 impl Catalog {
     pub fn by_name(&self, public_name: &str) -> Option<&Arc<Model>> {
         self.by_name.get(public_name)
+    }
+
+    pub fn models(&self) -> impl Iterator<Item = &Arc<Model>> {
+        self.by_name.values()
     }
 }
 

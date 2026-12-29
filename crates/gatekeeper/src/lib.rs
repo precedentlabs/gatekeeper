@@ -12,6 +12,7 @@ pub mod error;
 pub mod guard;
 pub mod join;
 pub mod prices;
+pub mod proxy;
 pub mod router;
 pub mod seal;
 pub mod server;
