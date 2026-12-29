@@ -110,7 +110,8 @@ None. The pinned seams below take its place.
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings}.rs` | Management routes and their JSON types |
-| `web.rs`, `../build.rs` | Embedded UI; added only by the embed card |
+| `web.rs`, `../build.rs` | Embedded UI |
+| `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
 **`ui/`**
 
@@ -123,7 +124,7 @@ None. The pinned seams below take its place.
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
 | `desktop/src/` | Connections, add, edit |
 | `desktop/src-tauri/src/{main,commands,connections,error,tray,window,secrets}.rs` | Commands, tunnels and profiles, tray, close behaviour, keychain |
-| `e2e/` | Playwright, seeded data, screenshots |
+| `e2e/` | Playwright against the demo server, screenshots |
 
 ---
 
