@@ -151,7 +151,7 @@ pub struct Conns { /* AtomicU64, parking_lot::Mutex<HashMap<u64, Conn>> */ }
 impl Conns {
     pub fn new(started: Timestamp) -> Self;   // ids start at unix seconds x 100,000, unique across restarts
     pub fn register(self: &Arc<Self>, user_id: i64, key_id: i64) -> Option<ConnGuard>; // Drop removes; None at 16 connections of the key
-    pub fn close_user(&self, user_id: i64);
+    pub fn close_user(&self, user_id: i64, spared: Option<u64>); // also close_key; close_conn(conn_id)
     pub fn close_key(&self, key_id: i64);
 }
 pub struct ConnGuard { pub conn_id: u64, pub close: CancellationToken, /* registry */ }
@@ -176,7 +176,7 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub host_fingerprint: Fingerprint,        // goes into every invite
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
-    pub proxy: ProxyState }                    // what only the proxy handlers need (S09)
+    pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 
