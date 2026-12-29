@@ -269,7 +269,7 @@ On completion one `usage` row is stored per admitted request, whatever ended it.
 
 ### 7. Management API
 
-JSON under `/gatekeeper/api`; `ui/shared/src/api.ts` with its golden fixtures is the wire contract. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`.
+JSON under `/gatekeeper/api`; `ui/shared/src/api.ts` with its golden fixtures is the wire contract. `/admin/*` returns 403 `admin_key_required` unless `identity.is_admin_key`. `/service/*` returns 403 `service_admin_required` to a tenant's connection.
 
 Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DELETE` returns 204. Keys live at `/admin/users/{id}/keys/{key_id}`. A username and the provider of an endpoint or model never change after creation. The server creates a policy's id, the client its block ids. An endpoint test answers `{reachable, status, duration_ms, not_public}`, a discovery the endpoint.
 
@@ -286,7 +286,7 @@ Conventions: `POST` creates, `PUT` updates, both return the stored resource; `DE
 - At most 4 usage reports run at once; others wait. All answers under `/gatekeeper/api` carry `nosniff` and `no-store`. A model's description is one line of at most 1,000 characters.
 - The last admin key cannot be deleted, demoted or have its owner disabled: 409 `last_admin_key`.
 - `GET /admin/audit?from&to&kind&severity&user_id&ip&before&limit` (newest first, at most 200 per page) and `GET /admin/audit.jsonl` with the same filters; `GET /admin/access-review` and `.csv` (step 12). Each model path of the review says `token_missing`: the provider requires per-user tokens and the user has no usable one.
-- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days, warn_percent}` (1-99, default 80); the service's (`/service/settings`, step 15): `{public_address, audit_retention_days}`; `PUT` changes only the fields it is sent, in one transaction. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with both periods as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
+- `GET /admin/settings` and `PUT /admin/settings`: `{audit_retention_days, usage_retention_days, warn_percent}` (1-99, default 80); the service's (`/service/settings`, step 15): `{public_address, audit_retention_days}`; `PUT` changes only the fields it is sent, in one transaction. `public_address` is `host:port` or `null` for the config file's value; the periods are whole numbers from 30 to 3650; anything else is 400 `invalid_request`. The answer adds the config file's address and how many entries each period would remove at the next purge. `GET` with every period of the realm as query parameters is a read-only preview for those values, with the same limits; the confirmation dialog uses it before saving.
 
 ### 8. Web UI
 

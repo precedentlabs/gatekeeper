@@ -7,7 +7,7 @@ use axum::{Json, extract::FromRequestParts, response::Response};
 use http::{StatusCode, request::Parts};
 use jiff::Timestamp;
 use rusqlite::{Connection, Transaction};
-use tokio::time::sleep;
+use tokio::{runtime::Handle, time::sleep};
 use tracing::Instrument as _;
 
 use super::extract::Caller;
@@ -15,6 +15,7 @@ use crate::{
     audit::Actor,
     conns::Conns,
     error::ApiError,
+    realm::Realm,
     ssh::Identity,
     state::AppState,
     store::{self, keys::UserKey},
@@ -34,7 +35,7 @@ pub(super) enum Cut {
 
 /// What the key that asks for a change must still be allowed when it is made. The [`Identity`] is
 /// from the login, and a change that took the right away may have been committed since.
-pub(super) trait Right: Send + 'static {
+pub(super) trait Right: Send + Sync + 'static {
     fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError>;
 }
 
@@ -48,7 +49,7 @@ pub(super) struct Own;
 /// the handler names another right.
 pub(super) struct Commit<R: Right = Admin> {
     pub(super) state: Arc<AppState>,
-    pub(super) caller: Caller,
+    pub(super) caller: Arc<Caller>,
     right: PhantomData<R>,
 }
 
@@ -61,13 +62,24 @@ impl<R: Right> FromRequestParts<Arc<AppState>> for Commit<R> {
     ) -> Result<Self, Response> {
         Ok(Self {
             state: Arc::clone(state),
-            caller: Caller::from_request_parts(parts, state).await?,
+            caller: Arc::new(Caller::from_request_parts(parts, state).await?),
             right: PhantomData,
         })
     }
 }
 
 impl<R: Right> Commit<R> {
+    /// Fails without the right. For a request that changes nothing but sends an API key or a user's
+    /// token out: that takes the same right as a change.
+    pub(super) async fn check(&self) -> Result<(), ApiError> {
+        let nothing = Self {
+            state: Arc::clone(&self.state),
+            caller: Arc::clone(&self.caller),
+            right: PhantomData,
+        };
+        nothing.run(|_, _, _| Ok(())).await
+    }
+
     /// [`Self::run_and_cut`] for a change that ends no connection.
     pub(super) async fn run<T: Send + 'static>(
         self,
@@ -115,20 +127,13 @@ impl<R: Right> Commit<R> {
         + 'static,
     ) -> Result<T, ApiError> {
         let Self { state, caller, .. } = self;
-        let caller = Arc::new(caller);
         let task = async move {
-            let asking = Arc::clone(&caller);
-            let write = move |transaction: &Transaction<'_>| {
-                R::check(transaction, &asking.identity)?;
-                change(transaction, Timestamp::now(), (&asking.identity).into())
-            };
-            let written = state.db.write(write).await;
+            let written = write::<R, _>(&state, &caller, change).await;
             let (answer, cut) = written.inspect_err(|error| match error {
                 // Here, because the connection is being closed, and the request goes with it.
                 ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
                 _ => log("a change failed", error),
             })?;
-            let is_own_realm = caller.identity.realm == state.realm;
             let Identity {
                 conn_id,
                 user_id,
@@ -141,8 +146,9 @@ impl<R: Right> Commit<R> {
                 Cut::User(id) => state.conns.close_user(id, Some(conn_id)),
                 Cut::Key(id) => state.conns.close_key(id, Some(conn_id)),
             }
-            // The ids of another realm name others.
-            if is_own_realm && (cut == Cut::User(user_id) || cut == Cut::Key(key_id)) {
+            // In a tenant they are those of someone else when a service admin asks, but no
+            // connection there has the id of the one to close.
+            if cut == Cut::User(user_id) || cut == Cut::Key(key_id) {
                 // Detached: it ends by itself, whether or not anyone still waits for the answer.
                 tokio::spawn(close_later(Arc::clone(&state.conns), conn_id));
             }
@@ -154,6 +160,40 @@ impl<R: Right> Commit<R> {
         let task = tokio::spawn(task.in_current_span());
         task.await.map_err(anyhow::Error::from)?
     }
+}
+
+/// Commits `change` if the key that asks for it still has the right.
+async fn write<R: Right, T: Send + 'static>(
+    state: &AppState,
+    caller: &Arc<Caller>,
+    change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let shared = &state.shared;
+    let asking = Arc::clone(caller);
+    if caller.identity.realm != state.realm {
+        // A service admin in a tenant, whose key is in another database than the change.
+        let (service_db, rights) = (Arc::clone(&shared.service_db), Arc::clone(&shared.rights));
+        let runtime = Handle::current();
+        let write = move |t: &Transaction<'_>| {
+            // Only now, or the queue of one tenant would hold up every change of the service.
+            let unchanged = runtime.block_on(rights.read_owned());
+            service_db.read_blocking(|conn| R::check(conn, &asking.identity))?;
+            let answer = change(t, Timestamp::now(), (&asking.identity).into())?;
+            // Along with the answer, because the commit comes after this.
+            Ok::<_, ApiError>((answer, unchanged))
+        };
+        let (answer, _unchanged) = state.db.write(write).await?;
+        return Ok(answer);
+    }
+    let _changing = match state.realm {
+        Realm::Service => Some(shared.rights.write().await),
+        Realm::Tenant(_) => None,
+    };
+    let write = move |t: &Transaction<'_>| {
+        R::check(t, &asking.identity)?;
+        change(t, Timestamp::now(), (&asking.identity).into())
+    };
+    state.db.write(write).await
 }
 
 async fn close_later(conns: Arc<Conns>, conn_id: u64) {

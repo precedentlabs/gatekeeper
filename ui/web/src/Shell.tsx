@@ -1,7 +1,7 @@
 import type { Me } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { cn } from "@gatekeeper/shared/cn";
-import { NavLink, Outlet, useNavigation } from "react-router";
+import { Navigate, NavLink, Outlet, useLocation, useNavigation } from "react-router";
 
 import { Loaded } from "./api/Loaded";
 import { useMe } from "./api/me";
@@ -39,8 +39,16 @@ function NavList({ label, entries, base }: NavListProps) {
   );
 }
 
+/** The pages that a role has beside or instead of those of a user. */
+const SECTIONS = {
+  user: null,
+  admin: { label: "Admin", entries: nav.admin, base: "admin/", badge: "admin key" },
+  service: { label: "Service", entries: nav.service, base: "service/", badge: "service admin" },
+} as const;
+
 /** `me` is missing until the server has answered. */
 export function Sidebar({ me }: { me: Me | undefined }) {
+  const section = me && SECTIONS[me.role];
   return (
     <aside className="sticky top-0 flex h-dvh w-56 shrink-0 flex-col gap-4 overflow-y-auto border-r bg-sidebar px-3 py-5 max-md:static max-md:h-auto max-md:w-full max-md:flex-row max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-2 max-md:border-r-0 max-md:border-b max-md:px-4 max-md:py-3">
       <div className="px-2.5 max-md:px-0">
@@ -51,11 +59,13 @@ export function Sidebar({ me }: { me: Me | undefined }) {
         aria-label="Pages"
         className="flex flex-1 flex-col gap-4 max-md:order-last max-md:basis-full max-md:flex-row max-md:gap-1 max-md:overflow-x-auto"
       >
-        <NavList label="Your account" entries={nav.user} />
-        {me?.is_admin_key && (
+        {me && me.role !== "service" && <NavList label="Your account" entries={nav.user} />}
+        {section && (
           <div>
-            <p className="px-2.5 pb-1.5 text-micro font-semibold text-muted max-md:hidden">Admin</p>
-            <NavList label="Admin" entries={nav.admin} base="admin/" />
+            <p className="px-2.5 pb-1.5 text-micro font-semibold text-muted max-md:hidden">
+              {section.label}
+            </p>
+            <NavList {...section} />
           </div>
         )}
       </nav>
@@ -65,7 +75,7 @@ export function Sidebar({ me }: { me: Me | undefined }) {
             <p className="truncate font-medium">{me.display_name || me.username}</p>
             <p className="truncate text-label text-muted max-md:hidden">{me.username}</p>
           </div>
-          {me.is_admin_key && <Badge className="ml-auto">admin key</Badge>}
+          {section && <Badge className="ml-auto">{section.badge}</Badge>}
         </div>
       )}
     </aside>
@@ -74,6 +84,8 @@ export function Sidebar({ me }: { me: Me | undefined }) {
 
 export function Shell() {
   const me = useMe();
+  const { pathname } = useLocation();
+  const isLost = me.data?.role === "service" && !/^\/service(\/|$)/.test(pathname);
   // The code of a page loads when it is opened; until then the page before stays.
   const isOpening = useNavigation().state === "loading";
   return (
@@ -97,7 +109,9 @@ export function Shell() {
             isOpening && "opacity-45 delay-150",
           )}
         >
-          <Loaded query={me}>{() => <Outlet />}</Loaded>
+          <Loaded query={me}>
+            {() => (isLost ? <Navigate to="/service/tenants" replace /> : <Outlet />)}
+          </Loaded>
         </div>
       </main>
     </div>

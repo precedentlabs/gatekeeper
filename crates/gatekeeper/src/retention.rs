@@ -81,6 +81,7 @@ mod tests {
     use super::*;
     use crate::{
         audit::verify,
+        realm::Realm,
         server,
         store::{
             settings::SettingsUpdate,
@@ -115,7 +116,7 @@ mod tests {
                 audit_retention_days: Some(30),
                 ..SettingsUpdate::default()
             };
-            settings::update(t, NOW, ADMIN, &shorter)
+            settings::update(t, NOW, ADMIN, Realm::Tenant(1), &shorter)
         })
         .await
         .expect("valid");

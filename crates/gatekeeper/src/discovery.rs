@@ -11,6 +11,7 @@ use bytes::BytesMut;
 use futures_util::{StreamExt as _, stream};
 use http::{HeaderMap, StatusCode};
 use jiff::Timestamp;
+use rusqlite::Transaction;
 use serde::Deserialize;
 use tokio::{
     task::spawn_blocking,
@@ -54,10 +55,24 @@ struct Listed {
 }
 
 /// The models an endpoint listed.
-struct Found {
+pub struct Found {
     names: Vec<String>,
     /// There are no more than these.
     is_complete: bool,
+}
+
+impl Found {
+    pub fn store(
+        &self,
+        transaction: &Transaction<'_>,
+        now: Timestamp,
+        endpoint_id: i64,
+    ) -> Result<(), ApiError> {
+        if !self.is_complete {
+            tracing::warn!(endpoint = endpoint_id, "it has more models than it listed");
+        }
+        providers::save_discovered(transaction, now, endpoint_id, &self.names)
+    }
 }
 
 /// Why no models were found. `NoAnswer` can quote the endpoint, and so its API key or a user's
@@ -93,13 +108,12 @@ pub async fn run(tenants: Arc<Tenants>, stop: CancellationToken) {
     stop.run_until_cancelled(rounds).await;
 }
 
-/// Asks one endpoint now, also a disabled one, and stores what it lists.
-pub async fn discover(state: &AppState, endpoint_id: i64) -> Result<(), ApiError> {
+/// Asks one endpoint now, also a disabled one.
+pub async fn discover(state: &AppState, endpoint_id: i64) -> Result<Found, ApiError> {
     let endpoint = load(state, endpoint_id).await?;
-    let found = list(state, &endpoint, None, TIMEOUT)
+    list(state, &endpoint, None, TIMEOUT)
         .await
-        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, None, failure)))?;
-    save(state, endpoint_id, found).await
+        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, None, failure)))
 }
 
 /// Sends the request that [`discover`] sends, without reading the answer.
@@ -166,14 +180,9 @@ async fn load(state: &AppState, endpoint_id: i64) -> Result<Endpoint, ApiError> 
 }
 
 async fn save(state: &AppState, endpoint_id: i64, found: Found) -> Result<(), ApiError> {
-    if !found.is_complete {
-        tracing::warn!(endpoint = endpoint_id, "it has more models than it listed");
-    }
     state
         .db
-        .write(move |transaction| {
-            providers::save_discovered(transaction, Timestamp::now(), endpoint_id, &found.names)
-        })
+        .write(move |transaction| found.store(transaction, Timestamp::now(), endpoint_id))
         .await
 }
 
@@ -360,9 +369,11 @@ mod tests {
         // On demand, a disabled endpoint is asked too.
         let gpu = add(&state, &base_url, |new| new.enabled = false).await;
         upstream.says(200, r#"{"data":[{"id":"a","x":1},{"id":"b"}],"y":{}}"#);
-        discover(&state, gpu).await.expect("a list of models");
+        let listed = discover(&state, gpu).await.expect("a list of models");
+        save(&state, gpu, listed).await.expect("stored");
         upstream.says(200, r#"{"data":[{"id":"c"}],"has_more":false}"#);
-        discover(&state, gpu).await.expect("a list of models");
+        let listed = discover(&state, gpu).await.expect("a list of models");
+        save(&state, gpu, listed).await.expect("stored");
         assert_eq!(found(&state, gpu).await, ["a", "b", "c"]);
 
         let (log, logging) = Log::capture();
@@ -379,7 +390,7 @@ mod tests {
             ),
         ] {
             upstream.says(status, body);
-            let error = discover(&state, gpu).await.expect_err(case).to_string();
+            let error = discover(&state, gpu).await.err().expect(case).to_string();
             assert!(!error.contains("SECRET"), "{case}: {error}");
         }
         drop(logging);

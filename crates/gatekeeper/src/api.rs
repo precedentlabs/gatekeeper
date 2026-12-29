@@ -14,6 +14,7 @@ mod models;
 mod policies;
 mod prices;
 mod providers;
+mod service;
 mod settings;
 mod tokens;
 mod usage;
@@ -47,13 +48,37 @@ use crate::{
     catalog::{self, Catalog},
     discovery::user_lists,
     error::ApiError,
+    realm::Realm,
     ssh::Identity,
     state::{AppState, Snapshot},
 };
 
-/// Every route under `/admin` needs an admin key.
+/// A tenant has its admin routes under `/admin`, the service its own under `/service`.
 pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
-    let admin = Router::new()
+    let routes = match state.realm {
+        Realm::Service => Router::new()
+            .nest("/gatekeeper/api", me::account_routes())
+            .nest("/gatekeeper/api/service", service::routes()),
+        Realm::Tenant(_) => Router::new()
+            .nest("/gatekeeper/api", me::routes())
+            .nest("/gatekeeper/api/admin", admin_routes(state))
+            .nest("/gatekeeper/api/service", service::refused_routes()),
+    };
+    routes
+        .layer(SetResponseHeaderLayer::overriding(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        // Who has access and from where is not for the browser's disk.
+        .layer(SetResponseHeaderLayer::overriding(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
+}
+
+/// Each of them needs an admin key.
+fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
         .merge(access_review::routes())
         .merge(audit::routes())
         .merge(groups::routes())
@@ -71,18 +96,6 @@ pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .layer(middleware::from_fn_with_state(
             Arc::clone(state),
             require_admin_key,
-        ));
-    Router::new()
-        .nest("/gatekeeper/api", me::routes())
-        .nest("/gatekeeper/api/admin", admin)
-        .layer(SetResponseHeaderLayer::overriding(
-            X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        ))
-        // Who has access and from where is not for the browser's disk.
-        .layer(SetResponseHeaderLayer::overriding(
-            CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
         ))
 }
 
@@ -99,7 +112,7 @@ async fn require_admin_key(
     ApiError::AdminKeyRequired.into_response()
 }
 
-/// Records that an everyday key asked for something of an admin.
+/// Records that a key asked for something that only an admin or service admin may.
 pub(crate) fn note_denied(audit: &Audit, identity: &Identity, method: &Method, path: &str) {
     audit.note(&Event {
         kind: Kind::AdminDenied,

@@ -176,21 +176,22 @@ function auditPage(params: URLSearchParams): AuditPage {
 }
 
 /** A shorter period leaves more entries for the next purge to remove. */
+export const nextPurge = (count: number, was: number, days: number, perDay: number) =>
+  Math.max(0, count + (was - days) * perDay);
+
 function settings(update: Required<SettingsUpdate>): Settings {
   const { audit_retention_days, usage_retention_days } = update;
   const stored = golden.settings;
-  const older = (count: number, was: number, days: number, perDay: number) =>
-    Math.max(0, count + (was - days) * perDay);
   return {
     ...stored,
     ...update,
-    audit_next_purge: older(
+    audit_next_purge: nextPurge(
       stored.audit_next_purge,
       stored.audit_retention_days,
       audit_retention_days,
       23,
     ),
-    usage_next_purge: older(
+    usage_next_purge: nextPurge(
       stored.usage_next_purge,
       stored.usage_retention_days,
       usage_retention_days,

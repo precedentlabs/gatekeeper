@@ -12,10 +12,12 @@ import { Warnings } from "./security/Warnings";
 function CurrentRetention() {
   const { data, error } = useSettings();
   const base = useContext(ScopeContext);
+  const usageDays = data?.usage_retention_days;
+  const usage = usageDays === undefined ? "" : `, request records ${formatCount(usageDays)} days`;
   return (
     <p className="text-muted">
       {data
-        ? `Kept for: audit log ${formatCount(data.audit_retention_days)} days, request records ${formatCount(data.usage_retention_days)} days.`
+        ? `Kept for: audit log ${formatCount(data.audit_retention_days)} days${usage}.`
         : error
           ? `The retention periods could not be read: ${error.message}`
           : "Reading the retention periods…"}{" "}

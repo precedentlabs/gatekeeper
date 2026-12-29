@@ -17,7 +17,7 @@ import { describeChanges } from "../../../policy/describe";
 export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
   "login.burst": { label: "Bursts of refused sign-ins" },
   "login.refused": { label: "Refused sign-ins" },
-  "admin.denied": { label: "Admin routes tried with an everyday key" },
+  "admin.denied": { label: "Admin routes tried without the rights" },
   "admin.changed": {
     label: "Admin changes",
     warning: "Admin keys, API keys and settings changed",
@@ -79,6 +79,7 @@ const REFUSED: Words<"login.refused", "reason"> = {
   tenant_ended: "the organization's end date has passed",
   access_ended: "the user's access has ended",
   tenant_connections: "the organization has too many open connections",
+  not_an_admin_key: "a service admin needs an admin key",
 };
 
 const DROPPED: Words<"login.preauth_dropped", "reason"> = {
@@ -405,8 +406,13 @@ export function sentence(event: AuditEvent): string {
       const value = detail.value === undefined ? "" : ` ${quote(detail.value)}`;
       return `Blocked a request${by}${from}: ${word(GUARD, detail.reason)}${value}`;
     }
-    case "admin.denied":
-      return `${who}${from} tried an admin route with an everyday key: “${show(detail.method)} ${show(detail.path)}”`;
+    case "admin.denied": {
+      const isOfService = /^\/gatekeeper\/(api\/)?service(\/|$)/.test(String(detail.path));
+      const tried = isOfService
+        ? "a route of service admins without being one"
+        : "an admin route without an admin key";
+      return `${who}${from} tried ${tried}: “${show(detail.method)} ${show(detail.path)}”`;
+    }
     case "admin.changed":
     case "token.changed":
       return changed(event, who ?? "The server host");

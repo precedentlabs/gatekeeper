@@ -175,7 +175,9 @@ pub async fn fill(state: &AppState, server: SocketAddr) -> anyhow::Result<[Login
     state.reload().await?;
     for provider in state.db.read(providers::list).await? {
         for endpoint in provider.endpoints {
-            discovery::discover(state, endpoint.id).await?;
+            let found = discovery::discover(state, endpoint.id).await?;
+            let store = move |t: &Transaction<'_>| found.store(t, now, endpoint.id);
+            state.db.write(store).await?;
         }
     }
 

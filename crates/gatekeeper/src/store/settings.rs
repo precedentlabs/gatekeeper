@@ -1,5 +1,7 @@
-//! Settings that an admin changes in the web UI, and when retention last ran. The public address
-//! wins over the one in `gatekeeper.toml`.
+//! Settings that an admin changes in the web UI, and when retention last ran.
+//!
+//! The public address is one of the service alone and wins over the one in `gatekeeper.toml`; the
+//! period of request records is one of a tenant alone.
 
 use std::{fmt::Display, ops::RangeInclusive};
 
@@ -12,6 +14,7 @@ use crate::{
     audit::{Actor, Kind, Severity, to_json},
     config::{ADDRESS_RULE, Config, PublicAddress},
     error::ApiError,
+    realm::Realm,
 };
 
 const PUBLIC_ADDRESS: &str = "public_address";
@@ -23,33 +26,52 @@ const LAST_PURGE: &str = "last_purge";
 const DEFAULT_RETENTION_DAYS: i64 = 365;
 const RETENTION_DAYS: RangeInclusive<i64> = 30..=3650;
 const RETENTION_RULE: &str = "A retention period is a whole number of days from 30 to 3650.";
+const OTHER_REALM: &str = "The public address is a setting of the service, the period of request \
+                           records one of an organization.";
+const PREVIEW_RULE: &str = "A preview needs every period that is a setting here.";
 
 pub const DAY: SignedDuration = SignedDuration::from_hours(24);
 
 /// For how many days entries are kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Periods {
     pub audit_retention_days: i64,
+    /// The service has no request records, so it always has the default here.
     pub usage_retention_days: i64,
+}
+
+/// Other periods than the stored ones, to see what they would remove.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+pub struct Preview {
+    pub audit_retention_days: Option<i64>,
+    pub usage_retention_days: Option<i64>,
 }
 
 /// What an admin can change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Stored {
-    /// `None` for the config file's value.
+    /// `None` for the config file's value, and always in a tenant.
     public_address: Option<PublicAddress>,
     #[serde(flatten)]
     periods: Periods,
 }
 
+/// `*_next_purge` is how many entries the next purge removes; fewer when it finds the export behind.
 #[derive(Debug, Serialize)]
-pub struct Settings {
-    #[serde(flatten)]
-    stored: Stored,
-    config_public_address: PublicAddress,
-    /// How many entries the next purge removes; fewer when it finds the export behind.
-    audit_next_purge: i64,
-    usage_next_purge: i64,
+#[serde(untagged)]
+pub enum Settings {
+    Service {
+        public_address: Option<PublicAddress>,
+        config_public_address: PublicAddress,
+        audit_retention_days: i64,
+        audit_next_purge: i64,
+    },
+    Tenant {
+        #[serde(flatten)]
+        periods: Periods,
+        audit_next_purge: i64,
+        usage_next_purge: i64,
+    },
 }
 
 /// Changes only the fields it carries.
@@ -100,30 +122,54 @@ impl Periods {
     }
 }
 
-/// The settings, with what the next purge removes. `preview` shows other periods than the stored
-/// ones, without saving them.
+/// The settings of the realm, with what the next purge removes. `preview` shows other periods than
+/// the stored ones, without saving them.
 pub fn read(
     conn: &Connection,
+    realm: Realm,
     config: &Config,
     now: Timestamp,
-    preview: Option<Periods>,
+    preview: Preview,
 ) -> Result<Settings, ApiError> {
-    let mut stored = Stored::read(conn)?;
-    if let Some(periods) = preview {
-        stored.periods = periods;
-    }
-    if !stored.periods.is_valid() {
+    let Stored {
+        public_address,
+        periods: stored,
+    } = Stored::read(conn)?;
+    let Preview {
+        audit_retention_days,
+        usage_retention_days,
+    } = preview;
+    let periods = match (realm, audit_retention_days, usage_retention_days) {
+        (_, None, None) => stored,
+        (Realm::Service, Some(audit_retention_days), None) => Periods {
+            audit_retention_days,
+            ..stored
+        },
+        (Realm::Tenant(_), Some(audit_retention_days), Some(usage_retention_days)) => Periods {
+            audit_retention_days,
+            usage_retention_days,
+        },
+        _ => return Err(ApiError::InvalidRequest(PREVIEW_RULE)),
+    };
+    if !periods.is_valid() {
         return Err(ApiError::InvalidRequest(RETENTION_RULE));
     }
     let next_purge = next_purge(conn, now)?;
-    let count = |stream: Stream| {
-        stream.count_expired(conn, next_purge, stored.periods.before(stream, next_purge))
-    };
-    Ok(Settings {
-        audit_next_purge: count(Stream::Audit)?,
-        usage_next_purge: count(Stream::Usage)?,
-        config_public_address: config.public_address.clone(),
-        stored,
+    let count =
+        |stream: Stream| stream.count_expired(conn, next_purge, periods.before(stream, next_purge));
+    let audit_next_purge = count(Stream::Audit)?;
+    Ok(match realm {
+        Realm::Service => Settings::Service {
+            public_address,
+            config_public_address: config.public_address.clone(),
+            audit_retention_days: periods.audit_retention_days,
+            audit_next_purge,
+        },
+        Realm::Tenant(_) => Settings::Tenant {
+            periods,
+            audit_next_purge,
+            usage_next_purge: count(Stream::Usage)?,
+        },
     })
 }
 
@@ -131,8 +177,16 @@ pub fn update(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
+    realm: Realm,
     update: &SettingsUpdate,
 ) -> Result<(), ApiError> {
+    let is_of_realm = match realm {
+        Realm::Service => update.usage_retention_days.is_none(),
+        Realm::Tenant(_) => matches!(update.public_address, AddressUpdate::Keep),
+    };
+    if !is_of_realm {
+        return Err(ApiError::InvalidRequest(OTHER_REALM));
+    }
     let old = Stored::read(transaction)?;
     let mut new = old.clone();
     match &update.public_address {
@@ -259,17 +313,19 @@ mod tests {
     };
     use crate::db::Db;
 
+    const TENANT: Realm = Realm::Tenant(1);
+
     fn config() -> Config {
         Config::new("10.20.0.5:2222".parse().expect("valid"))
     }
 
-    async fn put(db: &Db, change: Value) -> Result<(), ApiError> {
+    async fn put(db: &Db, realm: Realm, change: Value) -> Result<(), ApiError> {
         let change: SettingsUpdate = serde_json::from_value(change).expect("an update");
-        write(db, move |t| update(t, NOW, ADMIN, &change)).await
+        write(db, move |t| update(t, NOW, ADMIN, realm, &change)).await
     }
 
-    async fn get(db: &Db, now: Timestamp, preview: Option<Periods>) -> Result<Value, ApiError> {
-        let settings = db.read(move |conn| read(conn, &config(), now, preview));
+    async fn get(db: &Db, realm: Realm, preview: Preview) -> Result<Value, ApiError> {
+        let settings = db.read(move |conn| read(conn, realm, &config(), NOW, preview));
         Ok(serde_json::to_value(settings.await?).expect("serialises"))
     }
 
@@ -280,29 +336,50 @@ mod tests {
         let year = NOW - SignedDuration::from_hours(24 * 365);
         add_entries(&db, (-37..5).map(move |n| year.as_millisecond() + n)).await;
         add_requests(&db, (-214..5).map(move |n| year.as_millisecond() + n)).await;
-        put(&db, json!({ "public_address": "gate.example.com:2222" }))
-            .await
-            .expect("valid");
-        let golden = include_str!("../../../../ui/shared/fixtures/settings.json");
-        let golden: Value = serde_json::from_str(golden).expect("JSON");
-        assert_eq!(get(&db, NOW, None).await.expect("valid"), golden);
+        put(
+            &db,
+            Realm::Service,
+            json!({ "public_address": "gate.example.com:2222" }),
+        )
+        .await
+        .expect("valid");
+        for (realm, golden) in [
+            (
+                TENANT,
+                include_str!("../../../../ui/shared/fixtures/settings.json"),
+            ),
+            (
+                Realm::Service,
+                include_str!("../../../../ui/shared/fixtures/service_settings.json"),
+            ),
+        ] {
+            let golden: Value = serde_json::from_str(golden).expect("JSON");
+            let shown = get(&db, realm, Preview::default()).await.expect("valid");
+            assert_eq!(shown, golden, "{realm:?}");
+        }
     }
 
     #[tokio::test]
     async fn an_update_changes_and_audits_only_what_it_carries() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
-        for change in [
-            json!({ "audit_retention_days": 400 }),
-            json!({ "audit_retention_days": 400 }),
-            json!({ "audit_retention_days": 30, "usage_retention_days": 3650 }),
-            json!({ "public_address": "[2001:db8::1]:22" }),
-            json!({ "usage_retention_days": 3649 }),
-            json!({}),
-            json!({ "public_address": null }),
-            json!({ "public_address": null }),
+        for (realm, change) in [
+            (TENANT, json!({ "audit_retention_days": 400 })),
+            (TENANT, json!({ "audit_retention_days": 400 })),
+            (
+                TENANT,
+                json!({ "audit_retention_days": 30, "usage_retention_days": 3650 }),
+            ),
+            (
+                Realm::Service,
+                json!({ "public_address": "[2001:db8::1]:22" }),
+            ),
+            (TENANT, json!({ "usage_retention_days": 3649 })),
+            (TENANT, json!({})),
+            (Realm::Service, json!({ "public_address": null })),
+            (Realm::Service, json!({ "public_address": null })),
         ] {
-            put(&db, change).await.expect("valid");
+            put(&db, realm, change).await.expect("valid");
         }
         assert_eq!(
             audit(&db).await,
@@ -314,36 +391,67 @@ mod tests {
                 r#"warning admin.changed root {"new":{"public_address":null},"object":"setting","old":{"public_address":"[2001:db8::1]:22"}}"#,
             ]
         );
-        let settings = get(&db, NOW, None).await.expect("valid");
-        assert_eq!(settings["public_address"], Value::Null);
-        assert_eq!(settings["config_public_address"], "10.20.0.5:2222");
-        assert_eq!(settings["audit_retention_days"], 30);
-        assert_eq!(settings["usage_retention_days"], 3649);
+        let settings = async |realm| get(&db, realm, Preview::default()).await.expect("valid");
+        let of_service = settings(Realm::Service).await;
+        assert_eq!(of_service["public_address"], Value::Null);
+        assert_eq!(of_service["config_public_address"], "10.20.0.5:2222");
+        assert_eq!(of_service["audit_retention_days"], 30);
+        assert_eq!(settings(TENANT).await["usage_retention_days"], 3649);
     }
 
     #[tokio::test]
     async fn invalid_values_change_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
-        for (change, rule) in [
-            (json!({ "audit_retention_days": 29 }), RETENTION_RULE),
-            (json!({ "audit_retention_days": 3651 }), RETENTION_RULE),
-            (json!({ "usage_retention_days": -1 }), RETENTION_RULE),
-            (json!({ "usage_retention_days": i64::MAX }), RETENTION_RULE),
-            (json!({ "public_address": "gate.example" }), ADDRESS_RULE),
+        let service = Realm::Service;
+        for (realm, change, rule) in [
             (
+                TENANT,
+                json!({ "audit_retention_days": 29 }),
+                RETENTION_RULE,
+            ),
+            (
+                TENANT,
+                json!({ "audit_retention_days": 3651 }),
+                RETENTION_RULE,
+            ),
+            (
+                TENANT,
+                json!({ "usage_retention_days": -1 }),
+                RETENTION_RULE,
+            ),
+            (
+                TENANT,
+                json!({ "usage_retention_days": i64::MAX }),
+                RETENTION_RULE,
+            ),
+            (
+                service,
+                json!({ "public_address": "gate.example" }),
+                ADDRESS_RULE,
+            ),
+            (
+                service,
                 json!({ "public_address": "gate\u{200b}.example:22", "audit_retention_days": 40 }),
                 ADDRESS_RULE,
             ),
             (
+                service,
                 json!({ "public_address": "gate.example:22", "audit_retention_days": 1 }),
                 RETENTION_RULE,
             ),
+            (service, json!({ "usage_retention_days": 40 }), OTHER_REALM),
+            (
+                TENANT,
+                json!({ "public_address": "gate.example:22", "audit_retention_days": 40 }),
+                OTHER_REALM,
+            ),
+            (TENANT, json!({ "public_address": null }), OTHER_REALM),
         ] {
-            let result = put(&db, change.clone()).await;
+            let result = put(&db, realm, change.clone()).await;
             assert!(
                 matches!(result, Err(ApiError::InvalidRequest(text)) if text == rule),
-                "{change}"
+                "{realm:?} {change}"
             );
         }
         for wrong in [
@@ -358,7 +466,7 @@ mod tests {
             );
         }
         assert_eq!(audit(&db).await, [""; 0]);
-        let settings = get(&db, NOW, None).await.expect("valid");
+        let settings = get(&db, service, Preview::default()).await.expect("valid");
         assert_eq!(settings["public_address"], Value::Null);
         assert_eq!(settings["audit_retention_days"], 365);
     }
@@ -373,26 +481,36 @@ mod tests {
         write(&db, |t| Ok(set_last_purge(t, NOW)?))
             .await
             .expect("stored");
-        let periods = |audit_retention_days, usage_retention_days| {
-            Some(Periods {
-                audit_retention_days,
-                usage_retention_days,
-            })
+        let periods = |audit_retention_days, usage_retention_days| Preview {
+            audit_retention_days,
+            usage_retention_days,
         };
         // The next purge is due in a day, when one more entry is over 30 days old. The export has
         // written nothing yet, but may have by then.
-        let preview = get(&db, NOW, periods(30, 60)).await.expect("valid");
+        let both = periods(Some(30), Some(60));
+        let preview = get(&db, TENANT, both).await.expect("valid");
         assert_eq!(preview["audit_retention_days"], 30);
         assert_eq!(preview["audit_next_purge"], 3);
         assert_eq!(preview["usage_next_purge"], 1);
-        for wrong in [periods(29, 60), periods(30, 3651)] {
-            let result = get(&db, NOW, wrong).await;
-            assert!(matches!(
-                result,
-                Err(ApiError::InvalidRequest(RETENTION_RULE))
-            ));
+        // The service keeps one period, a tenant both.
+        let service = Realm::Service;
+        let one = periods(Some(30), None);
+        let preview = get(&db, service, one).await.expect("valid");
+        assert_eq!(preview["audit_next_purge"], 3);
+        for (realm, wrong, rule) in [
+            (TENANT, periods(Some(29), Some(60)), RETENTION_RULE),
+            (TENANT, periods(Some(30), Some(3651)), RETENTION_RULE),
+            (service, periods(Some(29), None), RETENTION_RULE),
+            (TENANT, one, PREVIEW_RULE),
+            (service, both, PREVIEW_RULE),
+        ] {
+            let result = get(&db, realm, wrong).await;
+            assert!(
+                matches!(result, Err(ApiError::InvalidRequest(text)) if text == rule),
+                "{realm:?} {wrong:?}"
+            );
         }
-        let stored = get(&db, NOW, None).await.expect("valid");
+        let stored = get(&db, TENANT, Preview::default()).await.expect("valid");
         assert_eq!(stored["audit_retention_days"], 365);
         assert_eq!(stored["audit_next_purge"], 0);
     }

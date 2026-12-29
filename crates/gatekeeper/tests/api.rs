@@ -4,10 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    ADMIN_ROUTES, busy, call, change_and_leave, check_my_models, create_group_grant,
-    create_policies, delete, fixture, get, insert, leave, post, publish_and_rename_a_model, put,
-    refused, request, requests, seed_accounts, seed_catalog, send, send_and_leave, set_keys,
-    shifted, sql, test_and_discover,
+    busy, change_and_leave, check_my_models, create_group_grant, create_policies, fixture, insert,
+    leave, publish_and_rename_a_model, request, requests, seed_accounts, seed_catalog, send,
+    send_and_leave, set_keys, shifted, sql, test_and_discover,
 };
 use futures_util::future::join_all;
 use gatekeeper::{
@@ -26,6 +25,7 @@ use gk_proto::{
 use harness::{
     Server, detail,
     gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
+    management::{ADMIN_ROUTES, call, delete, get, post, put, refused},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
 };
@@ -55,118 +55,11 @@ pub mod api {
     };
 
     use super::harness::{
-        Client, Server, in_time, until,
+        Client, Server, holding, in_time,
+        management::{get, post, put, refused},
+        until,
         upstream::{Reply, Upstream},
     };
-
-    /// Every admin route, with ids that exist in no database.
-    pub const ADMIN_ROUTES: [(Method, &str); 42] = [
-        (Method::GET, "users"),
-        (Method::POST, "users"),
-        (Method::PUT, "users/99"),
-        (Method::DELETE, "users/99"),
-        (Method::GET, "users/99/keys"),
-        (Method::POST, "users/99/keys"),
-        (Method::PUT, "users/99/keys/99"),
-        (Method::DELETE, "users/99/keys/99"),
-        (Method::POST, "users/99/invites"),
-        (Method::GET, "users/99/tokens"),
-        (Method::PUT, "users/99/tokens/99"),
-        (Method::DELETE, "users/99/tokens/99"),
-        (Method::POST, "users/99/tokens/99/check"),
-        (Method::GET, "groups"),
-        (Method::POST, "groups"),
-        (Method::PUT, "groups/99"),
-        (Method::DELETE, "groups/99"),
-        (Method::GET, "providers"),
-        (Method::POST, "providers"),
-        (Method::PUT, "providers/99"),
-        (Method::DELETE, "providers/99"),
-        (Method::POST, "endpoints"),
-        (Method::PUT, "endpoints/99"),
-        (Method::DELETE, "endpoints/99"),
-        (Method::POST, "endpoints/99/test"),
-        (Method::POST, "endpoints/99/discover"),
-        (Method::GET, "models"),
-        (Method::POST, "models"),
-        (Method::PUT, "models/99"),
-        (Method::DELETE, "models/99"),
-        (Method::PUT, "prices"),
-        (Method::GET, "policies"),
-        (Method::POST, "policies"),
-        (Method::PUT, "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000"),
-        (
-            Method::DELETE,
-            "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000",
-        ),
-        (Method::GET, "usage?from=0&to=1&bucket=day"),
-        (Method::GET, "audit"),
-        (Method::GET, "audit.jsonl"),
-        (Method::GET, "access-review"),
-        (Method::GET, "access-review.csv"),
-        (Method::GET, "settings"),
-        (Method::PUT, "settings"),
-    ];
-
-    /// The status and body; a body that is not JSON is a string.
-    pub async fn call(
-        client: &Client,
-        method: Method,
-        path: &str,
-        body: Option<&str>,
-    ) -> (u16, Value) {
-        let path = format!("/gatekeeper/api/{path}");
-        let mut request = client
-            .request(method, &path)
-            .header("x-gatekeeper-csrf", "1");
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body.to_owned());
-        }
-        let response = in_time(&path, request.send()).await.expect("an answer");
-        let status = response.status().as_u16();
-        let body = response.bytes().await.expect("a complete body");
-        let body = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
-        };
-        (status, body)
-    }
-
-    async fn ok(client: &Client, method: Method, path: &str, body: Option<&Value>) -> Value {
-        let what = format!("{method} {path}");
-        let body = body.map(Value::to_string);
-        let (status, answer) = call(client, method, path, body.as_deref()).await;
-        assert_eq!(status, 200, "{what}: {answer}");
-        answer
-    }
-
-    pub async fn get(client: &Client, path: &str) -> Value {
-        ok(client, Method::GET, path, None).await
-    }
-
-    pub async fn post(client: &Client, path: &str, body: &Value) -> Value {
-        ok(client, Method::POST, path, Some(body)).await
-    }
-
-    pub async fn put(client: &Client, path: &str, body: &Value) -> Value {
-        ok(client, Method::PUT, path, Some(body)).await
-    }
-
-    pub async fn delete(client: &Client, path: &str) {
-        let (status, answer) = call(client, Method::DELETE, path, None).await;
-        assert_eq!((status, &answer), (204, &Value::Null), "DELETE {path}");
-    }
-
-    /// The status and error code of a refused call.
-    pub async fn refused(client: &Client, method: Method, path: &str, body: &str) -> (u16, String) {
-        let (status, answer) = call(client, method, path, Some(body)).await;
-        let code = answer["error"]["code"].as_str().unwrap_or_default();
-        (status, code.to_owned())
-    }
 
     /// Sends a request on a connection of its own; [`leave`] gives it up.
     pub async fn send(client: &Client, method: &str, path: &str, body: &str) -> TcpStream {
@@ -211,7 +104,7 @@ pub mod api {
     ) {
         until("a change that was begun and then given up", async || {
             // Until the request is given up, the change cannot commit.
-            let writer = holding(server);
+            let writer = holding(server.state());
             let answer = send_and_leave(sender, method, path, body).await;
             assert_eq!(answer, "", "{path}: given up before it was answered");
             drop(writer);
@@ -430,17 +323,6 @@ pub mod api {
             releases.push(release);
         }
         releases
-    }
-
-    /// Holds the database's writer until the returned sender is dropped.
-    fn holding(server: &Server) -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        server.state().db.write_detached("a test", move |_| {
-            // Fails when the sender is dropped.
-            let _ = held.recv();
-            Ok(())
-        });
-        release
     }
 
     pub fn now() -> i64 {
@@ -664,7 +546,8 @@ async fn accounts_look_like_the_fixtures() {
     let admin = server.connect("alice", true).await;
     server.audited(Kind::LoginAccepted, 1).await;
     seed_accounts(&server).await;
-    let me = fixture("me");
+    let mut me = fixture("me");
+    me["organization"] = json!({"slug": "a", "name": "Tenant a"});
     assert_eq!(get(&admin, "me").await, me);
     let users = fixture("users");
     assert_eq!(get(&admin, "admin/users").await, users);
@@ -820,7 +703,7 @@ async fn the_last_admin_key_stays() {
             "{method} {path}"
         );
     }
-    assert_eq!(get(&admin, "me").await["is_admin_key"], true);
+    assert_eq!(get(&admin, "me").await["role"], "admin");
     server.stop().await;
 }
 
@@ -1789,7 +1672,7 @@ async fn settings_change_only_what_they_are_sent() {
     })
     .await;
     let address = json!({"public_address": "gate.example.com:2222"});
-    put(&admin, "admin/settings", &address).await;
+    let of_service = "service/settings";
     let service = server.connect("service/anna", true).await;
     let invite = async || {
         let created = post(&admin, "admin/users/1/invites", &json!({"is_admin": false})).await;
@@ -1797,8 +1680,9 @@ async fn settings_change_only_what_they_are_sent() {
         (invite.host, invite.port)
     };
     let config_address = ("10.20.0.5".to_owned(), 2222);
-    assert_eq!(invite().await, config_address, "not the service's setting");
-    put(&service, "admin/settings", &address).await;
+    assert_eq!(invite().await, config_address);
+    let saved = put(&service, of_service, &address).await;
+    assert_eq!(saved["public_address"], "gate.example.com:2222");
     assert_eq!(invite().await, ("gate.example.com".to_owned(), 2222));
 
     let old = api::now() - 400 * 86_400_000;
@@ -1830,7 +1714,7 @@ async fn settings_change_only_what_they_are_sent() {
         r#"{"usage_retention_days":3651}"#,
         r#"{"usage_retention_days":null}"#,
         r#"{"usage_retention_days":30.5}"#,
-        r#"{"public_address":"no port"}"#,
+        r#"{"public_address":null}"#,
         r#"{"retention":30}"#,
     ] {
         let answer = refused(&admin, Method::PUT, "admin/settings", body).await;
@@ -1855,11 +1739,11 @@ async fn settings_change_only_what_they_are_sent() {
         json!({"object": "setting", "old": {"audit_retention_days": 365},
                "new": {"audit_retention_days": 100}})
     );
-    let cleared = put(&admin, "admin/settings", &json!({"public_address": null})).await;
+    let cleared = json!({"public_address": null, "audit_retention_days": 200});
+    let cleared = put(&service, of_service, &cleared).await;
     assert_eq!(cleared["public_address"], Value::Null);
-    assert_eq!(cleared["audit_retention_days"], 100);
-    let cleared = json!({"public_address": null});
-    put(&service, "admin/settings", &cleared).await;
+    assert_eq!(cleared["audit_retention_days"], 200);
+    assert_eq!(get(&admin, "admin/settings").await, shorter, "its own");
     assert_eq!(invite().await, config_address);
     server.stop().await;
 }

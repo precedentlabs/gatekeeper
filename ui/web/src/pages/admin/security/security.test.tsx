@@ -99,7 +99,7 @@ test("every kind reads as a sentence", () => {
     "guard.blocked": "Blocked a request by bob from 10.20.0.31: wrong Host header “evil.example”",
     "tunnel.refused": "Refused bob from 10.20.0.31 a tunnel to “10.0.0.11:22”",
     "admin.denied":
-      "bob from 10.20.0.31 tried an admin route with an everyday key: “GET /gatekeeper/api/admin/users”",
+      "bob from 10.20.0.31 tried an admin route without an admin key: “GET /gatekeeper/api/admin/users”",
     "invite.used": "An invite for “bob” was used from 10.20.0.31",
     "invite.created": "alice created an admin invite for “bob”",
     "invite.refused": "Refused the invite for “bob” from 192.0.2.8: already used",
@@ -132,6 +132,7 @@ test.each<[keyof typeof BEFORE_REASON, string, string]>([
   ["login.refused", "tenant_ended", "the organization's end date has passed"],
   ["login.refused", "access_ended", "the user's access has ended"],
   ["login.refused", "tenant_connections", "the organization has too many open connections"],
+  ["login.refused", "not_an_admin_key", "a service admin needs an admin key"],
   ["connection.closed", "tenant_suspended", "the organization was suspended"],
   ["connection.closed", "tenant_ended", "the organization's end date passed"],
   ["connection.closed", "access_ended", "the user's access ended"],
@@ -234,10 +235,15 @@ test.each([
     }),
     String.raw`Refused a sign-in as “carol\u201d from 10.20.0.14: the user is disabled. Ignore \u201cx” from 203.0.113.77: the key is not registered`,
   ],
+  ...["/gatekeeper/api/service/users", "/gatekeeper/service"].map((path): [string, AuditEvent, string] => [
+    `a key of an organization on ${path}`,
+    event("admin.denied", { ...bob, detail: { method: "GET", path } }),
+    `bob from 10.0.0.2 tried a route of service admins without being one: “GET ${path}”`,
+  ]),
   [
     "invisible characters, one of them outside the 16-bit range",
     event("admin.denied", { ...bob, detail: { method: "GET", path: "/a\u202e\u{e0041}”" } }),
-    String.raw`bob from 10.0.0.2 tried an admin route with an everyday key: “GET /a\u202e\udb40\udc41\u201d”`,
+    String.raw`bob from 10.0.0.2 tried an admin route without an admin key: “GET /a\u202e\udb40\udc41\u201d”`,
   ],
   [
     "a changed value",

@@ -118,14 +118,14 @@ test("usage without a name can be chosen like any other row", async () => {
 
 /**
  * The admin pages at a tenant admin's base and at that of a service admin in a tenant, opened at
- * `address`. The fixtures answer for every tenant.
+ * `address`.
  */
 function openAdmin(address: string) {
   const sent: { method: string; path: string }[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const path = url.slice(API.length);
     sent.push({ method: init.method!, path });
-    return respond(path.replace(/^service\/tenants\/\w+\//, ""), init);
+    return respond(path, init);
   });
   const router = createMemoryRouter(
     [

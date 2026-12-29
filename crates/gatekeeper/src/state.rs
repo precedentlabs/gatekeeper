@@ -1,7 +1,7 @@
 //! What every connection and request shares: with all of the server, and with those of its realm.
 
 use std::{
-    sync::{Arc, atomic::AtomicU64},
+    sync::{Arc, OnceLock, Weak, atomic::AtomicU64},
     time::Duration,
 };
 
@@ -26,6 +26,7 @@ use crate::{
     realm::{Realm, Standing},
     seal::Cipher,
     store::settings,
+    tenants::Tenants,
 };
 
 pub use crate::snapshot::Snapshot;
@@ -43,6 +44,9 @@ const MAX_ALL_USER_LISTS: usize = 32;
 
 #[expect(clippy::disallowed_types, reason = "held while the database is read")]
 type ReloadLock = tokio::sync::Mutex<()>;
+
+#[expect(clippy::disallowed_types, reason = "held while a change is written")]
+pub type Rights = tokio::sync::RwLock<()>;
 
 /// What all realms share.
 pub struct Shared {
@@ -62,6 +66,11 @@ pub struct Shared {
     /// Which tenants there are.
     pub service_db: Arc<Db>,
     pub conn_ids: Arc<AtomicU64>,
+    /// Held for reading from the check of a service admin's key until the change in a tenant is
+    /// committed, for writing by every change in the service: once that is answered, no change
+    /// that it has forbidden can still be made. A change in a tenant takes it when its turn at the
+    /// tenant's writer has come, so whoever holds it for writing must not wait for such a writer.
+    pub rights: Arc<Rights>,
 }
 
 impl Shared {
@@ -80,6 +89,7 @@ impl Shared {
             user_lists_at_once: Arc::new(Semaphore::new(MAX_ALL_USER_LISTS)),
             service_db,
             conn_ids: conns::ids(Timestamp::now()),
+            rights: Arc::default(),
         })
     }
 }
@@ -108,6 +118,8 @@ pub struct AppState {
     pub live: ArcSwap<Snapshot>,
     /// Keeps an older read of the database from replacing a newer one.
     reload: ReloadLock,
+    /// Set only for the service, once they are served.
+    pub tenants: OnceLock<Weak<Tenants>>,
 }
 
 impl AppState {
@@ -138,6 +150,7 @@ impl AppState {
                 tokens: HashMap::default(),
             }),
             reload: ReloadLock::default(),
+            tenants: OnceLock::new(),
             shared,
         }
     }

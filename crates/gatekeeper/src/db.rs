@@ -149,7 +149,8 @@ impl Db {
         }
     }
 
-    /// [`Db::read`] on this thread, which it blocks: for the start and the command line.
+    /// [`Db::read`] on this thread, which it blocks: for the start, the command line and the writer
+    /// thread of another database.
     pub fn read_blocking<T, E: From<rusqlite::Error>>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, E>,

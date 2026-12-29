@@ -120,7 +120,7 @@ None. The pinned seams below take its place.
 | `proxy/uploads.rs` | Memory budget for request bodies, per user |
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
-| `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens}.rs` | Management routes, the changes that commit, their extractors and JSON types |
+| `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
@@ -325,7 +325,7 @@ pub async fn join(invite: &Invite, new: NewProfile<'_>, passphrase: Option<&str>
 
 ```ts
 type ApiErrorBody = { error: { message: string; type: string; param: null; code: string; block_id?: string } }
-type Me = { user_id: number; username: string; display_name: string; is_admin_key: boolean; key_id: number }
+type Me = /* section 9 */
 type PathLimits = { policy: string; rpm: LimitUse|null; concurrency: LimitUse|null; open_now: boolean; opens_at: number|null;
                     qos: 'high'|'normal'|'low' }
 type LimitUse = { limit: number; used: number }
@@ -334,10 +334,7 @@ type AuditEvent = { id: number; ts: number; severity: 'info'|'warning'; kind: st
                     key_fingerprint: string|null; conn_id: number|null; ip: string|null; target: string|null;
                     detail: Record<string, unknown>; count: number; hash: string }
 type AuditPage = { events: AuditEvent[]; next_before: number|null }
-type SettingsUpdate = Partial<{ public_address: string|null;                 // null: config file's address
-                    audit_retention_days: number; usage_retention_days: number }>    // absent: unchanged
-type Settings = Required<SettingsUpdate> & { config_public_address: string;
-                    audit_next_purge: number; usage_next_purge: number }     // entries the next purge removes
+type SettingsUpdate, Settings, ServiceSettings = /* section 9 */
 type AccessReview = { generated_at: number; users: { user_id: number; username: string; display_name: string; enabled: boolean;
                     groups: string[]; last_login: number|null;
                     keys: { name: string; fingerprint: string; is_admin: boolean; created_at: number; last_used_at: number|null; stale: boolean }[];
@@ -750,7 +747,7 @@ type TokenCheck = { outcome: 'accepted' | 'refused' | 'unknown' }
 
 Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where this section differs from sections 1-8, this section applies.
 
-**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's `gk_policy::Counters` under one lock. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): it is held for reading while the key is checked in `service.db` and the tenant's write runs, and for writing by every change in the service realm. No per-endpoint prices.
+**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's `gk_policy::Counters` under one lock. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): when the change's turn at the tenant's writer has come, the gate is taken for reading, the key is checked in `service.db`, and the gate is held until the commit; every change in the service realm holds it for writing. Lock order: a tenant's writer, then the gate; so no change of the service waits for a tenant's writer while it holds the gate. No per-endpoint prices.
 
 ## Data flow
 
@@ -803,7 +800,7 @@ pub struct Shared {
     pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
     pub user_lists_at_once: Arc<Semaphore>,           // 32 in all; per tenant 16 as today
     pub service_db: Arc<Db>,
-    pub rights: tokio::sync::RwLock<()>,              // the gate, see Shape
+    pub rights: Arc<tokio::sync::RwLock<()>>,              // the gate, see Shape
     pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
     pub ledger: Ledger, pub conn_ids: Arc<AtomicU64>,
 }
@@ -811,7 +808,7 @@ pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, 
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
     /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm */
-    tenants: Weak<Tenants> }                          // set only for the service: whom its reload reloads
+    tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
 
 // tenants.rs
 pub struct Served { pub state: Arc<AppState>, pub router: Router }
@@ -835,7 +832,6 @@ pub fn create(config: &Config, first: &FirstTenant<'_>) -> anyhow::Result<()>;
 impl Running { pub fn tenants(&self) -> &Arc<Tenants>; }
 ```
 
-- **Own-connection check in `run_and_cut`** must also compare realms. Otherwise service admin 1 disabling tenant user 1 closes their own connection.
 - **`Right::check`** takes `&Connection`.
 
 ## Policy engine
@@ -1129,7 +1125,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 |---|---|---|
 | R1 | Saving a policy deletes and inserts its blocks; a foreign key would erase the month | `monthly_use` has no foreign keys |
 | R2 | Rate limit of joins counts before the outcome is known | Check whether the source is full before, count after a failure |
-| R3 | An own connection is recognised by user id when a change closes connections | Compare the realm too |
 | R4 | Retry of a join could take a second seat | Retry only before the code of `POST /join` was sent |
 | R5 | A lost notification or a repeated one | The desktop records first (`notified.json`: host fingerprint, limit id, state, month end), then shows; the banner is the reliable place |
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |

@@ -18,7 +18,7 @@ use http::{
 use rust_embed::{Embed, EmbeddedFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
-use crate::{api, error::ApiError, ssh::Identity, state::AppState};
+use crate::{api, error::ApiError, realm::Realm, ssh::Identity, state::AppState};
 
 /// Everything comes from here, and no other page may frame it or be its base or form target.
 /// Inline `<style>` elements are allowed because Radix (scroll lock of dialogs, menus, lists) and
@@ -26,7 +26,14 @@ use crate::{api, error::ApiError, ssh::Identity, state::AppState};
 const CONTENT_POLICY: &str = "default-src 'self'; style-src-elem 'self' 'unsafe-inline'; \
     img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const ADMIN_KEY_REQUIRED: &str = include_str!("web/admin_key_required.html");
+const ADMIN_KEY_REQUIRED: &str = concat!(
+    include_str!("web/refusal_head.html"),
+    include_str!("web/admin_key_required.html")
+);
+const SERVICE_ADMIN_REQUIRED: &str = concat!(
+    include_str!("web/refusal_head.html"),
+    include_str!("web/service_admin_required.html")
+);
 
 #[derive(Embed)]
 #[folder = "../../ui/web/dist"]
@@ -67,11 +74,13 @@ async fn page(
 ) -> Response {
     // Refusing the page explains, it does not protect: the page is the same for everyone and holds no
     // data. What protects the data is the check in `api.rs`.
+    let refuse = |page| {
+        api::note_denied(&state.audit, &identity, &method, uri.path());
+        (StatusCode::FORBIDDEN, Html(page)).into_response()
+    };
     let mut response = match uri.path().split('/').nth(2) {
-        Some("admin") if !identity.is_admin_key => {
-            api::note_denied(&state.audit, &identity, &method, uri.path());
-            (StatusCode::FORBIDDEN, Html(ADMIN_KEY_REQUIRED)).into_response()
-        }
+        Some("admin") if !identity.is_admin_key => refuse(ADMIN_KEY_REQUIRED),
+        Some("service") if state.realm != Realm::Service => refuse(SERVICE_ADMIN_REQUIRED),
         // The API has no such route.
         Some("api") => ApiError::NotFound.into_response(),
         _ => embedded("index.html"),

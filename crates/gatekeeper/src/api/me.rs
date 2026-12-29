@@ -18,6 +18,7 @@ use super::{QueryString, shown_models, tokens, usage};
 use crate::{
     attempts::Attempts,
     error::ApiError,
+    realm::Realm,
     ssh::Identity,
     state::AppState,
     store::{
@@ -31,12 +32,30 @@ use crate::{
 const MAX_CHANGES: usize = 20;
 
 #[derive(Serialize)]
-struct Me {
+struct Me<'a> {
+    role: Role,
     user_id: i64,
     username: String,
     display_name: String,
-    is_admin_key: bool,
     key_id: i64,
+    /// `None` for a service admin.
+    organization: Option<Organization<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    User,
+    /// Of a tenant, with an admin key.
+    Admin,
+    /// A service admin.
+    Service,
+}
+
+#[derive(Serialize)]
+struct Organization<'a> {
+    slug: &'a str,
+    name: &'a str,
 }
 
 #[derive(Serialize)]
@@ -61,13 +80,18 @@ struct PathLimits<'a> {
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
     let changes = Arc::new(Attempts::new(MAX_CHANGES, Duration::from_mins(1)));
-    Router::new()
-        .route("/me", get(me))
+    account_routes()
         .route("/me/models", get(models))
         .route("/me/usage", get(my_usage))
-        .route("/me/keys", get(my_keys))
         .merge(tokens::own_routes())
         .route_layer(middleware::from_fn_with_state(changes, limit_changes))
+}
+
+/// All that a service admin has, who uses no models.
+pub(super) fn account_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/me", get(me))
+        .route("/me/keys", get(my_keys))
 }
 
 /// Lets each user make only so many requests that are not `GET`, whatever becomes of them.
@@ -99,16 +123,34 @@ impl<'a> From<PathAccess<'a>> for PathLimits<'a> {
 async fn me(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
-) -> Result<Json<Me>, ApiError> {
+) -> Result<Response, ApiError> {
     let user_id = identity.user_id;
     let user = state.db.read(move |conn| users::get(conn, user_id)).await?;
-    Ok(Json(Me {
+    let standing = state.standing.load();
+    let (role, organization) = match state.realm {
+        Realm::Service => (Role::Service, None),
+        Realm::Tenant(_) => {
+            let organization = Organization {
+                slug: &standing.slug,
+                name: &standing.name,
+            };
+            let role = if identity.is_admin_key {
+                Role::Admin
+            } else {
+                Role::User
+            };
+            (role, Some(organization))
+        }
+    };
+    let me = Me {
+        role,
         user_id,
         username: user.username,
         display_name: user.display_name,
-        is_admin_key: identity.is_admin_key,
         key_id: identity.key_id,
-    }))
+        organization,
+    };
+    Ok(Json(me).into_response())
 }
 
 /// Answers from the models and policies that are in force, as the proxy sees them, without models

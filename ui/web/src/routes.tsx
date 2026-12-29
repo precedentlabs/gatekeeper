@@ -32,6 +32,12 @@ export const routes: RouteObject[] = [
   page("/connect", async () => (await import("./pages/user/Connect")).Connect),
   page("/keys", async () => (await import("./pages/user/Keys")).Keys),
   adminRoute("admin/"),
+  {
+    element: <Scope pattern="service/" />,
+    children: [
+      page("service/settings", async () => (await import("./pages/admin/Settings")).Settings),
+    ],
+  },
 ];
 
 /**
@@ -72,10 +78,10 @@ function page(path: string, load: () => Promise<ComponentType>): RouteObject {
 }
 
 /**
- * Same order as the routes. `admin` entries show only for an admin key; their paths are below the
- * base of the admin pages.
+ * Same order as the routes. `admin` entries show only for an admin key and `service` entries only
+ * for a service admin; their paths are below the base of these pages.
  */
-export const nav: Record<"user" | "admin", NavEntry[]> = {
+export const nav: Record<"user" | "admin" | "service", NavEntry[]> = {
   user: [
     { path: "/", label: "Overview", icon: LayoutDashboard },
     { path: "/models", label: "Models", icon: Boxes },
@@ -94,4 +100,5 @@ export const nav: Record<"user" | "admin", NavEntry[]> = {
     { path: "usage", label: "Usage", icon: ChartLine },
     { path: "settings", label: "Settings", icon: SettingsIcon },
   ],
+  service: [{ path: "settings", label: "Settings", icon: SettingsIcon }],
 };

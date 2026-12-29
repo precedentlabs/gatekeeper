@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,8 @@ pub struct Conns {
 struct Conn {
     holder: Holder,
     close: CancellationToken,
+    /// Of a service admin: the tenants whose admin pages were opened through it.
+    visited: HashSet<i64>,
 }
 
 /// Whose connection it is.
@@ -93,6 +95,7 @@ impl Conns {
         let conn = Conn {
             holder,
             close: close.clone(),
+            visited: HashSet::default(),
         };
         open.insert(conn_id, conn);
         drop(open);
@@ -115,6 +118,14 @@ impl Conns {
 
     pub fn close_conn(&self, conn_id: u64) {
         self.close(|id, _| id == conn_id);
+    }
+
+    /// Whether this is the first time that a service admin's connection opens the tenant.
+    pub fn first_visit(&self, conn_id: u64, tenant: i64) -> bool {
+        let mut open = self.open.lock();
+        // One that is just closed counts as new: rather a second entry in the log than none.
+        open.get_mut(&conn_id)
+            .is_none_or(|conn| conn.visited.insert(tenant))
     }
 
     fn close(&self, matches: impl Fn(u64, &Conn) -> bool) {

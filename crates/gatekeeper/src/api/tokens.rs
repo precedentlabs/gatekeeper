@@ -189,10 +189,9 @@ async fn ask<R: Right>(
     user_id: i64,
     provider_id: i64,
 ) -> Result<Json<TokenCheck>, ApiError> {
-    let state = Arc::clone(&commit.state);
-    // Changes nothing, but sends the token out: that takes the same right as a change.
-    commit.run(|_, _, _| Ok(())).await?;
+    commit.check().await?;
+    let state = &commit.state;
     let live = state.live.load_full();
-    let outcome = user_lists::check(&state, &live, user_id, provider_id).await?;
+    let outcome = user_lists::check(state, &live, user_id, provider_id).await?;
     Ok(Json(TokenCheck { outcome }))
 }

@@ -12,6 +12,7 @@
 //! ```
 
 pub mod gateway;
+pub mod management;
 pub mod upstream;
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -237,6 +238,17 @@ pub async fn write<T: Send + 'static>(
     f: impl FnOnce(&Transaction<'_>) -> Result<T, ApiError> + Send + 'static,
 ) -> T {
     state.db.write(f).await.expect("a valid change")
+}
+
+/// Holds the writer of the database of a realm until the returned sender is dropped.
+pub fn holding(state: &AppState) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    state.db.write_detached("a test", move |_| {
+        // Fails when the sender is dropped.
+        let _ = held.recv();
+        Ok(())
+    });
+    release
 }
 
 /// The audit entries of this kind in the log of a realm so far, oldest first.

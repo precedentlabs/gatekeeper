@@ -19,6 +19,7 @@ import type {
   Provider,
   ProviderToken,
   SeatInvite,
+  ServiceSettings,
   Settings,
   Tenant,
   TokenCheck,
@@ -143,11 +144,12 @@ export const golden = {
   } satisfies ApiErrorBody,
 
   me: {
+    role: "admin",
     user_id: 1,
     username: "alice",
     display_name: "Alice Martin",
-    is_admin_key: true,
     key_id: 2,
+    organization: { slug: "acme", name: "ACME" },
   } satisfies Me,
 
   my_models: [
@@ -876,13 +878,18 @@ export const golden = {
   } satisfies AuditPage,
 
   settings: {
-    public_address: "gate.example.com:2222",
-    config_public_address: "10.20.0.5:2222",
     audit_retention_days: 365,
     usage_retention_days: 365,
     audit_next_purge: 37,
     usage_next_purge: 214,
   } satisfies Settings,
+
+  service_settings: {
+    public_address: "gate.example.com:2222",
+    config_public_address: "10.20.0.5:2222",
+    audit_retention_days: 365,
+    audit_next_purge: 37,
+  } satisfies ServiceSettings,
 
   access_review: {
     generated_at: AUDIT_NOW,

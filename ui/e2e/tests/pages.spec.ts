@@ -114,14 +114,14 @@ test("while the code of a page loads, the page before stays and the navigation w
   const main = page.getByRole("main");
   await expect(main).toHaveAttribute("aria-busy", "false");
   await page.route(/\/assets\/Usage-/, () => {}); // never answered
-  const address = page.getByLabel("New address");
-  const before = await address.inputValue();
-  await address.focus();
+  const days = page.getByRole("spinbutton", { name: "Audit log, days" });
+  const before = await days.inputValue();
+  await days.focus();
   // Without the mouse, which would move the focus by itself.
   await page.getByRole("link", { name: "Usage", exact: true }).dispatchEvent("click");
   await expect(main).toHaveAttribute("aria-busy", "true");
-  await page.keyboard.type("lost");
-  await expect(address).toHaveValue(before);
+  await page.keyboard.type("1");
+  await expect(days).toHaveValue(before);
   await expect(main.getByRole("status").first()).toHaveText("Loading");
   await expect(main.locator("> div")).toHaveCSS("opacity", "0.45");
   await expect(page.locator("h1")).toHaveText("Settings");

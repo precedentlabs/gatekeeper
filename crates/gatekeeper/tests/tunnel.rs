@@ -1189,13 +1189,10 @@ async fn the_invite_of_init_makes_a_service_admin_and_a_later_one_a_tenant_admin
         };
         clients.push(Client::new(Tunnel::start(profile, key)));
     }
-    for (client, name) in clients.iter().zip(["anna", "root"]) {
+    for (client, (name, role)) in clients.iter().zip([("anna", "service"), ("root", "admin")]) {
         client.connected().await;
         let me = json(client, "/gatekeeper/api/me").await;
-        assert_eq!(
-            (&me["username"], &me["is_admin_key"]),
-            (&name.into(), &true.into())
-        );
+        assert_eq!((&me["username"], &me["role"]), (&name.into(), &role.into()));
     }
     // A service admin has no models.
     for (path, of_tenant) in [("/v1/models", 200), ("/gatekeeper/skill.md", 200)] {

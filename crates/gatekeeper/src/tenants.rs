@@ -55,7 +55,10 @@ impl Tenants {
         };
         let tenants = tenants.into_iter().map(|tenant| new.start(tenant));
         new.by_slug.store(Arc::new(tenants.collect()));
-        Arc::new(new)
+        let new = Arc::new(new);
+        // A test may serve the same service twice; the first one stays.
+        let _ = new.service.state.tenants.set(Arc::downgrade(&new));
+        new
     }
 
     pub fn get(&self, slug: &str) -> Option<Arc<Served>> {

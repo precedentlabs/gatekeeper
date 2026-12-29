@@ -83,22 +83,32 @@ async fn every_path_of_the_app_answers_with_its_page_and_admin_pages_need_an_adm
             assert_eq!(open(client, path).await, expected, "{path}");
         }
     }
-    for path in [
-        "/gatekeeper/admin",
-        "/gatekeeper/admin/",
-        "/gatekeeper/admin/policies/1?x=1",
-    ] {
-        let (status, _, content_type, cache, body) = open(&everyday, path).await;
-        let answer = (status, &*content_type, &*cache);
-        assert_eq!(answer, (403, PAGE, "no-store"), "{path}");
-        assert!(body.contains("needs an admin key"), "{path}: {body}");
-        let (status, .., body) = open(&admin, path).await;
-        assert_eq!((status, body), (200, app.clone()), "{path}");
+    let paths = [
+        ("/gatekeeper/admin", "needs an admin key"),
+        ("/gatekeeper/admin/", "needs an admin key"),
+        ("/gatekeeper/admin/policies/1?x=1", "needs an admin key"),
+        ("/gatekeeper/service", "needs a service admin"),
+        ("/gatekeeper/service/tenants", "needs a service admin"),
+    ];
+    let service = server.connect("service/anna", true).await;
+    for (path, reason) in paths {
+        let of_service = reason.contains("service");
+        for (client, is_served) in [(&everyday, false), (&admin, !of_service), (&service, true)] {
+            let (status, _, content_type, cache, body) = open(client, path).await;
+            assert_eq!((&*content_type, &*cache), (PAGE, "no-store"), "{path}");
+            assert_eq!(status, if is_served { 200 } else { 403 }, "{path}");
+            assert_eq!(body == app, is_served, "{path}: {body}");
+            assert_eq!(body.contains(reason), !is_served, "{path}: {body}");
+        }
     }
-    let denied = server.audited(Kind::AdminDenied, 1).await;
-    assert_eq!(denied[0].username.as_deref(), Some("bob"));
-    let expected = json!({ "method": "GET", "path": "/gatekeeper/admin" });
-    assert_eq!(detail(&denied[0]), expected);
+    let denied = server.audited(Kind::AdminDenied, 2).await;
+    for (denied, name, path) in [
+        (&denied[0], "bob", "/gatekeeper/admin"),
+        (&denied[1], "alice", "/gatekeeper/service"),
+    ] {
+        assert_eq!(denied.username.as_deref(), Some(name));
+        assert_eq!(detail(denied), json!({ "method": "GET", "path": path }));
+    }
     server.stop().await;
 }
 

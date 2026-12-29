@@ -21,11 +21,13 @@ export type ApiErrorBody = {
 // Own account: /me, /me/models, /me/usage, /me/keys, /me/tokens
 
 export type Me = {
+  /** `admin`: with an admin key. `service`: a service admin, who has no `organization`. */
+  role: "user" | "admin" | "service";
   user_id: number;
   username: string;
   display_name: string;
-  is_admin_key: boolean;
   key_id: number;
+  organization: { slug: string; name: string } | null;
 };
 
 export type LimitUse = { limit: number; used: number };
@@ -311,7 +313,8 @@ export type AuditDetails = {
           | "tenant_suspended"
           | "tenant_ended"
           | "access_ended"
-          | "tenant_connections";
+          | "tenant_connections"
+          | "not_an_admin_key";
         since?: number;
       }
     | TooManySources;
@@ -428,26 +431,35 @@ export type AuditEvent = {
 /** Newest first. `next_before` is the `before` of the next older page. */
 export type AuditPage = { events: AuditEvent[]; next_before: number | null };
 
-// Settings: /admin/settings
+// Settings: /admin/settings, /service/settings
 
-/**
- * `public_address` is the `host:port` written into new invites, `null` for the config file's value.
- * The periods are days, 30 to 3650. A `PUT` changes only the fields it is sent.
- */
+/** The periods are days, 30 to 3650. A `PUT` changes only the fields it is sent. */
 export type SettingsUpdate = Partial<{
-  public_address: string | null;
   audit_retention_days: number;
   usage_retention_days: number;
 }>;
 
 /**
  * `*_next_purge` counts the entries the next daily purge removes with these periods. A `GET` with
- * both periods as query parameters previews them without saving.
+ * every period as a query parameter previews them without saving.
  */
 export type Settings = Required<SettingsUpdate> & {
-  config_public_address: string;
   audit_next_purge: number;
   usage_next_purge: number;
+};
+
+/**
+ * Those of the service. `public_address` is the `host:port` written into new invites of every
+ * organization, `null` for the config file's value.
+ */
+export type ServiceSettingsUpdate = Partial<{
+  public_address: string | null;
+  audit_retention_days: number;
+}>;
+
+export type ServiceSettings = Required<ServiceSettingsUpdate> & {
+  config_public_address: string;
+  audit_next_purge: number;
 };
 
 // Access review: /admin/access-review, /admin/access-review.csv

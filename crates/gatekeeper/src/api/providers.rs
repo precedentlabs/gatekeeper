@@ -19,6 +19,7 @@ use crate::{
     discovery,
     error::ApiError,
     proxy::balance::Balancer,
+    realm::Realm,
     seal::Cipher,
     state::{AppState, Snapshot},
     store::{
@@ -224,6 +225,11 @@ async fn save(
     + 'static,
 ) -> Result<Json<Provider>, ApiError> {
     let state = Arc::clone(&commit.state);
+    if input.per_user_token && state.realm == Realm::Service {
+        return Err(ApiError::InvalidRequest(
+            "Only an organization's own provider can require user tokens.",
+        ));
+    }
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let id = write_name(t, now, actor, &input.name)?;
         let options = TokenOptions {
@@ -297,11 +303,9 @@ async fn delete_endpoint(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode
 }
 
 /// Says nothing of what the endpoint answered: it may quote the API key.
-async fn test(
-    State(state): State<Arc<AppState>>,
-    Ids(id): Ids<i64>,
-) -> Result<Json<EndpointTest>, ApiError> {
-    let test = discovery::test(&state, id).await?;
+async fn test(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<EndpointTest>, ApiError> {
+    commit.check().await?;
+    let test = discovery::test(&commit.state, id).await?;
     Ok(Json(EndpointTest {
         reachable: test.status.is_some(),
         status: test.status.map(|status| status.as_u16()),
@@ -309,11 +313,11 @@ async fn test(
     }))
 }
 
-async fn discover(
-    State(state): State<Arc<AppState>>,
-    Ids(id): Ids<i64>,
-) -> Result<Json<Endpoint>, ApiError> {
-    discovery::discover(&state, id).await?;
-    let endpoint = state.db.read(move |conn| providers::endpoint(conn, id));
-    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+async fn discover(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<Endpoint>, ApiError> {
+    commit.check().await?;
+    let state = Arc::clone(&commit.state);
+    let found = discovery::discover(&state, id).await?;
+    let write = move |t: &Transaction<'_>, now, _: Actor<'_>| found.store(t, now, id).map(|()| id);
+    let Json(endpoint) = commit.save(write, providers::endpoint).await?;
+    Ok(Json(Endpoint::new(endpoint, &state.balancer)))
 }

@@ -1,4 +1,4 @@
-import type { Settings } from "@gatekeeper/shared/api";
+import type { ServiceSettings } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
@@ -9,9 +9,9 @@ import { useState } from "react";
 
 import type { ApiError } from "../../../api/client";
 import { Loaded } from "../../../api/Loaded";
-import { useSaveSettings, useSettings } from "../../../api/settings";
+import { useSaveSettings, useServiceSettings } from "../../../api/settings";
 
-function AddressForm({ stored }: { stored: Settings }) {
+function AddressForm({ stored }: { stored: ServiceSettings }) {
   const effective = stored.public_address ?? stored.config_public_address;
   const fromConfig = stored.public_address === null;
   const [input, setInput] = useState(effective);
@@ -92,7 +92,7 @@ function AddressForm({ stored }: { stored: Settings }) {
 }
 
 export function PublicAddress() {
-  const settings = useSettings();
+  const settings = useServiceSettings();
   return (
     <Card>
       <CardHeader title="Public address" />
