@@ -8,12 +8,13 @@ use axum::{
     routing::{get, post, put},
 };
 use http::StatusCode;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use russh::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use super::{Commit, Cut, Ids, JsonBody};
 use crate::{
+    audit::Actor,
     error::ApiError,
     state::AppState,
     store::{
@@ -111,12 +112,12 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, Api
 }
 
 async fn create(commit: Commit, JsonBody(new): JsonBody<NewUser>) -> Result<Json<User>, ApiError> {
-    let user = commit.run(move |t, now, actor| {
+    let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let id = users::create(t, now, actor, &new.username, &new.display_name)?;
         groups::set_of_user(t, now, actor, id, &new.group_ids)?;
-        User::read(t, id)
-    });
-    user.await.map(Json)
+        Ok(id)
+    };
+    commit.save(write, User::read).await
 }
 
 async fn update(
@@ -160,16 +161,15 @@ async fn add_key(
     let public_key = PublicKey::from_openssh(pasted.public_key.trim()).map_err(|_| {
         ApiError::InvalidRequest("The public key is not one line in OpenSSH format.")
     })?;
-    let key = commit.run(move |t, now, actor| {
+    let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let new = NewKey {
             name: &pasted.name,
             public_key: &public_key,
             is_admin: pasted.is_admin,
         };
-        let id = keys::add(t, now, actor, user_id, &new)?;
-        keys::get(t, id)
-    });
-    key.await.map(Json)
+        keys::add(t, now, actor, user_id, &new)
+    };
+    commit.save(write, keys::get).await
 }
 
 async fn update_key(

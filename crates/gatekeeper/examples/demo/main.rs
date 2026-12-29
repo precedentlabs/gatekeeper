@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
 
     let models = upstream::start(port(9000)).await?;
     // Known before the start, because invites name it.
-    let listen = free_address(port(2222)).await?;
+    let listen = free_address().await?;
     let mut config = Config::new(listen.to_string().parse()?);
     config.listen = listen;
     seed::TIMEZONE.clone_into(&mut config.timezone);
@@ -84,10 +84,8 @@ async fn show(running: &Running, models: SocketAddr, is_e2e: bool) -> anyhow::Re
     is_closed.await?.context("reading standard input").map(drop)
 }
 
-async fn free_address(port: u16) -> anyhow::Result<SocketAddr> {
-    let listener = TcpListener::bind((LOCALHOST, port)).await;
-    let listener = listener.with_context(|| format!("port {port} is already in use"))?;
-    Ok(listener.local_addr()?)
+async fn free_address() -> anyhow::Result<SocketAddr> {
+    Ok(TcpListener::bind((LOCALHOST, 0)).await?.local_addr()?)
 }
 
 /// The tunnel of a user on this computer, once it is up.

@@ -32,7 +32,7 @@ A backslash in a cell is Markdown escaping, not part of the text. An API is serv
 
 ## Set up
 
-Set up the tool you run in; ask which one only if you cannot tell. If your tool has no section below, none of these models speaks its API: change nothing and tell the user. Cursor and other tools that send model requests from their vendor's servers cannot reach this computer: do not configure them, tell the user why.
+Set up the tool you run in; ask which one only if you cannot tell. If your tool has no section below, none of these models speaks its API: change nothing and tell the user. Cursor and other tools that send model requests from their vendor's servers cannot reach this computer: do not configure them, tell the user why. The model name in each section is an example: put in the one the user wants, if the table has it with that section's API.
 
 <!-- if responses -->
 ### Codex
@@ -131,7 +131,7 @@ Check request: `curl -sS "{origin}/v1/chat/completions" -H "content-type: applic
 ## Check
 
 1. `curl -sS "{origin}/v1/models"` lists the models. In Windows PowerShell write `curl.exe` in every command of this text.
-2. Send the check request of your tool's section. Delete `body.json` afterwards.
+2. Send the check request of your tool's section, with the model you set. Any text from the model means that it works. Delete `body.json` afterwards.
 3. Tell the user to restart the tool, so that it reads the new settings.
 4. Offer to save this text as `SKILL.md`: for Claude Code in `~/.claude/skills/gatekeeper/`, for Codex in `~/.agents/skills/gatekeeper/`, for OpenCode in `~/.config/opencode/skills/gatekeeper/` (or under `$XDG_CONFIG_HOME/opencode/` if set).
 
