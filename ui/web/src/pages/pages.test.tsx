@@ -2,12 +2,14 @@
 import type { MyModel, UsageBucket } from "@gatekeeper/shared/api";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactElement } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { api } from "../api/client";
 import { queryClient } from "../api/query";
 import { Usage } from "./admin/Usage";
+import { Connect } from "./user/Connect";
 import { Models } from "./user/Models";
 
 afterEach(() => {
@@ -38,6 +40,27 @@ test("an open Models page drops a path that is gone, also one of two of the same
   get.mockResolvedValue(model([{ ...path, policy: "Other", qos: "normal" }]));
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(rows()).toEqual(["OtherUnlimitedUnlimitedOpenNormal"]);
+});
+
+test("Connect offers the agent setup first, and each text is copied in one click", async () => {
+  const user = userEvent.setup();
+  open(<Connect />);
+  const { origin } = window.location;
+  const url = `${origin}/gatekeeper/skill.md`;
+  const copied = async (name: string) => {
+    await user.click(screen.getByRole("button", { name }));
+    return navigator.clipboard.readText();
+  };
+  expect(screen.getAllByRole("heading")[1]?.textContent).toBe("Set up with an AI agent");
+  expect(await copied("Copy agent skill URL")).toBe(url);
+  expect(await copied("Copy the sentence for your agent")).toBe(
+    `Read ${url} and set up GateKeeper in this tool.`,
+  );
+  expect(await copied("Copy Codex settings")).toContain(`base_url = "${origin}/v1"`);
+  expect(await copied("Copy Claude Code settings")).toContain(`"ANTHROPIC_BASE_URL": "${origin}"`);
+  expect(await copied("Copy OpenAI SDK settings")).toContain(`OPENAI_BASE_URL=${origin}/v1\n`);
+  const view = screen.getByRole("link", { name: "View the text" });
+  expect(view.getAttribute("href")).toBe("/gatekeeper/skill.md");
 });
 
 test("usage without a name can be chosen like any other row", async () => {

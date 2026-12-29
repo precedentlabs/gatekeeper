@@ -1,6 +1,8 @@
 //! What the front end can ask for. Replies carry connections and their states, never a key or a
 //! passphrase.
 
+use gk_client::profile::Profile;
+use serde::Deserialize;
 use tauri::{AppHandle, Manager as _, State};
 use tauri_plugin_clipboard_manager::ClipboardExt as _;
 use tauri_plugin_opener::OpenerExt as _;
@@ -15,6 +17,26 @@ use crate::{
 };
 
 type Reply<T> = Result<T, AppError>;
+
+/// Which address of a connection `copy_url` puts on the clipboard.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Address {
+    /// The base URL for client programs.
+    Api,
+    /// The skill file for coding agents.
+    Skill,
+}
+
+impl Address {
+    fn of(self, profile: &Profile) -> String {
+        let path = match self {
+            Self::Api => "/v1",
+            Self::Skill => "/gatekeeper/skill.md",
+        };
+        format!("{}{path}", profile.base_url(profile.bind_port))
+    }
+}
 
 #[tauri::command]
 pub async fn list_profiles(connections: State<'_, Connections>) -> Reply<Vec<Connection>> {
@@ -73,20 +95,42 @@ pub async fn disconnect(connections: State<'_, Connections>, id: String) -> Repl
 }
 
 #[tauri::command]
-pub async fn copy_url(app: AppHandle, id: String) -> Reply<()> {
-    let url = url(&app, &id).await?;
-    Ok(app.clipboard().write_text(format!("{url}/v1"))?)
+pub async fn copy_url(app: AppHandle, id: String, address: Address) -> Reply<()> {
+    let profile = app.state::<Connections>().profile(&id).await?;
+    Ok(app.clipboard().write_text(address.of(&profile))?)
 }
 
 #[tauri::command]
 pub async fn open_dashboard(app: AppHandle, id: String) -> Reply<()> {
-    let url = url(&app, &id).await?;
+    let profile = app.state::<Connections>().profile(&id).await?;
+    let url = profile.base_url(profile.bind_port);
     Ok(app
         .opener()
         .open_url(format!("{url}/gatekeeper/"), None::<&str>)?)
 }
 
-async fn url(app: &AppHandle, id: &str) -> Reply<String> {
-    let profile = app.state::<Connections>().profile(id).await?;
-    Ok(profile.base_url(profile.bind_port))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_connection_has_its_own_addresses() {
+        for (bind_port, address, expected) in [
+            (8080, Address::Api, "http://127.0.0.1:8080/v1"),
+            (
+                8081,
+                Address::Skill,
+                "http://127.0.0.1:8081/gatekeeper/skill.md",
+            ),
+        ] {
+            let profile: Profile = serde_json::from_value(serde_json::json!({
+                "id": "id", "name": "name", "server_host": "host", "server_port": 2222,
+                "host_fingerprint": format!("SHA256:{}", "A".repeat(43)), "username": "alice",
+                "key_path": "key", "bind_addr": "127.0.0.1", "bind_port": bind_port,
+                "is_admin": false, "connect_on_start": false,
+            }))
+            .expect("a profile");
+            assert_eq!(address.of(&profile), expected);
+        }
+    }
 }

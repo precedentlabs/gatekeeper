@@ -10,7 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@gatekeeper/shared/components/dropdown-menu";
 import { toast } from "@gatekeeper/shared/components/toast";
-import { Ellipsis, ExternalLink } from "lucide-react";
+import { Bot, Ellipsis, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { backend, type Connection, type Failure, sentence, type Status } from "./backend";
@@ -160,8 +160,18 @@ export function ConnectionCard({ connection, onEdit, onDelete }: ConnectionCardP
           >
             {url}
           </code>
-          <CopyButton text={url} label={`Copy URL of ${name}`} write={() => backend.copyUrl(id)} />
+          <CopyButton text={url} label={`Copy URL of ${name}`} write={() => backend.copyUrl(id, "api")} />
         </div>
+        <Button
+          size="small"
+          aria-label={`Copy agent skill URL of ${name}`}
+          onClick={() =>
+            run(backend.copyUrl(id, "skill").then(() => toast.success("Agent skill URL copied")))
+          }
+        >
+          <Bot />
+          Copy agent skill URL
+        </Button>
         <Button
           size="small"
           disabled={status.state !== "connected"}

@@ -1,0 +1,7 @@
+model_provider = "gatekeeper"
+web_search = "disabled"
+
+[model_providers.gatekeeper]
+name = "GateKeeper"
+base_url = "{origin}/v1"
+wire_api = "responses"

@@ -367,6 +367,17 @@ test("a double click on Connect does not disconnect again", async () => {
   expect(calls.map(([command]) => command)).toEqual(["connect"]);
 });
 
+test("each card copies the addresses of its own connection", async () => {
+  const calls = await start({}, [PROFILE, ADMIN]);
+  await click("Copy agent skill URL of Work, admin");
+  await screen.findByText("Agent skill URL copied");
+  await click("Copy URL of Work");
+  expect(calls).toEqual([
+    ["copy_url", { id: "admin", address: "skill" }],
+    ["copy_url", { id: "work", address: "api" }],
+  ]);
+});
+
 test("the switch at the bottom turns start on login on and off", async () => {
   const calls = await start({});
   const toggle = await screen.findByRole<HTMLButtonElement>("switch", { name: /when you log in/ });
