@@ -25,8 +25,8 @@ JAIL=$JAILS/gatekeeper/root
 # Without it, sh skips the clean-up when a signal ends it.
 trap 'exit 1' HUP INT TERM
 if ! jls -j "$BUILD_JAIL" >/dev/null 2>&1; then
-	bastille start "$BUILD_JAIL" >/dev/null
 	trap 'bastille stop "$BUILD_JAIL" >/dev/null || true' EXIT
+	bastille start "$BUILD_JAIL" >/dev/null
 fi
 
 # Root never opens a file of the build jail by its path: code of a dependency runs there, and a link it
