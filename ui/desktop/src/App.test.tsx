@@ -272,6 +272,24 @@ test("Delete removes the connection, and its waiting prompt does not block the n
   await screen.findByRole("dialog", { name: "Unlock Work, admin" });
 });
 
+test("a delete that fails after removing the connection drops its card and says why", async () => {
+  const profiles = [PROFILE];
+  await start(
+    {
+      delete_profile: () => {
+        profiles.shift();
+        return reject("other", "the key file could not be removed")();
+      },
+    },
+    profiles,
+  );
+  await choose("Delete");
+  await click("Delete connection");
+  await screen.findByText("The key file could not be removed.");
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  expect(screen.queryByRole("heading", { name: "Work" })).toBeNull();
+});
+
 test("connections that already need a passphrase at start are asked one after another", async () => {
   await start({}, [ADMIN, PROFILE], true);
   const first = await screen.findByRole("dialog", { name: "Unlock Work, admin" });

@@ -15,7 +15,16 @@ import { useState } from "react";
 import { useCreateEndpoint, useUpdateEndpoint } from "../../../api/providers";
 import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
-import { APIS, KINDS, formOf, newForm, toUpdate, withKey, withKind } from "./endpoint";
+import {
+  APIS,
+  KINDS,
+  changesOrigin,
+  formOf,
+  newForm,
+  toUpdate,
+  withKey,
+  withKind,
+} from "./endpoint";
 
 type EndpointDialogProps = {
   provider: Provider;
@@ -34,6 +43,7 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
       : newForm("openai", provider.endpoints.length === 0 ? provider.name : ""),
   );
   const stored = endpoint?.has_api_key ?? false;
+  const moved = !!endpoint?.has_api_key && changesOrigin(endpoint.base_url, form.base_url);
 
   const text = (field: "name" | "base_url" | "priority" | "weight" | "max_running") => ({
     value: form[field],
@@ -94,7 +104,11 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
         <Field
           label="API key"
           help={
-            stored ? "A key is stored. Leave empty to keep it." : "Stored encrypted and never shown."
+            moved
+              ? "The stored key was entered for another scheme, host or port. Enter it again or remove it."
+              : stored
+                ? "A key is stored. Leave empty to keep it."
+                : "Stored encrypted and never shown."
           }
         >
           {(control) => (
@@ -102,7 +116,8 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
               {...control}
               type="password"
               autoComplete="new-password"
-              placeholder={stored ? "stored" : ""}
+              placeholder={stored && !moved ? "stored" : ""}
+              required={moved}
               disabled={form.remove_key}
               value={form.api_key}
               onChange={(event) => setForm(withKey(form, { api_key: event.target.value }, stored))}
