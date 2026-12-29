@@ -189,7 +189,7 @@ Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_
 
 **Failure handling, only before response headers were received:**
 
-- Connect error or 502/503/504: retry the same endpoint once after 250 ms. If it fails again, move to the next endpoint and move the pin. The session stays there and does not bounce back. At most 3 endpoints per request.
+- Connect error, a connection that breaks before any answer (an idle one the server had just closed), or 502/503/504: retry the same endpoint once after 250 ms. If it fails again, move to the next endpoint and move the pin. The session stays there and does not bounce back. At most 3 endpoints per request.
 - 429 or 529: a pinned session gets it passed through unchanged, because moving would discard its cache. An unpinned request tries another endpoint first.
 - Any other status passes through.
 - After 3 consecutive connect or 502/503/504 failures an endpoint is unhealthy for 30 s, then one trial request is allowed.
@@ -442,6 +442,7 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
 - **No FIPS validation:** russh takes ML-KEM and P-384 from unvalidated Rust crates. This is an internal security target, not a certification.
 - **`ssh-mldsa87-p384` is still an IETF draft.** If a russh upgrade changes the format, users re-join with new invites and the server gets a new host key.
 - **Local programs share the user's access.** Anything running on a user's computer can use the open port and spend that user's limits. The guard blocks web pages, not local processes.
+- **`item_reference` in Responses input** names an item stored under the shared upstream key and is passed on without an ownership check, because common SDKs send it for every stored conversation. The ids are long random values that appear only in the owner's own traffic.
 - **Provider features change.** A provider can add a field or tool that chooses a model GateKeeper does not know about. An admin who depends on a model staying closed also restricts the provider key itself.
 - **Licence:** source-available under PolyForm Noncommercial 1.0.0 (`LICENSE.md`): free for personal and other noncommercial use, which by its text includes schools, charities, public research and government bodies. Commercial use needs a paid licence from Precedent Labs s.r.o. (`COMMERCIAL.md`). It is enforced by the terms only: no licence key, no check in the product. Every dependency must allow this: permissive or MPL-2.0, never GPL, AGPL or LGPL-only. Distributed binaries carry the notices of their dependencies.
 - **Name:** it collides with Apple Gatekeeper and OPA Gatekeeper; consider renaming before publishing.
