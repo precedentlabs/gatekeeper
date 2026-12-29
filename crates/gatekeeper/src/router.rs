@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use axum::{Router, middleware};
 
-use crate::{api, error::ApiError, guard, proxy, skill, state::AppState};
+use crate::{api, error::ApiError, guard, proxy, skill, state::AppState, web};
 
 pub fn new(state: Arc<AppState>) -> Router {
     let routes = Router::new()
         .merge(api::routes(&state))
         .merge(proxy::routes())
-        .merge(skill::routes());
+        .merge(skill::routes())
+        .merge(web::routes());
     guarded(routes, Arc::clone(&state)).with_state(state)
 }
 

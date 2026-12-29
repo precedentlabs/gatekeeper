@@ -4,6 +4,7 @@ import type { Edge as FlowEdge, Node, XYPosition } from "@xyflow/react";
 import { useMemo, useState } from "react";
 
 import type { Catalog } from "./catalog";
+import { INHERIT_ALL } from "./describe";
 import { type Graph, autoLink, isSubject } from "./graph";
 
 /** The position of `block` is the one it was loaded with; the node has the current one. */
@@ -12,15 +13,6 @@ export type BlockNode = Node<{ block: Block }, "subject" | "provider" | "model">
 export type Draft = Pick<Policy, "name" | "timezone" | "enabled"> & {
   nodes: BlockNode[];
   edges: FlowEdge[];
-};
-
-const INHERIT_ALL: BlockSettings = {
-  rpm: null,
-  concurrency: null,
-  windows: null,
-  qos: null,
-  all_models: false,
-  counting: "per_member",
 };
 
 /** The id of the element a block's name is in. */

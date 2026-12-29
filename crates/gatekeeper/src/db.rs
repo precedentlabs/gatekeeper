@@ -34,7 +34,8 @@ pub struct Db {
 
 struct Readers {
     path: PathBuf,
-    idle: Mutex<Vec<Connection>>,
+    /// `None` once closed: a read that still runs then drops its connection.
+    idle: Mutex<Option<Vec<Connection>>>,
 }
 
 impl Db {
@@ -66,7 +67,7 @@ impl Db {
             writer: Mutex::new(Some((jobs, writer))),
             readers: Arc::new(Readers {
                 path: path.to_owned(),
-                idle: Mutex::default(),
+                idle: Mutex::new(Some(Vec::new())),
             }),
         })
     }
@@ -131,11 +132,13 @@ impl Db {
         }
     }
 
-    /// Runs every queued write, then ends the writer thread; later writes fail. Blocks.
+    /// Runs every queued write, then ends the writer thread; later writes fail. Blocks. No unused
+    /// connection stays open: on Windows it would keep the file from being deleted or replaced.
     pub fn close(&self) {
         let writer = self.writer.lock().take();
         let Some((jobs, writer)) = writer else { return };
         drop(jobs);
+        self.readers.idle.lock().take();
         if writer.join().is_err() {
             tracing::error!("the database writer panicked");
         }
@@ -159,7 +162,7 @@ impl Readers {
         &self,
         f: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, E> {
-        let idle = self.idle.lock().pop();
+        let idle = self.idle.lock().as_mut().and_then(Vec::pop);
         let mut conn = if let Some(conn) = idle {
             conn
         } else {
@@ -168,11 +171,11 @@ impl Readers {
             conn
         };
         let result = f(&*conn.transaction()?);
-        let mut idle = self.idle.lock();
-        if idle.len() < MAX_IDLE_READERS {
+        if let Some(idle) = self.idle.lock().as_mut()
+            && idle.len() < MAX_IDLE_READERS
+        {
             idle.push(conn);
         }
-        drop(idle);
         result
     }
 }
@@ -311,6 +314,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("db");
         let db = Arc::new(Db::open(&path).expect("opens"));
+        assert_eq!(groups(&db).await.len(), 0); // leaves an unused connection
+        let (end_read, is_read_ended) = mpsc::channel::<()>();
+        let (started, is_started) = mpsc::channel::<()>();
+        let readers = Arc::clone(&db.readers);
+        let read = move |_: &Connection| {
+            let _ = started.send(());
+            let _ = is_read_ended.recv();
+            Ok::<_, rusqlite::Error>(())
+        };
+        let reading = thread::spawn(move || readers.run(read));
+        is_started.recv().expect("the read runs");
         for n in 0..100 {
             db.write_detached("test", add_group(n));
         }
@@ -345,6 +359,11 @@ mod tests {
         db.write(add_group(100))
             .await
             .expect_err("nothing would run it");
+        drop(reopened);
+        drop(end_read);
+        let read = reading.join().expect("no panic");
+        read.expect("a read goes on after close");
+        fs::remove_file(&path).expect("no connection is open"); // Windows refuses otherwise
     }
 
     #[tokio::test]

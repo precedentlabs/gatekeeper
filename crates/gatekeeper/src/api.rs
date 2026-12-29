@@ -27,6 +27,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::any,
 };
 use foldhash::HashMap;
 use http::{
@@ -68,13 +69,13 @@ pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(settings::routes())
         .merge(usage::routes())
         .merge(users::routes())
-        // Here, so that the check also covers paths that do not exist, except `/admin/` itself.
-        .fallback(async || ApiError::NotFound)
+        // So that the check also covers paths that do not exist, except `/admin/` itself. A fallback
+        // would lose them to the web UI, which answers every path below `/gatekeeper/`.
+        .route("/{*path}", any(async || ApiError::NotFound))
         .layer(middleware::from_fn_with_state(
             Arc::clone(state),
             require_admin_key,
         ));
-    // Both at the top: axum drops the fallback of a router that is nested twice.
     Router::new()
         .nest("/gatekeeper/api", me::routes())
         .nest("/gatekeeper/api/admin", admin)
@@ -100,6 +101,20 @@ async fn require_admin_key(
     }
     caller.note_denied(&state.audit);
     ApiError::AdminKeyRequired.into_response()
+}
+
+/// Records that an everyday key asked for something of an admin.
+pub(crate) fn note_denied(audit: &Audit, identity: &Identity, method: &Method, path: &str) {
+    audit.note(&Event {
+        kind: Kind::AdminDenied,
+        severity: Severity::Warning,
+        actor: identity.into(),
+        target: None,
+        detail: Map::from_iter([
+            ("method".to_owned(), method.as_str().into()),
+            ("path".to_owned(), path.into()),
+        ]),
+    });
 }
 
 /// Who asks for what under `/admin`.
@@ -128,16 +143,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
 
 impl Caller {
     fn note_denied(&self, audit: &Audit) {
-        audit.note(&Event {
-            kind: Kind::AdminDenied,
-            severity: Severity::Warning,
-            actor: (&self.identity).into(),
-            target: None,
-            detail: Map::from_iter([
-                ("method".to_owned(), self.method.as_str().into()),
-                ("path".to_owned(), self.path.as_str().into()),
-            ]),
-        });
+        note_denied(audit, &self.identity, &self.method, &self.path);
     }
 }
 

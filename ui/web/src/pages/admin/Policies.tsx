@@ -192,7 +192,7 @@ function PolicyList({ policies, refresh }: PolicyListProps) {
                         <ArrowDown />
                       </Button>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="whitespace-normal">
                       <Link
                         to={`/admin/policies/${id}`}
                         className="font-medium text-accent hover:underline"
@@ -216,7 +216,7 @@ function PolicyList({ policies, refresh }: PolicyListProps) {
                     <TableCell numeric>
                       {blocks.filter(({ kind }) => kind === "model").length}
                     </TableCell>
-                    <TableCell>{timezone}</TableCell>
+                    <TableCell className="min-w-20 wrap-anywhere whitespace-normal">{timezone}</TableCell>
                     <TableCell>
                       <Switch
                         aria-label={`${name} enabled`}

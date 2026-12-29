@@ -6,7 +6,6 @@ import { ModalPanel } from "./dialog";
 export {
   Dialog as Sheet,
   DialogDescription as SheetDescription,
-  DialogFooter as SheetFooter,
   DialogTitle as SheetTitle,
 } from "./dialog";
 

@@ -1,7 +1,14 @@
 /** Audit events in words. Every value of an event is data from outside: it stays plain text. */
-import type { AuditDetails, AuditEvent, AuditKind } from "@gatekeeper/shared/api";
+import type {
+  AuditDetails,
+  AuditEvent,
+  AuditKind,
+  BlockSettings,
+} from "@gatekeeper/shared/api";
 import { formatCount, formatDate } from "@gatekeeper/shared/format";
 import { formatMicroUsd } from "@gatekeeper/shared/money";
+
+import { describeChanges } from "../../../policy/describe";
 
 /**
  * Listed in this order, the most alarming first. `warning` names the warning entries of a kind
@@ -173,43 +180,119 @@ export const escapeText = (text: string): string =>
       .join(""),
   );
 
-/** A detail value as text; what is not a plain value is shown as JSON. */
-function show(value: unknown): string {
+/** A detail value as text, by default a short one; what is not a plain value is shown as JSON. */
+function show(value: unknown, max = 60): string {
   if (value === null || value === undefined) return "none";
   if (typeof value === "boolean") return value ? "yes" : "no";
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return escapeText(text.length > 60 ? `${text.slice(0, 60)}…` : text);
+  return escapeText(text.length > max ? `${text.slice(0, max)}…` : text);
 }
 
 const quote = (value: unknown) => `“${show(value)}”`;
+
+/** For a changed value: cut to the same length, the old and the new one could read the same. */
+const whole = (value: unknown) => `“${show(value, Infinity)}”`;
 
 /** The words for a known value, the value itself for one of a newer server. */
 const word = (words: Record<string, string>, value: unknown): string =>
   typeof value === "string" && Object.hasOwn(words, value) ? words[value]! : show(value);
 
 function field(key: string, value: unknown): string {
-  if (typeof value === "string") return quote(value);
+  if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
   return key.startsWith("price_") && typeof value === "number"
     ? `$${formatMicroUsd(value)}`
-    : show(value);
+    : show(value, Infinity);
+}
+
+const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** An item of a list; an endpoint of a model comes with the name of the model there. */
+function item(value: unknown): string {
+  if (typeof value !== "object" || value === null) return whole(value);
+  const { endpoint, upstream_name } = value as Record<string, unknown>;
+  return endpoint === undefined ? whole(value) : `${whole(endpoint)} as ${whole(upstream_name)}`;
+}
+
+type AuditedBlock = BlockSettings & { kind: string; name: string };
+
+const title = ({ kind, name }: AuditedBlock) => `${kind} ${whole(name)}`;
+
+function block(before: AuditedBlock | undefined, after: AuditedBlock | undefined): string {
+  if (!after) return `removed ${title(before!)}`;
+  const changes = describeChanges(before, after);
+  const settings = changes.length > 0 ? ` (${changes.join(", ")})` : "";
+  if (!before) return `added ${title(after)}${settings}`;
+  // A block can be pointed at someone else, who then gets what its links lead to.
+  const from = title(before) === title(after) ? "" : `${title(before)} → `;
+  return from + title(after) + settings;
+}
+
+/** Whom a new policy lets in to what. The keys of its fields are `block <id>` and `link <id> <id>`. */
+function grants(policy: Record<string, unknown>): string {
+  const keys = Object.keys(policy).map((key) => key.split(" "));
+  const links = keys.filter(([type]) => type === "link");
+  const at = (id: string | undefined) => policy[`block ${id}`] as AuditedBlock;
+  const texts = keys.flatMap(([type, id]) => {
+    if (type !== "block" || at(id).kind !== "provider") return [];
+    const subjects = links.filter(([, , to]) => to === id).map(([, from]) => title(at(from)));
+    const models = at(id).all_models
+      ? ["every model"]
+      : links.filter(([, from]) => from === id).map(([, , to]) => whole(at(to).name));
+    if (subjects.length === 0 || models.length === 0) return [];
+    return [`${subjects.join(", ")} may use ${models.join(", ")} of ${whole(at(id).name)}`];
+  });
+  return texts.length > 0 ? texts.join("; ") : "it lets nobody in";
+}
+
+/** What happened to one field; blocks and links of a policy are fields of their own. */
+function difference(key: string, before: unknown, after: unknown): string {
+  if (key === "api_key") return "API key changed";
+  const [type] = key.split(" ");
+  if (type === "link") {
+    if (before === undefined) return `added link ${whole(after)}`;
+    return after === undefined
+      ? `removed link ${whole(before)}`
+      : `link ${whole(before)} → ${whole(after)}`;
+  }
+  if (type === "block") return block(before as AuditedBlock, after as AuditedBlock);
+  // Up to 1,000 characters; the details of the entry have both texts.
+  if (key === "description") return "description changed";
+  if (Array.isArray(before) && Array.isArray(after)) {
+    const missing = (from: unknown[], other: unknown[]) =>
+      from.filter((value) => !other.some((o) => isSame(o, value))).map(item);
+    const [added, removed] = [missing(after, before), missing(before, after)];
+    return [
+      key,
+      [
+        added.length > 0 && `added ${added.join(", ")}`,
+        removed.length > 0 && `removed ${removed.join(", ")}`,
+      ]
+        .filter(Boolean)
+        .join(", "),
+    ].join(" ");
+  }
+  return `${key} ${field(key, before)} → ${field(key, after)}`;
 }
 
 function changed({ target, detail }: AuditEvent, actor: string): string {
   const before = detail.old as Record<string, unknown> | null | undefined;
   const after = detail.new as Record<string, unknown> | null | undefined;
-  const object = [word(OBJECTS, detail.object), target === null ? "" : quote(target)]
+  const object = [word(OBJECTS, detail.object), target === null ? "" : whole(target)]
     .filter(Boolean)
     .join(" ");
   if (before === null) {
     const admin = after?.is_admin === true ? "admin " : "";
-    return `${actor} created ${admin}${object}${after?.api_key ? " with an API key" : ""}`;
+    const created = `${actor} created ${admin}${object}`;
+    if (after && detail.object === "policy") {
+      return `${created}${after.enabled === false ? " (not enabled)" : ""}: ${grants(after)}`;
+    }
+    if (after?.published === true) return `${created}, published`;
+    return `${created}${after?.api_key ? " with an API key" : ""}`;
   }
   if (after === null) return `${actor} deleted ${object}`;
   const fields = Object.keys({ ...before, ...after }).map((key) =>
-    key === "api_key"
-      ? "API key changed"
-      : `${key} ${field(key, before?.[key])} → ${field(key, after?.[key])}`,
+    difference(key, before?.[key], after?.[key]),
   );
   return `${actor} changed ${object}${fields.length === 0 ? "" : `: ${fields.join(", ")}`}`;
 }
@@ -240,7 +323,11 @@ export function sentence(event: AuditEvent): string {
   switch (kind) {
     case "login.accepted": {
       const key = admin && " with an admin key";
-      const seen = detail.new_ip === true ? ", an address this key had not used in 90 days" : "";
+      // The server asks the log, which may go back less far.
+      const seen =
+        detail.new_ip === true
+          ? ", an address that the audit log did not have for this key (last 90 days, or less if it is kept for less)"
+          : "";
       return `${who} signed in${key}${from}${seen}`;
     }
     case "login.refused":

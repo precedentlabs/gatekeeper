@@ -7,7 +7,8 @@ type Numeric = { numeric?: boolean };
 
 export function Table({ className, ...props }: ComponentProps<"table">) {
   return (
-    <div className="overflow-x-auto">
+    // `relative`: otherwise a heading only for screen readers would widen the page, not this box.
+    <div className="relative overflow-x-auto">
       <table className={cn("w-full border-collapse text-body", className)} {...props} />
     </div>
   );
@@ -33,7 +34,7 @@ export function TableHead({ className, numeric, ...props }: ComponentProps<"th">
     <th
       scope="col"
       className={cn(
-        "px-3 pb-2.5 text-left text-label font-medium whitespace-nowrap text-muted first:pl-5 last:pr-5",
+        "px-3 pb-2.5 max-xl:px-2 text-left text-label font-medium whitespace-nowrap text-muted first:pl-5 last:pr-5",
         numeric && "text-right",
         className,
       )}
@@ -46,7 +47,7 @@ export function TableCell({ className, numeric, ...props }: ComponentProps<"td">
   return (
     <td
       className={cn(
-        "px-3 py-2.5 whitespace-nowrap first:pl-5 last:pr-5",
+        "px-3 py-2.5 max-xl:px-2 whitespace-nowrap first:pl-5 last:pr-5",
         numeric && "text-right",
         className,
       )}

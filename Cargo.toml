@@ -49,8 +49,8 @@ russh = { version = "0.67.1", default-features = false, features = [
     "key-encryption",
     "key-mldsa",
 ] }
-rust-embed = { version = "8.14.0", features = ["mime-guess"] }
-rustls = "0.23.49"
+# `debug-embed`: a debug build serves what it was built with, as a release does.
+rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # `raw_value` changes how `serde_json::Value` parses: an object with serde_json's private RawValue
 # key is parsed again with a fresh recursion limit. Never parse client data into `Value`.
@@ -68,7 +68,7 @@ tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.7.1", features = ["limit", "set-header"] }
+tower-http = { version = "0.7.1", features = ["set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.30.0", features = ["serde", "v4"] }

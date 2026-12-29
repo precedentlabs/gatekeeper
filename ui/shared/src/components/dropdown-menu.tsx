@@ -32,10 +32,3 @@ export function DropdownMenuItem({
     <Primitive.Item className={cn(menuItem, danger && "text-danger", className)} {...props} />
   );
 }
-
-export function DropdownMenuSeparator({
-  className,
-  ...props
-}: ComponentProps<typeof Primitive.Separator>) {
-  return <Primitive.Separator className={cn("my-1 h-px bg-hairline", className)} {...props} />;
-}

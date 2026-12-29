@@ -152,7 +152,7 @@ export function ProviderCard({
           <TableBody>
             {provider.endpoints.map((endpoint) => (
               <TableRow key={endpoint.id}>
-                <TableCell>
+                <TableCell className="min-w-28 wrap-anywhere whitespace-normal">
                   <p className="font-medium">
                     {endpoint.name}{" "}
                     <span className="font-normal text-muted">{KINDS[endpoint.kind].label}</span>
@@ -237,11 +237,11 @@ export function ProviderCard({
             <TableBody>
               {models.map((model) => (
                 <TableRow key={model.id}>
-                  <TableCell>
+                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
                     <p className="font-medium">{model.public_name}</p>
                     <p className="text-label text-muted">{model.display_name}</p>
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
                     {model.endpoints.map((served) => (
                       <p key={served.endpoint_id} className="text-label">
                         {provider.endpoints.find((e) => e.id === served.endpoint_id)?.name}
@@ -290,7 +290,7 @@ export function ProviderCard({
               ))}
               {discovered.map(([upstream, at]) => (
                 <TableRow key={upstream}>
-                  <TableCell>{upstream}</TableCell>
+                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">{upstream}</TableCell>
                   <TableCell className="text-label">{at.join(", ")}</TableCell>
                   <TableCell>
                     <Badge tone="accent">discovered</Badge>

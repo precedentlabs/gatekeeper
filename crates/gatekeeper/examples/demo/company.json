@@ -1,0 +1,148 @@
+{
+  "people": [
+    { "username": "maya.lindqvist", "name": "Maya Lindqvist", "group": "Engineering", "requests": 45 },
+    { "username": "jonas.weber", "name": "Jonas Weber", "group": "Engineering", "requests": 110 },
+    { "username": "priya.raman", "name": "Priya Raman", "group": "Engineering", "requests": 95 },
+    { "username": "tomas.novak", "name": "Tomáš Novák", "group": "Engineering", "requests": 80 },
+    { "username": "elena.petrova", "name": "Elena Petrova", "group": "Engineering", "requests": 70 },
+    { "username": "sam.okafor", "name": "Sam Okafor", "group": "Engineering", "requests": 60 },
+    { "username": "yuki.tanaka", "name": "Yuki Tanaka", "group": "Engineering", "requests": 50 },
+    { "username": "henrik.dahl", "name": "Henrik Dahl", "group": "Engineering", "requests": 35 },
+    { "username": "lucia.ferrari", "name": "Lucia Ferrari", "group": "Research", "requests": 55 },
+    { "username": "david.cohen", "name": "David Cohen", "group": "Research", "requests": 48 },
+    { "username": "aisha.khan", "name": "Aisha Khan", "group": "Research", "requests": 40 },
+    { "username": "nina.kowalska", "name": "Nina Kowalska", "group": "Research", "requests": 26 },
+    { "username": "chloe.martin", "name": "Chloé Martin", "group": "Support", "requests": 42 },
+    { "username": "marco.rossi", "name": "Marco Rossi", "group": "Support", "requests": 38 },
+    { "username": "fatima.elidrissi", "name": "Fatima El Idrissi", "group": "Support", "requests": 33 },
+    { "username": "ben.carter", "name": "Ben Carter", "group": "Support", "requests": 20 },
+    { "username": "sofia.almeida", "name": "Sofia Almeida", "group": "Marketing", "requests": 24 },
+    { "username": "oliver.grant", "name": "Oliver Grant", "group": "Marketing", "requests": 16 },
+    { "username": "lars.jensen", "name": "Lars Jensen", "group": "Marketing", "requests": 10 },
+    { "username": "eval-runner", "name": "Nightly evaluation", "group": null, "requests": 160 }
+  ],
+  "groups": ["Engineering", "Research", "Support", "Marketing"],
+  "endpoints": [
+    {
+      "provider": "OpenAI", "name": "openai", "kind": "openai", "auth_style": "bearer",
+      "apis": ["chat", "responses", "embeddings"], "weight": 1, "max_running": null
+    },
+    {
+      "provider": "Anthropic", "name": "anthropic", "kind": "anthropic", "auth_style": "x-api-key",
+      "apis": ["messages"], "weight": 1, "max_running": null
+    },
+    {
+      "provider": "On-premises", "name": "gpu-01", "kind": "vllm", "auth_style": "none",
+      "apis": ["chat", "responses", "messages"], "weight": 2, "max_running": 8
+    },
+    {
+      "provider": "On-premises", "name": "gpu-02", "kind": "vllm", "auth_style": "none",
+      "apis": ["chat", "responses", "messages"], "weight": 1, "max_running": 4
+    }
+  ],
+  "models": [
+    {
+      "provider": "Anthropic", "name": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5",
+      "description": "Coding agents and long documents",
+      "upstream_name": "claude-sonnet-4-5", "endpoints": ["anthropic"],
+      "prices": [3000000, 300000, 3750000, 15000000]
+    },
+    {
+      "provider": "Anthropic", "name": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5",
+      "description": "Quick edits and summaries",
+      "upstream_name": "claude-haiku-4-5", "endpoints": ["anthropic"],
+      "prices": [1000000, 100000, 1250000, 5000000]
+    },
+    {
+      "provider": "OpenAI", "name": "gpt-5", "display_name": "GPT-5",
+      "description": "Hard questions and planning",
+      "upstream_name": "gpt-5", "endpoints": ["openai"],
+      "prices": [1250000, 125000, 0, 10000000]
+    },
+    {
+      "provider": "OpenAI", "name": "gpt-5-mini", "display_name": "GPT-5 mini",
+      "description": "Everyday writing and customer replies",
+      "upstream_name": "gpt-5-mini", "endpoints": ["openai"],
+      "prices": [250000, 25000, 0, 2000000]
+    },
+    {
+      "provider": "OpenAI", "name": "text-embedding-3-large", "display_name": "Text Embedding 3 Large",
+      "description": "Search over documents",
+      "upstream_name": "text-embedding-3-large", "endpoints": ["openai"],
+      "prices": [130000, 0, 0, 0]
+    },
+    {
+      "provider": "On-premises", "name": "qwen3-coder", "display_name": "Qwen3 Coder",
+      "description": "Runs on our own servers, for code that must not leave the building",
+      "upstream_name": "Qwen/Qwen3-Coder", "endpoints": ["gpu-01", "gpu-02"],
+      "prices": [220000, 20000, 0, 900000]
+    },
+    {
+      "provider": "On-premises", "name": "gpt-oss-120b", "display_name": "gpt-oss 120B",
+      "description": "On trial until the end of the quarter",
+      "upstream_name": "openai/gpt-oss-120b", "endpoints": ["gpu-01"],
+      "prices": [null, null, null, null]
+    }
+  ],
+  "policies": [
+    {
+      "name": "Product development",
+      "blocks": [
+        { "kind": "group", "name": "Engineering", "x": 0, "y": 0, "settings": { "rpm": 60, "concurrency": 6 } },
+        { "kind": "group", "name": "Research", "x": 0, "y": 324, "settings": { "rpm": 30, "concurrency": 4 } },
+        { "kind": "provider", "name": "Anthropic", "x": 320, "y": 0, "settings": {} },
+        { "kind": "provider", "name": "On-premises", "x": 320, "y": 216, "settings": { "rpm": "unlimited", "all_models": true } },
+        { "kind": "provider", "name": "OpenAI", "x": 320, "y": 432, "settings": {} },
+        { "kind": "model", "name": "claude-sonnet-4-5", "x": 640, "y": 0, "settings": { "rpm": 40, "qos": "high" } },
+        { "kind": "model", "name": "claude-haiku-4-5", "x": 640, "y": 216, "settings": {} },
+        { "kind": "model", "name": "gpt-5", "x": 640, "y": 432, "settings": { "rpm": 10 } },
+        { "kind": "model", "name": "text-embedding-3-large", "x": 640, "y": 648, "settings": { "rpm": 300 } }
+      ],
+      "links": [
+        ["Engineering", "Anthropic"],
+        ["Engineering", "On-premises"],
+        ["Research", "Anthropic"],
+        ["Research", "On-premises"],
+        ["Research", "OpenAI"],
+        ["Anthropic", "claude-sonnet-4-5"],
+        ["Anthropic", "claude-haiku-4-5"],
+        ["OpenAI", "gpt-5"],
+        ["OpenAI", "text-embedding-3-large"]
+      ]
+    },
+    {
+      "name": "Office hours",
+      "blocks": [
+        {
+          "kind": "group", "name": "Support", "x": 0, "y": 0,
+          "settings": {
+            "rpm": 20,
+            "windows": [{ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "07:00", "to": "20:00" }]
+          }
+        },
+        { "kind": "group", "name": "Marketing", "x": 0, "y": 216, "settings": { "rpm": 30, "counting": "shared" } },
+        { "kind": "provider", "name": "OpenAI", "x": 320, "y": 108, "settings": { "concurrency": 3 } },
+        { "kind": "model", "name": "gpt-5-mini", "x": 640, "y": 108, "settings": {} }
+      ],
+      "links": [["Support", "OpenAI"], ["Marketing", "OpenAI"], ["OpenAI", "gpt-5-mini"]]
+    },
+    {
+      "name": "Nightly evaluation",
+      "blocks": [
+        {
+          "kind": "user", "name": "eval-runner", "x": 0, "y": 0,
+          "settings": {
+            "concurrency": 8,
+            "qos": "low",
+            "windows": [
+              { "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"], "from": "22:00", "to": "06:00" }
+            ]
+          }
+        },
+        { "kind": "provider", "name": "On-premises", "x": 320, "y": 0, "settings": {} },
+        { "kind": "model", "name": "qwen3-coder", "x": 640, "y": 0, "settings": {} }
+      ],
+      "links": [["eval-runner", "On-premises"], ["On-premises", "qwen3-coder"]]
+    }
+  ]
+}

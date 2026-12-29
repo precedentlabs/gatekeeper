@@ -9,6 +9,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { queryClient } from "../../../api/query";
+import { INHERIT_ALL } from "../../../policy/describe";
 import { AccessReview } from "../AccessReview";
 import { Security } from "../Security";
 import { groupWarnings, KINDS, sentence } from "./events";
@@ -45,6 +46,11 @@ const event = (kind: string, rest: Partial<AuditEvent> = {}): AuditEvent => ({
   hash: "",
   ...rest,
 });
+
+/** More than an unchanged value shows. */
+const LONG = "Platform engineering and site reliability, office in Berlin";
+const MORNING = { days: ["mon", "tue", "wed", "thu", "fri"], from: "07:00", to: "12:00" };
+const SUPPORT = { ...INHERIT_ALL, kind: "group", name: "Support" };
 
 const bob = { username: "bob", ip: "10.0.0.2" };
 
@@ -125,7 +131,7 @@ test.each([
   [
     "a sign-in from a new address",
     event("login.accepted", { ...bob, detail: { new_ip: true } }),
-    "bob signed in from 10.0.0.2, an address this key had not used in 90 days",
+    "bob signed in from 10.0.0.2, an address that the audit log did not have for this key (last 90 days, or less if it is kept for less)",
   ],
   [
     "a burst by username",
@@ -178,6 +184,150 @@ test.each([
       },
     }),
     "bob changed policy “Engineering”: rpm 10 → 20, enabled yes → no",
+  ],
+  [
+    "changed, new and removed blocks and links of a policy",
+    event("admin.changed", {
+      ...bob,
+      target: "Engineering",
+      detail: {
+        object: "policy",
+        old: {
+          "block 1": { ...INHERIT_ALL, kind: "group", name: LONG, rpm: 10, windows: [MORNING] },
+          "block 2": { ...INHERIT_ALL, kind: "user", name: "eve", rpm: 5 },
+          "link 2 3": `${LONG} -> openai`,
+        },
+        new: {
+          "block 1": {
+            ...{ ...INHERIT_ALL, kind: "group", name: LONG, rpm: 20, windows: "any" },
+            ...{ concurrency: "unlimited", counting: "shared" },
+          },
+          "block 4": { ...INHERIT_ALL, kind: "model", name: "gpt-5", rpm: 3, qos: "high" },
+          "block 5": { ...INHERIT_ALL, kind: "provider", name: "openai", all_models: true },
+          "block 6": { ...INHERIT_ALL, kind: "user", name: "frank" },
+          "link 3 4": "openai -> gpt-5",
+        },
+      },
+    }),
+    `bob changed policy “Engineering”: group “${LONG}” (Requests/min 10 → 20, Running at once inherits → unlimited, Time Mon–Fri 07:00–12:00 → any time, Count limits per member → shared), removed user “eve”, removed link “${LONG} -> openai”, added model “gpt-5” (Requests/min 3, QoS class High), added provider “openai” (All models yes), added user “frank”, added link “openai -> gpt-5”`,
+  ],
+  [
+    "a block pointed at another group, and one at another model",
+    event("admin.changed", {
+      ...bob,
+      target: "Office",
+      detail: {
+        object: "policy",
+        old: {
+          "block 1": { ...SUPPORT, rpm: 10 },
+          "block 3": { ...INHERIT_ALL, kind: "model", name: "gpt-5-mini" },
+          "link 1 2": "Support -> openai",
+          "link 2 3": "openai -> gpt-5-mini",
+        },
+        new: {
+          "block 1": { ...SUPPORT, name: "Research", rpm: 20 },
+          "block 3": { ...INHERIT_ALL, kind: "model", name: "gpt-5" },
+          "link 1 2": "Research -> openai",
+          "link 2 3": "openai -> gpt-5",
+        },
+      },
+    }),
+    "bob changed policy “Office”: group “Support” → group “Research” (Requests/min 10 → 20), model “gpt-5-mini” → model “gpt-5”, link “Support -> openai” → “Research -> openai”, link “openai -> gpt-5-mini” → “openai -> gpt-5”",
+  ],
+  [
+    "a new policy",
+    event("admin.changed", {
+      ...bob,
+      target: "Office",
+      detail: {
+        object: "policy",
+        old: null,
+        new: {
+          "block 1": SUPPORT,
+          "block 2": { ...INHERIT_ALL, kind: "user", name: "eve" },
+          "block 3": { ...INHERIT_ALL, kind: "provider", name: "openai" },
+          "block 4": { ...INHERIT_ALL, kind: "model", name: "gpt-5" },
+          "block 5": { ...INHERIT_ALL, kind: "model", name: "gpt-5-mini" },
+          "block 6": { ...INHERIT_ALL, kind: "provider", name: "local", all_models: true },
+          "block 7": { ...INHERIT_ALL, kind: "provider", name: "anthropic" },
+          "block 8": { ...INHERIT_ALL, kind: "user", name: "not linked" },
+          enabled: true,
+          "link 1 3": "Support -> openai",
+          "link 1 7": "Support -> anthropic",
+          "link 2 3": "eve -> openai",
+          "link 2 6": "eve -> local",
+          "link 3 4": "openai -> gpt-5",
+          "link 3 5": "openai -> gpt-5-mini",
+          name: "Office",
+        },
+      },
+    }),
+    "bob created policy “Office”: group “Support”, user “eve” may use “gpt-5”, “gpt-5-mini” of “openai”; user “eve” may use every model of “local”",
+  ],
+  [
+    "a new policy that is off and empty",
+    event("admin.changed", {
+      ...bob,
+      target: "Office",
+      detail: { object: "policy", old: null, new: { enabled: false, name: "Office" } },
+    }),
+    "bob created policy “Office” (not enabled): it lets nobody in",
+  ],
+  [
+    "a new model that is published at once",
+    event("admin.changed", {
+      ...bob,
+      target: "gpt-5",
+      detail: { object: "model", old: null, new: { published: true } },
+    }),
+    "bob created model “gpt-5”, published",
+  ],
+  [
+    "the end of the second of two time windows",
+    event("admin.changed", {
+      ...bob,
+      target: "Office",
+      detail: {
+        object: "policy",
+        old: { "block 1": { ...SUPPORT, windows: [MORNING, { ...MORNING, from: "13:00", to: "20:00" }] } },
+        new: { "block 1": { ...SUPPORT, windows: [MORNING, { ...MORNING, from: "13:00", to: "23:00" }] } },
+      },
+    }),
+    "bob changed policy “Office”: group “Support” (Time Mon–Fri 07:00–12:00 and Mon–Fri 13:00–20:00 → Mon–Fri 07:00–12:00 and Mon–Fri 13:00–23:00)",
+  ],
+  [
+    "long names that differ at the end",
+    event("admin.changed", {
+      ...bob,
+      target: "qwen3-coder",
+      detail: {
+        object: "model",
+        old: {
+          description: "a",
+          endpoints: [{ endpoint: "gpu-01", upstream_name: `Qwen/${LONG}` }],
+          public_name: LONG,
+        },
+        new: {
+          description: "b",
+          endpoints: [{ endpoint: "gpu-01", upstream_name: `Qwen/${LONG}-FP8` }],
+          public_name: `${LONG}-fp8`,
+        },
+      },
+    }),
+    `bob changed model “qwen3-coder”: description changed, endpoints added “gpu-01” as “Qwen/${LONG}-FP8”, removed “gpu-01” as “Qwen/${LONG}”, public_name “${LONG}” → “${LONG}-fp8”`,
+  ],
+  [
+    "a long list with one item more and one less",
+    event("admin.changed", {
+      ...bob,
+      target: "Support",
+      detail: {
+        object: "group",
+        old: { members: ["alexandra", "bernadette", "christopher", "dominique", "eve"] },
+        new: { members: ["alexandra", "bernadette", "christopher", "dominique", "frank"] },
+      },
+    }),
+    "bob changed group “Support”: members added “frank”, removed “eve”",
   ],
   [
     "a changed name and prices",

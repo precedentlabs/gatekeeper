@@ -102,7 +102,7 @@ function GroupTable({ groups, users }: { groups: Group[]; users: User[] }) {
             <TableBody>
               {groups.map((group) => (
                 <TableRow key={group.id}>
-                  <TableCell className="font-medium">{group.name}</TableCell>
+                  <TableCell className="min-w-36 font-medium wrap-anywhere whitespace-normal">{group.name}</TableCell>
                   <TableCell className="whitespace-normal">
                     <div className="flex flex-wrap gap-1">
                       {group.user_ids.map((id) => (

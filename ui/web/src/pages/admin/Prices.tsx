@@ -148,8 +148,8 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
               const siblings = published.filter((r) => r.model_id === row.model_id).length > 1;
               return (
                 <TableRow key={key} className={wrong ? "bg-danger/8" : undefined}>
-                  <TableCell>
-                    <p className="flex items-center gap-2 font-medium">
+                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
+                    <p className="flex flex-wrap items-center gap-x-2 font-medium">
                       {row.public_name}
                       {row.unpriced && <UnpricedTag />}
                     </p>
@@ -158,7 +158,7 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
                     {siblings && (
                       <Button
                         size="small"
-                        className="mt-1"
+                        className="mt-1 h-auto min-h-7 py-1 text-left whitespace-normal"
                         disabled={save.isPending}
                         aria-label={`Copy to all endpoints of this model: ${row.public_name} on ${row.endpoint_name}`}
                         onClick={() => change(copyToSiblings(published, edits, row))}
@@ -167,7 +167,7 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
                       </Button>
                     )}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
                     <p>{row.endpoint_name}</p>
                     <p className="text-label text-muted">{row.upstream_name}</p>
                   </TableCell>

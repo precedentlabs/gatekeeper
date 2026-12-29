@@ -147,7 +147,6 @@ export function Canvas({ draft, graph, catalog, inert, refused, open, edit }: Ca
           connectionRadius={32}
           minZoom={0.3}
           maxZoom={1.5}
-          fitView
           fitViewOptions={FIT_VIEW}
         >
           <Background gap={20} size={1.5} />

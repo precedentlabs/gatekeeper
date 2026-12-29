@@ -1,7 +1,7 @@
 import type { Me } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { cn } from "@gatekeeper/shared/cn";
-import { NavLink, Outlet } from "react-router";
+import { NavLink, Outlet, useNavigation } from "react-router";
 
 import { Loaded } from "./api/Loaded";
 import { useMe } from "./api/me";
@@ -14,10 +14,11 @@ function NavList({ label, entries }: { label: string; entries: (typeof nav)["use
         <li key={path}>
           <NavLink
             to={path}
-            className={({ isActive }) =>
+            className={({ isActive, isPending }) =>
               cn(
                 "flex items-center gap-2.5 rounded-md px-2.5 py-2 font-medium whitespace-nowrap text-muted transition-colors",
                 isActive ? "bg-surface text-text [&_svg]:text-accent" : "hover:bg-text/3 hover:text-text",
+                isPending && "bg-text/5 text-text",
               )
             }
           >
@@ -65,11 +66,29 @@ export function Sidebar({ me }: { me: Me | undefined }) {
 
 export function Shell() {
   const me = useMe();
+  // The code of a page loads when it is opened; until then the page before stays.
+  const isOpening = useNavigation().state === "loading";
   return (
     <div className="flex min-h-dvh max-md:flex-col">
       <Sidebar me={me.data} />
-      <main className="min-w-0 flex-1 px-9 pt-6 pb-16 max-md:px-4 max-md:pt-4.5">
-        <div className="max-w-[1560px]">
+      <main
+        aria-busy={isOpening}
+        className="min-w-0 flex-1 px-9 pt-6 pb-16 max-xl:px-6 max-md:px-4 max-md:pt-4.5"
+      >
+        {isOpening && (
+          <span role="status" className="sr-only">
+            Loading
+          </span>
+        )}
+        {/* The delay keeps a page that opens at once from flickering. */}
+        <div
+          // What is typed now would be lost with the page, after its question about unsaved changes.
+          inert={isOpening}
+          className={cn(
+            "max-w-[1560px] transition-opacity",
+            isOpening && "opacity-45 delay-150",
+          )}
+        >
           <Loaded query={me}>{() => <Outlet />}</Loaded>
         </div>
       </main>

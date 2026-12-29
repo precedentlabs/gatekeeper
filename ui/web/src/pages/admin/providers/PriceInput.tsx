@@ -32,7 +32,7 @@ export function PriceInput({ label, value, onChange, disabled }: PriceInputProps
         aria-invalid={error !== undefined}
         aria-describedby={error && errorId}
         inputMode="decimal"
-        className="w-24 text-right"
+        className="w-24 text-right max-xl:w-20"
         value={value}
         disabled={disabled}
         onChange={(event) => onChange(event.target.value)}

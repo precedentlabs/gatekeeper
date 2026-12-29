@@ -72,7 +72,7 @@ function Keys({ keys }: { keys: AccessKey[] }) {
       <TableBody>
         {keys.map((key) => (
           <TableRow key={key.fingerprint}>
-            <TableCell>
+            <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
               <span className="mr-2 font-medium">{key.name}</span>
               {key.is_admin && <Badge tone="accent">admin key</Badge>}
               {key.stale && (
@@ -112,11 +112,11 @@ function Models({ models }: { models: AccessModel[] }) {
       <TableBody>
         {models.map((model) => (
           <TableRow key={`${model.block_id}/${model.public_name}`}>
-            <TableCell>
+            <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
               <span className="font-medium">{model.public_name}</span>
               <span className="block text-label text-muted">{model.provider}</span>
             </TableCell>
-            <TableCell>
+            <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
               {model.policy} <Badge>{model.via === "user" ? "own block" : "group"}</Badge>
               <span className="block font-mono text-micro text-muted">{model.block_id}</span>
             </TableCell>
@@ -153,14 +153,14 @@ function UserRows({ user }: { user: AccessUser }) {
             <ChevronRight className={cn("transition-transform", open && "rotate-90")} />
           </Button>
         </TableCell>
-        <TableCell>
+        <TableCell className="min-w-32 wrap-anywhere whitespace-normal">
           <span className="font-semibold">{user.username}</span>
-          <span className="block max-w-64 truncate text-label text-muted print:max-w-none print:whitespace-normal">
+          <span className="block text-label text-muted">
             {user.display_name}
           </span>
         </TableCell>
         <TableCell>{user.enabled ? "enabled" : <Badge look="tag">disabled</Badge>}</TableCell>
-        <TableCell className="whitespace-normal">{user.groups.join(", ") || "none"}</TableCell>
+        <TableCell className="min-w-28 wrap-anywhere whitespace-normal">{user.groups.join(", ") || "none"}</TableCell>
         <TableCell>
           <span className="mr-2">{user.keys.length}</span>
           {admin > 0 && <Badge tone="accent">{admin} admin</Badge>}

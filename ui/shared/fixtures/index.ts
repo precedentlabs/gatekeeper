@@ -49,6 +49,18 @@ const bob = {
   ip: "10.20.0.31",
 };
 
+/** A block as the audit log shows it. */
+const auditedGroup = (rpm: number) => ({
+  rpm,
+  concurrency: 4,
+  windows: null,
+  qos: "normal",
+  all_models: false,
+  counting: "per_member",
+  kind: "group",
+  name: "Engineering",
+});
+
 function auditEvent<K extends AuditKind>(
   id: number,
   hoursAgo: number,
@@ -669,7 +681,11 @@ export const golden = {
         1047,
         1.4,
         "admin.changed",
-        { object: "policy", old: { rpm: 10 }, new: { rpm: 20 } },
+        {
+          object: "policy",
+          old: { "block 0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001": auditedGroup(10) },
+          new: { "block 0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001": auditedGroup(20) },
+        },
         { ...alice, target: "Engineering" },
       ),
       // A count above 1: repeats of a refusal, merged over the 60 s from `since`.

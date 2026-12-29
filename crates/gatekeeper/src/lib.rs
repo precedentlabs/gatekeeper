@@ -25,3 +25,4 @@ pub mod skill;
 pub mod ssh;
 pub mod state;
 pub mod store;
+pub mod web;

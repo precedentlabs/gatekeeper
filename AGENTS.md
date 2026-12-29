@@ -19,11 +19,13 @@ resolved details of the design.
 | Format | `cargo +nightly fmt --all` |
 | Format check (gate) | `cargo fmt --all --check` |
 | Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --all-targets -- -D warnings` |
-| UI install and build (before any `gatekeeper` build) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
+| UI install and build (before any build of the `gatekeeper` crate, which embeds it) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
 | Web UI without a server (fixtures) | `VITE_FIXTURES=1 npm run dev --prefix ui` |
 | Tests (gate) | `cargo test --workspace` |
 | UI types and tests (gate) | `npm run typecheck --prefix ui && npm test --prefix ui` |
+| Browser for the end-to-end tests (once, and after a Playwright update) | `npm exec --prefix ui -- playwright install chromium` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
+| Server with a made-up company's data, on ports 8080 and 8081 | `cargo run -p gatekeeper --example demo` |
 | Desktop app, release build | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |
 | Licences, bans, sources (gate) | `cargo deny check licenses bans sources` |
@@ -31,9 +33,8 @@ resolved details of the design.
 | Release (maintainer) | `scripts/release.sh [VERSION]`, then the push it prints: see `docs/releasing.md` |
 
 The CI workflow (`.github/workflows/ci.yml`) follows the gate rows of this table, with clippy on the
-nightly it pins. Not in it: the duplicate check (`precedent` runs locally), and the browser
-row until the step that brings those tests adds it. Only in it: a build with the oldest supported
-Rust (`rust-version`).
+nightly it pins. Not in it: the duplicate check (`precedent` runs locally). Only in it: a build with
+the oldest supported Rust (`rust-version`).
 
 Lints are configured in `[workspace.lints]` (root `Cargo.toml`, inherited by every crate with
 `[lints] workspace = true`) and `clippy.toml`; both are the statement of the rules they enforce, so
@@ -58,6 +59,7 @@ Layer boundaries, not an index: open the crate's `//!` header for detail.
 | `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses tunnel traffic; only the join exchange speaks HTTP |
 | `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL |
 | `ui/shared`, `ui/web`, `ui/desktop` | shared components and API types, web UI, Tauri front end |
+| `ui/e2e` | browser tests: the web UI on the server of `crates/gatekeeper/examples/demo`, through real tunnels |
 | `ui/desktop/src-tauri` | `gatekeeper-desktop`: calls `gk-client`; the web view never touches keys or the network |
 
 Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and the owning crate first.
