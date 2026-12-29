@@ -317,7 +317,10 @@ pub mod api {
             let mut stored = rows(&json!([endpoint]), &shown);
             if endpoint["has_api_key"] == true {
                 let id = endpoint["id"].as_i64().expect("an id");
-                let sealed = state.cipher.seal(id, "sk-stored").expect("seals");
+                let sealed = state
+                    .cipher
+                    .seal(gatekeeper::seal::Owner::Endpoint(id), "sk-stored")
+                    .expect("seals");
                 stored[0]["api_key_enc"] = sealed.into();
             }
             insert(server, "endpoint", stored).await;

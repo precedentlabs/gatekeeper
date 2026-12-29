@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use super::{Change, audit::Stream};
 use crate::{
-    audit::{Actor, Severity, to_json},
+    audit::{Actor, Kind, Severity, to_json},
     config::{ADDRESS_RULE, Config, PublicAddress},
     error::ApiError,
 };
@@ -166,6 +166,7 @@ pub fn update(
         || new.periods.audit_retention_days < old.periods.audit_retention_days
         || new.periods.usage_retention_days < old.periods.usage_retention_days;
     let change = Change {
+        kind: Kind::AdminChanged,
         severity: if is_warning {
             Severity::Warning
         } else {

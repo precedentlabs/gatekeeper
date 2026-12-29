@@ -664,15 +664,17 @@ pub(super) fn valid(text: &str) -> Result<&str, ApiError>;   // trimmed, not emp
 // gatekeeper/src/store/providers.rs
 #[serde(rename_all = "snake_case")] pub enum OnNewHost { Delete, Keep }      // stored by name
 // Provider gains: per_user_token: bool, tokens_on_new_host: Option<OnNewHost>
+#[derive(Serialize)] pub struct TokenOptions { pub per_user_token: bool, pub tokens_on_new_host: Option<OnNewHost> }
 pub fn set_token_options(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, id: i64,
-                         required: bool, on_new_host: Option<OnNewHost>) -> Result<(), ApiError>;
-fn origin(url: &str) -> Option<url::Origin>;   // shared by the same-origin key rule and the new-host rule in `write_endpoint`
+                         options: TokenOptions) -> Result<(), ApiError>;
+fn origin(url: &str) -> Option<impl Eq + use<>>;   // shared by the same-origin key rule and the new-host rule in `write_endpoint`
 
 // gatekeeper/src/store/user_tokens.rs
 pub struct StoredToken { pub provider_id: i64, pub provider: String, pub set_at: Option<i64> }
 pub fn list(c: &Connection, cipher: &Cipher, user_id: i64) -> Result<Vec<StoredToken>, ApiError>;
+pub struct NewToken<'a> { pub user_id: i64, pub provider_id: i64, pub token: &'a str }   // no Debug
 pub fn set(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, cipher: &Cipher,
-           user_id: i64, provider_id: i64, token: &str) -> Result<(), ApiError>;   // DELETE + INSERT, never an upsert
+           new: &NewToken<'_>) -> Result<(), ApiError>;   // DELETE + INSERT, never an upsert
 pub fn remove(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, user_id: i64, provider_id: i64) -> Result<(), ApiError>;
 pub fn all(c: &Connection, cipher: &Cipher) -> rusqlite::Result<HashMap<(i64, i64), Arc<UserToken>>>;   // for Snapshot::read
 

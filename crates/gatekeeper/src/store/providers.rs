@@ -6,17 +6,17 @@ use anyhow::Context as _;
 use gk_policy::Target;
 use jiff::Timestamp;
 use reqwest::Url;
-use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
-use serde::Serialize;
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params, types::ValueRef};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Change, column, name, name_is_free, policies};
+use super::{Change, column, must_exist, name, name_is_free, policies, secret};
 use crate::{
     audit::Actor,
     catalog::{self, ApiSet, AuthStyle, Kind},
     error::ApiError,
     proxy::headers,
-    seal::Cipher,
+    seal::{Cipher, Owner},
 };
 
 /// Discovered models remembered per endpoint. Those not seen for longest go first.
@@ -33,7 +33,28 @@ const UNOPENABLE_KEY: &str = "The stored API key cannot be opened. Enter it agai
 pub struct Provider {
     pub id: i64,
     pub name: String,
+    /// Requests carry each user's own token instead of the endpoints' API keys.
+    pub per_user_token: bool,
+    /// `None` until the switch is first turned on; never changes after that.
+    pub tokens_on_new_host: Option<OnNewHost>,
     pub endpoints: Vec<Endpoint>,
+}
+
+/// What an endpoint write that brings a new scheme, host and port does to the provider's user
+/// tokens. Stored by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnNewHost {
+    Delete,
+    /// They are sent there.
+    Keep,
+}
+
+/// The per-user token switch and the choice for new hosts, as [`Provider`] has them.
+#[derive(Clone, Copy, Serialize)]
+pub struct TokenOptions {
+    pub per_user_token: bool,
+    pub tokens_on_new_host: Option<OnNewHost>,
 }
 
 /// An endpoint without its API key.
@@ -90,11 +111,15 @@ pub enum ApiKeyUpdate<'a> {
 }
 
 impl Provider {
+    const COLUMNS: &str = "id, name, per_user_token, tokens_on_new_host";
+
     fn from_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Self> {
         let id = row.get(0)?;
         Ok(Self {
             id,
             name: row.get(1)?,
+            per_user_token: row.get(2)?,
+            tokens_on_new_host: stored_choice(row, 3)?,
             endpoints: conn
                 .prepare_cached(&format!(
                     "SELECT {} FROM endpoint WHERE provider_id = ?1 ORDER BY id",
@@ -148,16 +173,22 @@ impl Endpoint {
 
 /// Every provider with its endpoints, oldest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Provider>> {
-    conn.prepare_cached("SELECT id, name FROM provider ORDER BY id")?
-        .query_map([], |row| Provider::from_row(conn, row))?
-        .collect()
+    conn.prepare_cached(&format!(
+        "SELECT {} FROM provider ORDER BY id",
+        Provider::COLUMNS
+    ))?
+    .query_map([], |row| Provider::from_row(conn, row))?
+    .collect()
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Provider, ApiError> {
-    conn.prepare_cached("SELECT id, name FROM provider WHERE id = ?1")?
-        .query_row([id], |row| Provider::from_row(conn, row))
-        .optional()?
-        .ok_or(ApiError::NotFound)
+    conn.prepare_cached(&format!(
+        "SELECT {} FROM provider WHERE id = ?1",
+        Provider::COLUMNS
+    ))?
+    .query_row([id], |row| Provider::from_row(conn, row))
+    .optional()?
+    .ok_or(ApiError::NotFound)
 }
 
 /// The name alone: [`get`] reads all endpoints of the provider and what was discovered there.
@@ -204,6 +235,56 @@ pub fn update(
     )?;
     let new = json!({ "name": name });
     Change::edited("provider", &old, json!({ "name": old }), new).append(transaction, now, actor)
+}
+
+/// Turns the per-user token switch on or off. What happens on a new host is chosen when the switch
+/// is first turned on and never changes after that, so turning it off keeps the choice.
+pub fn set_token_options(
+    transaction: &Transaction<'_>,
+    now: Timestamp,
+    actor: Actor<'_>,
+    id: i64,
+    new: TokenOptions,
+) -> Result<(), ApiError> {
+    let (name, old) = transaction
+        .prepare_cached(
+            "SELECT name, per_user_token, tokens_on_new_host FROM provider WHERE id = ?1",
+        )?
+        .query_row([id], |row| {
+            let old = TokenOptions {
+                per_user_token: row.get(1)?,
+                tokens_on_new_host: stored_choice(row, 2)?,
+            };
+            Ok((row.get::<_, String>(0)?, old))
+        })
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    match (
+        old.tokens_on_new_host,
+        new.per_user_token,
+        new.tokens_on_new_host,
+    ) {
+        (Some(stored), _, chosen) if chosen != Some(stored) => Err(ApiError::InvalidRequest(
+            "What happens to user tokens on a new host cannot be changed.",
+        )),
+        (None, true, None) => Err(ApiError::InvalidRequest(
+            "Choose what happens to user tokens on a new host.",
+        )),
+        (None, false, Some(_)) => Err(ApiError::InvalidRequest(
+            "This choice belongs to a provider that requires user tokens.",
+        )),
+        _ => Ok(()),
+    }?;
+    transaction
+        .prepare_cached(
+            "UPDATE provider SET per_user_token = ?2, tokens_on_new_host = ?3 WHERE id = ?1",
+        )?
+        .execute(params![
+            id,
+            new.per_user_token,
+            json!(new.tokens_on_new_host).as_str()
+        ])?;
+    Change::edited("provider", &name, json!(old), json!(new)).append(transaction, now, actor)
 }
 
 /// Deletes the provider with its endpoints, models and policy blocks.
@@ -276,7 +357,7 @@ fn upstream_from_row(
     let endpoint = Endpoint::from_row(row)?;
     let sealed: Option<String> = row.get(5)?;
     let credential = sealed.map_or(Ok(None), |sealed| {
-        let api_key = cipher.open(endpoint.id, &sealed)?;
+        let api_key = cipher.open(Owner::Endpoint(endpoint.id), &sealed)?;
         headers::credential(endpoint.auth_style, &api_key).context("the API key is not valid")
     });
     let is_usable = credential.is_ok();
@@ -317,11 +398,11 @@ pub fn create_endpoint(
         )?
         .execute([provider_id])?;
     let id = transaction.last_insert_rowid();
-    let key_changed = write_endpoint(transaction, id, endpoint)?;
+    let written = write_endpoint(transaction, id, endpoint)?;
     let new = self::endpoint(transaction, id)?;
     let target = format!("{provider}/{}", new.name);
-    Change::created("endpoint", &target, audited(&new, key_changed))
-        .warning_if(key_changed)
+    Change::created("endpoint", &target, audited(&new, &written))
+        .warning_if(written.is_sensitive())
         .append(transaction, now, actor)?;
     Ok(id)
 }
@@ -337,9 +418,8 @@ pub fn update_endpoint(
 ) -> Result<(), ApiError> {
     let old = endpoint(transaction, id)?;
     let provider = provider_name(transaction, old.provider_id)?;
-    let key_changed = write_endpoint(transaction, id, update)?;
+    let written = write_endpoint(transaction, id, update)?;
     let new = endpoint(transaction, id)?;
-    let origin = |url: &str| Url::parse(url).map(|url| url.origin());
     if old.has_api_key
         && matches!(update.api_key, ApiKeyUpdate::Keep)
         && origin(&old.base_url) != origin(&new.base_url)
@@ -350,10 +430,10 @@ pub fn update_endpoint(
     Change::edited(
         "endpoint",
         &target,
-        audited(&old, false),
-        audited(&new, key_changed),
+        audited(&old, &Written::default()),
+        audited(&new, &written),
     )
-    .warning_if(key_changed)
+    .warning_if(written.is_sensitive())
     .append(transaction, now, actor)
 }
 
@@ -369,7 +449,8 @@ pub fn delete_endpoint(
         .prepare_cached("DELETE FROM endpoint WHERE id = ?1")?
         .execute([id])?;
     let target = format!("{provider}/{}", old.name);
-    Change::deleted("endpoint", &target, audited(&old, false)).append(transaction, now, actor)
+    let old_fields = audited(&old, &Written::default());
+    Change::deleted("endpoint", &target, old_fields).append(transaction, now, actor)
 }
 
 /// Adds the models that an endpoint lists; those it no longer lists stay. Names that nobody could
@@ -380,12 +461,11 @@ pub fn save_discovered(
     endpoint_id: i64,
     upstream_names: &[String],
 ) -> Result<(), ApiError> {
-    let exists: bool = transaction
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM endpoint WHERE id = ?1)")?
-        .query_row([endpoint_id], |row| row.get(0))?;
-    if !exists {
-        return Err(ApiError::NotFound);
-    }
+    must_exist(
+        transaction,
+        "SELECT EXISTS (SELECT 1 FROM endpoint WHERE id = ?1)",
+        endpoint_id,
+    )?;
     let mut upsert = transaction.prepare_cached(
         "INSERT INTO discovered_model (endpoint_id, upstream_name, last_seen) \
          VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET last_seen = excluded.last_seen",
@@ -405,12 +485,29 @@ pub fn save_discovered(
     Ok(())
 }
 
-/// Returns whether the API key changed.
+/// What an endpoint write did besides changing its fields.
+#[derive(Default)]
+struct Written {
+    key_changed: bool,
+    /// What a new host did to the provider's user tokens, if it has any.
+    user_tokens: Option<&'static str>,
+}
+
+impl Written {
+    /// Whether it gives out or moves a secret.
+    const fn is_sensitive(&self) -> bool {
+        self.key_changed || self.user_tokens.is_some()
+    }
+}
+
 fn write_endpoint(
     transaction: &Transaction<'_>,
     id: i64,
     update: &EndpointUpdate<'_>,
-) -> Result<bool, ApiError> {
+) -> Result<Written, ApiError> {
+    let name = name::valid(update.name)?;
+    let base_url = valid_base_url(update.base_url)?;
+    let user_tokens = apply_new_host(transaction, id, &base_url)?;
     name_is_free(
         transaction
             .prepare_cached(
@@ -420,9 +517,9 @@ fn write_endpoint(
             )?
             .execute(params![
                 id,
-                name::valid(update.name)?,
+                name,
                 json!(update.kind).as_str(),
-                valid_base_url(update.base_url)?,
+                base_url,
                 json!(update.auth_style).as_str(),
                 json!(update.apis).to_string(),
                 update.priority,
@@ -432,28 +529,79 @@ fn write_endpoint(
             ])?,
     )?;
     let (sql, sealed) = match update.api_key {
-        ApiKeyUpdate::Keep => return Ok(false),
+        ApiKeyUpdate::Keep => {
+            return Ok(Written {
+                key_changed: false,
+                user_tokens,
+            });
+        }
         ApiKeyUpdate::Remove => (
             "UPDATE endpoint SET api_key_enc = ?2 WHERE id = ?1 AND api_key_enc IS NOT NULL",
             None,
         ),
-        ApiKeyUpdate::Set { api_key, cipher } => {
-            let api_key = api_key.trim();
-            if api_key.is_empty() || headers::credential(AuthStyle::Bearer, api_key).is_err() {
-                return Err(ApiError::InvalidRequest(
-                    "The API key is empty or has characters that cannot be sent.",
-                ));
-            }
-            (
-                "UPDATE endpoint SET api_key_enc = ?2 WHERE id = ?1",
-                Some(cipher.seal(id, api_key)?),
-            )
-        }
+        ApiKeyUpdate::Set { api_key, cipher } => (
+            "UPDATE endpoint SET api_key_enc = ?2 WHERE id = ?1",
+            Some(cipher.seal(Owner::Endpoint(id), secret::valid(api_key)?)?),
+        ),
     };
     let changed = transaction
         .prepare_cached(sql)?
         .execute(params![id, sealed])?;
-    Ok(changed > 0)
+    Ok(Written {
+        key_changed: changed > 0,
+        user_tokens,
+    })
+}
+
+/// Runs before endpoint `id` is moved to `base_url`. When that brings a scheme, host and port that
+/// no endpoint of the provider has, the provider's stored choice decides what happens to its user
+/// tokens; returns what happened, if it has any. It depends on the choice, never on the switch:
+/// tokens kept while the switch is off must not follow a move made meanwhile.
+fn apply_new_host(
+    transaction: &Transaction<'_>,
+    id: i64,
+    base_url: &str,
+) -> Result<Option<&'static str>, ApiError> {
+    let (provider_id, choice) = transaction
+        .prepare_cached(
+            "SELECT provider.id, tokens_on_new_host FROM endpoint \
+             JOIN provider ON provider.id = provider_id WHERE endpoint.id = ?1",
+        )?
+        .query_row([id], |row| {
+            Ok((row.get::<_, i64>(0)?, stored_choice(row, 1)?))
+        })?;
+    let new = origin(base_url);
+    let mut known =
+        transaction.prepare_cached("SELECT base_url FROM endpoint WHERE provider_id = ?1")?;
+    for url in known.query_map([provider_id], |row| row.get::<_, String>(0))? {
+        if origin(&url?) == new {
+            return Ok(None);
+        }
+    }
+    Ok(if choice == Some(OnNewHost::Keep) {
+        let has_tokens: bool = transaction
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM user_token WHERE provider_id = ?1)")?
+            .query_row([provider_id], |row| row.get(0))?;
+        has_tokens.then_some("sent to a new host")
+    } else {
+        let deleted = transaction
+            .prepare_cached("DELETE FROM user_token WHERE provider_id = ?1")?
+            .execute([provider_id])?;
+        (deleted > 0).then_some("deleted")
+    })
+}
+
+/// Scheme, host and port; none for text that is not a URL.
+fn origin(url: &str) -> Option<impl Eq + use<>> {
+    Url::parse(url).ok().map(|url| url.origin())
+}
+
+/// A nullable [`OnNewHost`] column.
+fn stored_choice(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<OnNewHost>> {
+    match row.get_ref(column)? {
+        ValueRef::Null => Ok(None),
+        _ => column::variant(row, column).map(Some),
+    }
 }
 
 /// The URL without a slash at the end.
@@ -469,8 +617,9 @@ fn valid_base_url(base_url: &str) -> Result<String, ApiError> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// The fields of an endpoint that the audit log shows; of an API key only that it changed.
-fn audited(endpoint: &Endpoint, key_changed: bool) -> Value {
+/// The fields of an endpoint that the audit log shows; of an API key only that it changed, and what
+/// a new host did to user tokens.
+fn audited(endpoint: &Endpoint, written: &Written) -> Value {
     let mut fields = json!({
         "name": endpoint.name,
         "kind": endpoint.kind,
@@ -482,8 +631,11 @@ fn audited(endpoint: &Endpoint, key_changed: bool) -> Value {
         "max_running": endpoint.max_running,
         "enabled": endpoint.enabled,
     });
-    if key_changed {
+    if written.key_changed {
         fields["api_key"] = "changed".into();
+    }
+    if let Some(user_tokens) = written.user_tokens {
+        fields["user_tokens"] = user_tokens.into();
     }
     fields
 }
@@ -494,11 +646,12 @@ mod tests {
 
     use super::{
         super::testing::{
-            self, ADMIN, NOW, add_endpoint, add_model, add_provider, audit, open, write,
+            self, ADMIN, NOW, add_endpoint, add_endpoint_with, add_model, add_provider, add_user,
+            audit, ids, open, require_tokens, set_token, token_options, write,
         },
         *,
     };
-    use crate::{server::testing::state, state::AppState};
+    use crate::{db::Db, server::testing::state, state::AppState};
 
     const SECRET: &str = "sk-very-secret";
 
@@ -821,5 +974,220 @@ mod tests {
         let left = names(3, many.collect()).await;
         assert_eq!(left.len(), usize::from(MAX_DISCOVERED));
         assert!(left.iter().all(|(_, last_seen)| *last_seen == 3000));
+    }
+
+    /// The severity of the last audit entry, and the `user_tokens` of its new fields.
+    async fn last_entry(db: &Db) -> (String, Option<String>) {
+        let entry = audit(db).await.pop().expect("an entry");
+        let mut fields = entry.splitn(5, ' ');
+        let severity = fields.next().expect("a severity").to_owned();
+        let detail: Value = serde_json::from_str(fields.nth(3).expect("a detail")).expect("JSON");
+        let user_tokens = detail["new"]["user_tokens"].as_str().map(str::to_owned);
+        (severity, user_tokens)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        /// A new endpoint, enabled or not.
+        Create(&'static str, bool),
+        /// The first endpoint moves.
+        Move(&'static str),
+        /// Both endpoints are deleted, then one is created.
+        Refill(&'static str),
+    }
+
+    #[tokio::test]
+    async fn a_new_host_applies_the_stored_choice_to_user_tokens() {
+        use OnNewHost::{Delete, Keep};
+        let changes = [
+            (
+                "known host",
+                Write::Create("http://upstream/other", true),
+                false,
+            ),
+            ("new host", Write::Create("http://third/v1", true), true),
+            ("disabled", Write::Create("http://third/v1", false), true),
+            ("new port", Write::Move("http://upstream:81/v1"), true),
+            ("same host", Write::Move("HTTP://Upstream:80/v2"), false),
+            ("sibling's host", Write::Move("http://sibling/v1"), false),
+            ("refilled", Write::Refill("http://upstream/v1"), true),
+        ];
+        // A provider that was never switched on has no choice and no tokens.
+        let stored = [
+            (None, false),
+            (Some(Delete), true),
+            (Some(Delete), false),
+            (Some(Keep), true),
+            (Some(Keep), false),
+        ];
+        let cases = changes
+            .into_iter()
+            .flat_map(|change| stored.map(|tokens| (change, tokens)));
+        for ((case, change, is_new), (choice, is_on)) in cases {
+            new_host_case(case, change, is_new, choice, is_on).await;
+        }
+    }
+
+    async fn create_at(
+        db: &Db,
+        provider_id: i64,
+        name: &'static str,
+        base_url: &'static str,
+        enabled: bool,
+    ) -> i64 {
+        let update = EndpointUpdate {
+            base_url,
+            enabled,
+            ..testing::endpoint(name)
+        };
+        add_endpoint_with(db, provider_id, update).await
+    }
+
+    /// Writes `change` to the provider, whose first endpoint and sibling are `endpoints`.
+    async fn apply(state: &AppState, change: Write, local: i64, endpoints: [i64; 2]) {
+        let db = &state.db;
+        match change {
+            Write::Create(base_url, enabled) => {
+                create_at(db, local, "new", base_url, enabled).await;
+            }
+            Write::Move(base_url) => move_to(state, endpoints[0], base_url)
+                .await
+                .expect("a valid move"),
+            Write::Refill(base_url) => {
+                for id in endpoints {
+                    let delete = write(db, move |t| delete_endpoint(t, NOW, ADMIN, id));
+                    delete.await.expect("exists");
+                }
+                create_at(db, local, "new", base_url, true).await;
+            }
+        }
+    }
+
+    /// A token for each user, stored under `choice`, then the switch set; returns how many.
+    async fn store_tokens(
+        state: &AppState,
+        provider_id: i64,
+        users: [i64; 2],
+        (choice, is_on): (OnNewHost, bool),
+    ) -> usize {
+        let db = &state.db;
+        require_tokens(db, provider_id, choice).await;
+        for user in users {
+            let set = set_token(db, &state.cipher, ADMIN, (user, provider_id), "sk-user");
+            set.await.expect("the switch is on");
+        }
+        let set = write(db, token_options(provider_id, is_on, Some(choice)));
+        set.await.expect("the choice stays");
+        users.len()
+    }
+
+    /// Tokens of two users for `local`, one token for `other`; then `change` is written to `local`.
+    async fn new_host_case(
+        case: &str,
+        change: Write,
+        is_new: bool,
+        choice: Option<OnNewHost>,
+        is_on: bool,
+    ) {
+        let case = format!("{case} {change:?}, {choice:?}, switch on: {is_on}");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let (db, cipher) = (&state.db, &state.cipher);
+        let local = add_provider(db, "local").await;
+        let first = add_endpoint(db, local, "gpu").await;
+        let sibling = create_at(db, local, "sibling", "http://sibling/v1", true).await;
+        let other = add_provider(db, "other").await;
+        require_tokens(db, other, OnNewHost::Keep).await;
+        let users = [add_user(db, "alice").await, add_user(db, "bob").await];
+        let set = set_token(db, cipher, ADMIN, (users[0], other), "sk-other");
+        set.await.expect("the switch is on");
+        let mut tokens = match choice {
+            Some(choice) => store_tokens(&state, local, users, (choice, is_on)).await,
+            None => 0,
+        };
+
+        apply(&state, change, local, [first, sibling]).await;
+        let effect = (is_new && tokens > 0).then_some(if choice == Some(OnNewHost::Keep) {
+            "sent to a new host"
+        } else {
+            "deleted"
+        });
+        if effect == Some("deleted") {
+            tokens = 0;
+        }
+        // The token of the other provider stays.
+        assert_eq!(ids(db, "user_token").await.len(), tokens + 1, "{case}");
+        let severity = if effect.is_some() { "warning" } else { "info" };
+        let expected = (severity.to_owned(), effect.map(str::to_owned));
+        assert_eq!(last_entry(db).await, expected, "{case}");
+
+        no_tokens_then_a_new_host(db, local, &case).await;
+    }
+
+    /// Without tokens left a new host changes nothing.
+    async fn no_tokens_then_a_new_host(db: &Db, local: i64, case: &str) {
+        let delete = write(db, move |t| {
+            Ok(t.execute("DELETE FROM user_token WHERE provider_id = ?1", [local])?)
+        });
+        delete.await.expect("a valid statement");
+        create_at(db, local, "fourth", "http://fourth/v1", true).await;
+        assert_eq!(last_entry(db).await, ("info".to_owned(), None), "{case}");
+    }
+
+    #[tokio::test]
+    async fn the_choice_for_new_hosts_is_made_once() {
+        use OnNewHost::{Delete, Keep};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let local = add_provider(db, "local").await;
+        let alice = add_user(db, "alice").await;
+        let choose = |required, on_new_host| write(db, token_options(local, required, on_new_host));
+        let refused = |result: Result<(), ApiError>, rule: &str| {
+            assert!(
+                matches!(result, Err(ApiError::InvalidRequest(text)) if text.starts_with(rule)),
+                "{rule}"
+            );
+        };
+        let entries = audit(db).await.len();
+        refused(choose(true, None).await, "Choose");
+        refused(choose(false, Some(Keep)).await, "This choice belongs");
+        choose(false, None).await.expect("nothing changes");
+        assert_eq!(audit(db).await.len(), entries, "nothing is audited");
+
+        choose(true, Some(Delete)).await.expect("the first choice");
+        assert_eq!(
+            audit(db).await.pop().as_deref(),
+            Some(
+                r#"info admin.changed root local {"new":{"per_user_token":true,"tokens_on_new_host":"delete"},"object":"provider","old":{"per_user_token":false,"tokens_on_new_host":null}}"#
+            )
+        );
+        set_token(db, &state.cipher, ADMIN, (alice, local), "sk-alice")
+            .await
+            .expect("the switch is on");
+        let entries = audit(db).await.len();
+        for (required, on_new_host) in [(true, Some(Keep)), (true, None), (false, None)] {
+            refused(choose(required, on_new_host).await, "What happens");
+        }
+        assert_eq!(audit(db).await.len(), entries, "nothing is audited");
+        choose(false, Some(Delete))
+            .await
+            .expect("off with the choice");
+        let stored = db.read(move |conn| get(conn, local)).await.expect("exists");
+        assert_eq!(
+            (stored.per_user_token, stored.tokens_on_new_host),
+            (false, Some(Delete))
+        );
+        choose(true, Some(Delete)).await.expect("on again");
+        assert_eq!(ids(db, "user_token").await.len(), 1, "the token is kept");
+        assert_eq!(
+            audit(db).await[entries..],
+            [
+                r#"info admin.changed root local {"new":{"per_user_token":false},"object":"provider","old":{"per_user_token":true}}"#,
+                r#"info admin.changed root local {"new":{"per_user_token":true},"object":"provider","old":{"per_user_token":false}}"#,
+            ]
+        );
+        let unknown = write(db, token_options(99, false, None));
+        assert!(matches!(unknown.await, Err(ApiError::NotFound)));
     }
 }

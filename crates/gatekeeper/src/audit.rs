@@ -40,6 +40,7 @@ pub enum Kind {
     GuardBlocked,
     AdminDenied,
     AdminChanged,
+    TokenChanged,
     AccessRefused,
     AuditPurged,
 }
@@ -59,6 +60,7 @@ impl Kind {
             Self::GuardBlocked => "guard.blocked",
             Self::AdminDenied => "admin.denied",
             Self::AdminChanged => "admin.changed",
+            Self::TokenChanged => "token.changed",
             Self::AccessRefused => "access.refused",
             Self::AuditPurged => "audit.purged",
         }
@@ -600,6 +602,7 @@ mod tests {
             (Kind::GuardBlocked, 1),
             (Kind::AdminDenied, 1),
             (Kind::AdminChanged, 3),
+            (Kind::TokenChanged, 3),
             (Kind::AccessRefused, 1),
             (Kind::AuditPurged, 3),
         ] {

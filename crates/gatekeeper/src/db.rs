@@ -15,8 +15,9 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, ffi};
 use tokio::{sync::oneshot, task::spawn_blocking};
 
-/// Entry `n` takes a database from `user_version` n to n + 1.
-const MIGRATIONS: [&str; 1] = [include_str!("schema.sql")];
+/// Entry `n` takes a database from `user_version` n to n + 1. `schema.sql` is the schema of v0.1.0
+/// and never changes.
+const MIGRATIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("migration_2.sql")];
 
 /// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -302,6 +303,12 @@ mod tests {
                 "INSERT INTO provider (name) VALUES (?1)",
                 "DELETE FROM provider",
             ),
+            // The user and the provider named "new" are left from the rows above.
+            (
+                "INSERT INTO user_token (user_id, provider_id, token_enc, set_at) \
+                 VALUES ((SELECT id FROM user), (SELECT id FROM provider), ?1, 0)",
+                "DELETE FROM user_token",
+            ),
         ] {
             let ids = db.write(move |transaction| ids_around_a_delete(transaction, add, clear));
             let (old, new) = ids.await.expect("valid statements");
@@ -430,5 +437,31 @@ mod tests {
             .and_then(|conn| conn.pragma_update(None, "user_version", 1000))
             .expect("raises the version");
         assert!(Db::open(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_database_of_version_1_is_migrated_with_its_data() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("db");
+        let old = Connection::open(&path).expect("creates the file");
+        old.execute_batch(MIGRATIONS[0]).expect("the v0.1.0 schema");
+        old.pragma_update(None, "user_version", 1)
+            .expect("sets the version");
+        old.execute("INSERT INTO provider (name) VALUES ('local')", [])
+            .expect("a provider");
+        drop(old);
+
+        let db = Db::open(&path).expect("migrates");
+        let migrated = db.read(|conn| {
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let provider = conn.query_row(
+                "SELECT name, per_user_token, tokens_on_new_host FROM provider",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            Ok::<(u32, (String, bool, Option<String>)), rusqlite::Error>((version, provider))
+        });
+        let expected = (2, ("local".to_owned(), false, None));
+        assert_eq!(migrated.await.expect("valid queries"), expected);
     }
 }

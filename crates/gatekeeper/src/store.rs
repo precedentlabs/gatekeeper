@@ -13,13 +13,15 @@ mod name;
 pub mod policies;
 pub mod prices;
 pub mod providers;
+mod secret;
 pub mod settings;
 pub mod usage;
 pub mod usage_report;
+pub mod user_tokens;
 pub mod users;
 
 use jiff::Timestamp;
-use rusqlite::{Params, Transaction};
+use rusqlite::{Connection, Params, Transaction};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -29,6 +31,8 @@ use crate::{
 
 /// A change for the audit log.
 struct Change<'a> {
+    /// `admin.changed` unless set otherwise.
+    kind: Kind,
     severity: Severity,
     object: &'static str,
     /// Name of the changed object, if it has one.
@@ -46,6 +50,7 @@ impl<'a> Change<'a> {
 
     const fn edited(object: &'static str, target: &'a str, old: Value, new: Value) -> Self {
         Self {
+            kind: Kind::AdminChanged,
             severity: Severity::Info,
             object,
             target: Some(target),
@@ -78,7 +83,7 @@ impl<'a> Change<'a> {
             }
         }
         let event = Event {
-            kind: Kind::AdminChanged,
+            kind: self.kind,
             severity: self.severity,
             actor,
             target: self.target.map(Into::into),
@@ -111,6 +116,18 @@ const fn name_is_free(changed: usize) -> Result<(), ApiError> {
     }
 }
 
+/// `NotFound` unless `query`, a `SELECT EXISTS` over one id, says the row is there.
+fn must_exist(conn: &Connection, query: &'static str, id: i64) -> Result<(), ApiError> {
+    let exists: bool = conn
+        .prepare_cached(query)?
+        .query_row([id], |row| row.get(0))?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
 /// Runs `change` and refuses it when it takes the last admin key that can log in.
 fn keep_an_admin(
     transaction: &Transaction<'_>,
@@ -136,7 +153,7 @@ fn keep_an_admin(
 /// What tests that need stored data share.
 #[cfg(test)]
 pub mod testing {
-    use std::num::NonZeroU32;
+    use std::{num::NonZeroU32, sync::Arc};
 
     use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
     use gk_proto::crypto;
@@ -150,13 +167,15 @@ pub mod testing {
         keys::{self, NewKey},
         models::{self, ModelUpdate, ServedBy},
         policies,
-        providers::{self, ApiKeyUpdate, EndpointUpdate},
+        providers::{self, ApiKeyUpdate, EndpointUpdate, OnNewHost, TokenOptions},
+        user_tokens::{self, NewToken},
         users::{self, UserUpdate},
     };
     use crate::{
         catalog::{Api, AuthStyle, Kind},
         config::Config,
         db::Db,
+        seal::Cipher,
     };
 
     pub const NOW: Timestamp = Timestamp::constant(1_800_000_000, 0);
@@ -252,9 +271,56 @@ pub mod testing {
         }
     }
 
-    pub async fn add_endpoint(db: &Db, provider_id: i64, name: &'static str) -> i64 {
+    /// Sets the per-user token options of the provider, as a change for [`write`].
+    pub fn token_options(
+        provider_id: i64,
+        per_user_token: bool,
+        tokens_on_new_host: Option<OnNewHost>,
+    ) -> impl FnOnce(&Transaction<'_>) -> Result<(), ApiError> + Send + 'static {
+        let options = TokenOptions {
+            per_user_token,
+            tokens_on_new_host,
+        };
+        move |t| providers::set_token_options(t, NOW, ADMIN, provider_id, options)
+    }
+
+    /// Turns the per-user token switch of the provider on, with `choice` for new hosts.
+    pub async fn require_tokens(db: &Db, provider_id: i64, choice: OnNewHost) {
+        write(db, token_options(provider_id, true, Some(choice)))
+            .await
+            .expect("a valid choice");
+    }
+
+    pub async fn set_token(
+        db: &Db,
+        cipher: &Arc<Cipher>,
+        actor: Actor<'static>,
+        (user_id, provider_id): (i64, i64),
+        token: &'static str,
+    ) -> Result<(), ApiError> {
+        let cipher = Arc::clone(cipher);
         write(db, move |t| {
-            providers::create_endpoint(t, NOW, ADMIN, provider_id, &endpoint(name))
+            let new = NewToken {
+                user_id,
+                provider_id,
+                token,
+            };
+            user_tokens::set(t, NOW, actor, &cipher, &new)
+        })
+        .await
+    }
+
+    pub async fn add_endpoint(db: &Db, provider_id: i64, name: &'static str) -> i64 {
+        add_endpoint_with(db, provider_id, endpoint(name)).await
+    }
+
+    pub async fn add_endpoint_with(
+        db: &Db,
+        provider_id: i64,
+        update: EndpointUpdate<'static>,
+    ) -> i64 {
+        write(db, move |t| {
+            providers::create_endpoint(t, NOW, ADMIN, provider_id, &update)
         })
         .await
         .expect("a new endpoint")
