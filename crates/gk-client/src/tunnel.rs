@@ -136,7 +136,7 @@ impl Tunnel {
     reason = "bind and listen on a local address return at once; the socket is then non-blocking"
 )]
 fn bind(addr: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if is_held_on_all_addresses(addr) {
         return Err(ErrorKind::AddrInUse.into());
     }
@@ -146,9 +146,9 @@ fn bind(addr: SocketAddr) -> io::Result<(TcpListener, SocketAddr)> {
     Ok((TcpListener::from_std(listener)?, local_addr))
 }
 
-/// Whether another listener has the port on all addresses. Windows would let us bind `addr` and so
-/// take its connections. Only a bind of the same kind, IPv6 only or both families, fails.
-#[cfg(windows)]
+/// Whether another listener has the port on all addresses. Windows and macOS would let us bind `addr`
+/// and so take its connections. Only a bind of the same kind, IPv6 only or both families, fails.
+#[cfg(any(windows, target_os = "macos"))]
 fn is_held_on_all_addresses(addr: SocketAddr) -> bool {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -168,6 +168,9 @@ fn is_held_on_all_addresses(addr: SocketAddr) -> bool {
                     if all.is_ipv6() {
                         socket.set_only_v6(is_one_family)?;
                     }
+                    // Without it, connections that were just closed count as well.
+                    #[cfg(target_os = "macos")]
+                    socket.set_reuse_address(true)?;
                     socket.bind(&all.into())
                 });
             // Any other error, for example without IPv6, says nothing about the port.

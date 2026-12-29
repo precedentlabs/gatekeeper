@@ -26,7 +26,11 @@ resolved details of the design.
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
 | Desktop build and lint (gate) | `cargo build -p gatekeeper-desktop && CARGO_TARGET_DIR=target/nightly cargo +nightly clippy -p gatekeeper-desktop --all-targets -- -D warnings` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |
+| Licences, bans, sources (gate) | `cargo deny check licenses bans sources` |
 | Duplicate check (gate) | `precedent index && precedent report` (must report nothing) |
+
+The CI workflow (`.github/workflows/ci.yml`) follows the gate rows of this table, all but the
+duplicate check (`precedent` runs locally), with clippy on the nightly it pins.
 
 Lints are configured in `[workspace.lints]` (root `Cargo.toml`, inherited by every crate with
 `[lints] workspace = true`) and `clippy.toml`; both are the statement of the rules they enforce, so
