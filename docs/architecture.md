@@ -95,6 +95,8 @@ None. The pinned seams below take its place.
 | `discovery.rs` | 5-minute model polling |
 | `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
 | `retention.rs` | Daily purge in batches |
+| `skill.rs`, `skill.md` | The skill file for AI agents and its template |
+| `hours.rs` | Opening hours in words |
 | `proxy.rs` | `/v1` routes and orchestration |
 | `proxy/body.rs` | Top-level rewrite |
 | `proxy/headers.rs` | Request/response header filters |
