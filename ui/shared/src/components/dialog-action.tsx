@@ -16,8 +16,7 @@ export function useDialogAction(action: () => Promise<unknown>, onDone: () => vo
       await action();
       onDone();
     } catch (reason) {
-      // Tauri commands reject with plain text.
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setError((reason as Error).message);
     } finally {
       setPending(false);
     }

@@ -11,7 +11,7 @@ use gk_client::{
     keys::load_key,
     profile::{Profile, Profiles},
     session::Algorithms,
-    tunnel::{Tunnel, TunnelState},
+    tunnel::{Failure, Tunnel, TunnelState},
 };
 use gk_proto::{crypto, invite::Invite};
 use harness::{
@@ -522,20 +522,31 @@ async fn a_refusal_that_would_repeat_is_final() {
         host_fingerprint: crypto::fingerprint(other_key.public_key()),
         ..server.profile()
     };
-    for (case, profile, error, logins) in [
-        ("host key", wrong_host, ClientError::HostKeyMismatch, 0),
+    for (profile, error, cause, logins) in [
         (
-            "key exchange",
-            foreign.profile(),
-            ClientError::NoCommonAlgorithm,
+            wrong_host,
+            ClientError::HostKeyMismatch,
+            Failure::HostKeyChanged,
             0,
         ),
-        ("login", server.profile(), ClientError::LoginRejected, 1),
+        (
+            foreign.profile(),
+            ClientError::NoCommonAlgorithm,
+            Failure::WrongServer,
+            0,
+        ),
+        (
+            server.profile(),
+            ClientError::LoginRejected,
+            Failure::LoginRejected,
+            1,
+        ),
     ] {
+        let case = &format!("{cause:?}");
         let tunnel = start(profile);
         let failed = reached(&tunnel, case, is_failed).await;
         let reason = error.to_string();
-        assert_eq!(failed, TunnelState::Failed { reason }, "{case}");
+        assert_eq!(failed, TunnelState::Failed { cause, reason }, "{case}");
         let addr = tunnel.local_addr().expect("bound");
         assert!(TcpStream::connect(addr).await.is_err(), "{case}: closed");
         assert_eq!(server.seen.lock().logins.len(), logins, "{case}");
@@ -677,7 +688,8 @@ async fn an_occupied_port_is_named() {
             continue;
         }
         let reason = format!("Port {port} is already in use");
-        let failed = TunnelState::Failed { reason };
+        let cause = Failure::PortInUse;
+        let failed = TunnelState::Failed { cause, reason };
         assert_eq!(*tunnel.state().borrow(), failed, "{case}");
         assert_eq!(tunnel.local_addr(), None, "{case}");
         assert_eq!(server.seen.lock().connections, 0, "{case}");

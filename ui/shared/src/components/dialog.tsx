@@ -16,7 +16,10 @@ const ReturnPath = createContext<HTMLElement[]>([]);
 const panelPaths = new WeakMap<Element, HTMLElement[]>();
 
 function pathFromFocus(): HTMLElement[] {
-  const focused = document.activeElement;
+  let focused = document.activeElement;
+  // A menu's items are gone once it has closed; its trigger, which labels it, stays.
+  const menu = focused?.closest("[role=menu]");
+  if (menu) focused = document.getElementById(menu.getAttribute("aria-labelledby")!);
   if (!(focused instanceof HTMLElement)) return [];
   const panel = focused.closest<HTMLElement>("[role=dialog], [role=alertdialog]");
   return panel ? [focused, panel, ...(panelPaths.get(panel) ?? [])] : [focused];

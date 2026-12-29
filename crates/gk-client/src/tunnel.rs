@@ -58,8 +58,37 @@ pub enum TunnelState {
     },
     /// Final: the tunnel has given up and its listener is closed.
     Failed {
+        cause: Failure,
         reason: String,
     },
+}
+
+/// What a user has to act on differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    /// Someone may be impersonating the server.
+    HostKeyChanged,
+    LoginRejected,
+    WrongServer,
+    PortInUse,
+    Other,
+}
+
+impl TunnelState {
+    pub fn failed(error: &ClientError) -> Self {
+        let cause = match error {
+            ClientError::HostKeyMismatch => Failure::HostKeyChanged,
+            ClientError::LoginRejected => Failure::LoginRejected,
+            ClientError::NoCommonAlgorithm => Failure::WrongServer,
+            ClientError::PortInUse(_) => Failure::PortInUse,
+            _ => Failure::Other,
+        };
+        Self::Failed {
+            cause,
+            reason: error.to_string(),
+        }
+    }
 }
 
 /// The current connection, while there is one.
@@ -91,13 +120,13 @@ impl Tunnel {
                 }
             }
             Err(error) => {
-                let reason = if error.kind() == ErrorKind::AddrInUse {
-                    format!("Port {} is already in use", addr.port())
+                let error = if error.kind() == ErrorKind::AddrInUse {
+                    ClientError::PortInUse(addr.port())
                 } else {
-                    format!("Cannot listen on {addr}: {error}")
+                    ClientError::Listen { addr, error }
                 };
                 Self {
-                    state: watch::Sender::new(TunnelState::Failed { reason }),
+                    state: watch::Sender::new(TunnelState::failed(&error)),
                     session,
                     local_addr: None,
                     task: None,
@@ -211,9 +240,7 @@ async fn run(
     };
     drop(listener);
     tracing::warn!(error = %failure, "the tunnel has failed");
-    state.send_replace(TunnelState::Failed {
-        reason: failure.to_string(),
-    });
+    state.send_replace(TunnelState::failed(&failure));
     // Connections that still wait for a session get their 503 now.
     drop(current);
     while connections.join_next().await.is_some() {}

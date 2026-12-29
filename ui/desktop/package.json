@@ -7,8 +7,6 @@
     "@gatekeeper/shared": "*",
     "@tauri-apps/api": "2.13.0",
     "@tauri-apps/plugin-autostart": "2.7.0",
-    "@tauri-apps/plugin-clipboard-manager": "2.5.0",
-    "@tauri-apps/plugin-opener": "2.7.3",
     "lucide-react": "1.96.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
@@ -33,7 +31,7 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
+    "test": "vitest run",
     "tauri": "tauri"
   }
 }

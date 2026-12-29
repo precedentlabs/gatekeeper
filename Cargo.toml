@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "ui/desktop/src-tauri"]
+default-members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +34,7 @@ hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 indexmap = { version = "2.15.0", features = ["serde"] }
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 keyring = "4.2.0"
+keyring-core = "1.1.1"
 moka = { version = "0.12.16", features = ["sync"] }
 parking_lot = "0.13.0"
 rand = "0.10.5"
@@ -54,6 +56,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 # key is parsed again with a fresh recursion limit. Never parse client data into `Value`.
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 socket2 = "0.6.7"
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-build = "2.8.1"
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-clipboard-manager = "2.5.0"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
 tempfile = "3.27.0"
 thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -64,6 +72,7 @@ tower-http = { version = "0.7.1", features = ["limit", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.30.0", features = ["serde", "v4"] }
+zeroize = { version = "1.9.2", features = ["serde"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
