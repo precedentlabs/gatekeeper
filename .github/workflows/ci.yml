@@ -4,6 +4,8 @@ name: CI
 on:
   push:
     branches: [main]
+    # No check reads these, and macOS runners are scarce.
+    paths-ignore: ["docs/**", "*.md"]
   pull_request:
   schedule:
     - cron: "23 5 * * 1" # advisories and licences only
