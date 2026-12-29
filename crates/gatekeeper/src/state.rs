@@ -1,17 +1,257 @@
 //! What every connection and request shares.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
+use anyhow::Context as _;
+use arc_swap::ArcSwap;
+use gk_policy::{Compiled, Counters, Engine, PolicySet};
+use jiff::Timestamp;
+use rusqlite::Connection;
 use russh::keys::ssh_key::Fingerprint;
 
-use crate::{audit::Audit, config::Config, conns::Conns, db::Db, seal::Cipher};
+use crate::{
+    audit::Audit,
+    catalog::Catalog,
+    config::Config,
+    conns::Conns,
+    db::Db,
+    error::ApiError,
+    proxy::balance::Balancer,
+    seal::Cipher,
+    store::{groups, models, policies, providers},
+};
+
+#[expect(clippy::disallowed_types, reason = "held while the database is read")]
+type ReloadLock = tokio::sync::Mutex<()>;
 
 pub struct AppState {
     pub config: Config,
     pub db: Arc<Db>,
     pub audit: Audit,
     pub conns: Arc<Conns>,
-    pub cipher: Cipher,
+    pub cipher: Arc<Cipher>,
     /// Of the SSH host key; every invite carries it.
     pub host_fingerprint: Fingerprint,
+    /// What the policies have counted; goes on over a [`Self::reload`].
+    pub counters: Counters,
+    pub balancer: Arc<Balancer>,
+    /// For all requests to endpoints.
+    pub upstream: reqwest::Client,
+    /// Load it once per request: two loads may see different states.
+    pub live: ArcSwap<Snapshot>,
+    /// Keeps an older read of the database from replacing a newer one.
+    reload: ReloadLock,
+}
+
+/// Policies and models of one state of the database.
+pub struct Snapshot {
+    pub policy: Compiled,
+    pub catalog: Catalog,
+}
+
+impl AppState {
+    /// Grants nothing until the first [`Self::reload`].
+    pub fn new(
+        config: Config,
+        db: Arc<Db>,
+        cipher: Cipher,
+        host_fingerprint: Fingerprint,
+    ) -> anyhow::Result<Self> {
+        let session_idle = Duration::from_mins(config.session_idle_minutes.get().into());
+        Ok(Self {
+            config,
+            audit: Audit::new(Arc::clone(&db)),
+            db,
+            conns: Arc::new(Conns::new(Timestamp::now())),
+            cipher: Arc::new(cipher),
+            host_fingerprint,
+            counters: Counters::default(),
+            balancer: Arc::new(Balancer::new(session_idle)),
+            upstream: upstream_client()?,
+            live: ArcSwap::from_pointee(Snapshot {
+                policy: Engine::compile(&PolicySet::default()),
+                catalog: Catalog::default(),
+            }),
+            reload: ReloadLock::default(),
+        })
+    }
+
+    /// Puts the stored policies, groups, models, endpoints and prices into force. Call it after
+    /// every commit that changes one of them. After an error the previous state stays in force;
+    /// discovery calls it again every few minutes, so a committed change is not lost.
+    pub async fn reload(&self) -> Result<(), ApiError> {
+        let _turn = self.reload.lock().await;
+        let cipher = Arc::clone(&self.cipher);
+        let snapshot = self
+            .db
+            .read(move |conn| Snapshot::read(conn, &cipher))
+            .await?;
+        // Before any request sees the new endpoints: the balancer refuses those it does not know.
+        self.balancer.refresh(&snapshot.catalog);
+        self.live.store(Arc::new(snapshot));
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    fn read(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Self> {
+        let catalog = models::catalog(conn, providers::upstreams(conn, cipher)?)?;
+        let groups = groups::list(conn)?.into_iter();
+        let policies = PolicySet {
+            policies: policies::list(conn)?,
+            group_members: groups.map(|group| (group.id, group.user_ids)).collect(),
+            published: catalog
+                .models()
+                .map(|model| (model.id, model.provider_id))
+                .collect(),
+        };
+        Ok(Self {
+            policy: Engine::compile(&policies),
+            catalog,
+        })
+    }
+}
+
+fn upstream_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        // Between two reads: a model may think for minutes before the next byte.
+        .read_timeout(Duration::from_mins(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .context("creating the HTTP client for endpoints")
+}
+
+#[cfg(test)]
+mod tests {
+    use gk_policy::{Policy, Target};
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::{
+        catalog::Api,
+        prices::Prices,
+        proxy::balance::Want,
+        server::testing::state,
+        store::{
+            prices::{self, PriceRow},
+            testing::{
+                ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, model,
+                policy, write,
+            },
+        },
+    };
+
+    /// What a request of `user` for `name` finds: the upstream name and output price, if allowed.
+    fn found(state: &AppState, user: i64, name: &str) -> Option<(String, Option<i64>)> {
+        let live = state.live.load();
+        let model = live.catalog.by_name(name)?;
+        let route = &model.routes[0];
+        live.policy
+            .can_use(user, model.id)
+            .then(|| (route.upstream_name.to_string(), route.prices.output))
+    }
+
+    fn grant(user_id: i64, provider_id: i64) -> Policy {
+        let targets = [Target::User { user_id }, Target::Provider { provider_id }];
+        let mut policy = policy("all", &targets, &[(0, 1)]);
+        policy.blocks[1].settings.all_models = true;
+        policy
+    }
+
+    #[tokio::test]
+    async fn a_reload_puts_every_change_into_force_at_once_or_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let alice = add_user(db, "alice").await;
+        let local = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, local, "gpu").await;
+        let qwen = add_model(db, local, "qwen", &[gpu]).await;
+        let mut hidden = model("hidden", &[gpu]);
+        hidden.published = false;
+        write(db, move |t| models::create(t, NOW, ADMIN, local, &hidden))
+            .await
+            .expect("a new model");
+        let all = add_policy(db, grant(alice, local)).await.expect("valid");
+        assert_eq!(found(&state, alice, "qwen"), None, "not in force yet");
+        state.reload().await.expect("reloads");
+        assert_eq!(
+            found(&state, alice, "qwen"),
+            Some(("qwen".to_owned(), None))
+        );
+        assert_eq!(found(&state, alice, "hidden"), None);
+
+        let running = state.live.load_full();
+        let published = running.catalog.by_name("qwen").expect("published");
+        let shown = [
+            &published.display_name,
+            &published.description,
+            &published.provider,
+        ];
+        assert_eq!(
+            shown.map(|text| &**text),
+            ["qwen (shown)", "About qwen.", "local"]
+        );
+        let want = Want {
+            user: alice,
+            model: published,
+            api: Api::Chat,
+            session: None,
+            forced: None,
+            tried: &[],
+            arrived: Instant::now(),
+        };
+        let picked = state.balancer.try_pick(&want, true);
+        assert!(picked.is_ok(), "the balancer knows the endpoint");
+        drop(picked);
+
+        let mut renamed = model("qwen3", &[gpu]);
+        "Qwen/Qwen3".clone_into(&mut renamed.endpoints[0].upstream_name);
+        write(db, move |t| {
+            models::update(t, NOW, ADMIN, qwen, &renamed)?;
+            let prices = Prices {
+                output: Some(4),
+                ..Prices::default()
+            };
+            let row = PriceRow {
+                model_id: qwen,
+                endpoint_id: gpu,
+                prices,
+            };
+            prices::put(t, NOW, ADMIN, &[row])?;
+            // As if the row was damaged.
+            t.execute("UPDATE policy_block SET settings = '{'", [])?;
+            Ok(())
+        })
+        .await
+        .expect("valid changes");
+        state
+            .reload()
+            .await
+            .expect_err("the policy is not readable");
+        assert_eq!(
+            found(&state, alice, "qwen"),
+            Some(("qwen".to_owned(), None)),
+            "the old state stays whole"
+        );
+
+        // Once the row is readable, the next reload catches up with all of it.
+        let settings = serde_json::to_string(&all.blocks[1].settings).expect("serialises");
+        write(db, move |t| {
+            t.execute("UPDATE policy_block SET settings = ?1", [settings])?;
+            Ok(())
+        })
+        .await
+        .expect("a valid statement");
+        state.reload().await.expect("reloads");
+        assert_eq!(found(&state, alice, "qwen"), None);
+        assert_eq!(
+            found(&state, alice, "qwen3"),
+            Some(("Qwen/Qwen3".to_owned(), Some(4)))
+        );
+        // A request that started before keeps what it was admitted with.
+        assert_eq!(published.routes[0].prices.output, None);
+    }
 }

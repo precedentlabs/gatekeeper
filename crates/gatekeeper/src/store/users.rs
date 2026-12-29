@@ -1,15 +1,13 @@
 //! Users.
 
+use gk_policy::Target;
 use gk_proto::username;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use serde_json::{Value, json};
 
-use super::{Change, keep_an_admin};
-use crate::{
-    audit::{Actor, Severity},
-    error::ApiError,
-};
+use super::{Change, keep_an_admin, name_is_free, policies};
+use crate::{audit::Actor, error::ApiError};
 
 /// The rule of [`username::is_valid`], for people.
 pub const USERNAME_RULE: &str = "A username has 1 to 32 characters: a-z, 0-9, dot, hyphen and \
@@ -82,24 +80,20 @@ pub fn create(
     if !username::is_valid(username) {
         return Err(ApiError::InvalidRequest(USERNAME_RULE));
     }
-    let is_new = transaction
-        .prepare_cached(
-            "INSERT INTO user (username, display_name, enabled, created_at) \
-             VALUES (?1, ?2, 1, ?3) ON CONFLICT (username) DO NOTHING",
-        )?
-        .execute(params![username, display_name, now.as_millisecond()])?;
-    if is_new == 0 {
-        return Err(ApiError::NameTaken);
-    }
+    name_is_free(
+        transaction
+            .prepare_cached(
+                "INSERT INTO user (username, display_name, enabled, created_at) \
+                 VALUES (?1, ?2, 1, ?3) ON CONFLICT (username) DO NOTHING",
+            )?
+            .execute(params![username, display_name, now.as_millisecond()])?,
+    )?;
     let id = transaction.last_insert_rowid();
-    let change = Change {
-        severity: Severity::Info,
-        object: "user",
-        target: username,
-        old: Value::Null,
-        new: audited(display_name, true),
-    };
-    change.append(transaction, now, actor)?;
+    Change::created("user", username, audited(display_name, true)).append(
+        transaction,
+        now,
+        actor,
+    )?;
     Ok(id)
 }
 
@@ -121,18 +115,13 @@ pub fn update(
             .prepare_cached("UPDATE user SET display_name = ?2, enabled = ?3 WHERE id = ?1")?
             .execute(params![id, display_name, enabled])
     })?;
-    let change = Change {
-        severity: Severity::Info,
-        object: "user",
-        target: &old.username,
-        old: audited(&old.display_name, old.enabled),
-        new: audited(display_name, *enabled),
-    };
-    change.append(transaction, now, actor)?;
-    Ok(())
+    let old_fields = audited(&old.display_name, old.enabled);
+    let new = audited(display_name, *enabled);
+    Change::edited("user", &old.username, old_fields, new).append(transaction, now, actor)
 }
 
-/// Deletes the user with its keys and invites. Commit, then call `Conns::close_user`.
+/// Deletes the user with its keys, invites and policy blocks. Commit, then call
+/// `Conns::close_user`.
 pub fn delete(
     transaction: &Transaction<'_>,
     now: Timestamp,
@@ -140,20 +129,14 @@ pub fn delete(
     id: i64,
 ) -> Result<(), ApiError> {
     let old = get(transaction, id)?;
+    policies::raise_versions(transaction, Target::User { user_id: id })?;
     keep_an_admin(transaction, || {
         transaction
             .prepare_cached("DELETE FROM user WHERE id = ?1")?
             .execute([id])
     })?;
-    let change = Change {
-        severity: Severity::Info,
-        object: "user",
-        target: &old.username,
-        old: audited(&old.display_name, old.enabled),
-        new: Value::Null,
-    };
-    change.append(transaction, now, actor)?;
-    Ok(())
+    let old_fields = audited(&old.display_name, old.enabled);
+    Change::deleted("user", &old.username, old_fields).append(transaction, now, actor)
 }
 
 /// The fields of a user that the audit log shows.

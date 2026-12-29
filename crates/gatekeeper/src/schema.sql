@@ -1,7 +1,7 @@
 -- Times are unix milliseconds, prices micro-USD per 1M tokens (NULL = not priced), money nano-USD.
 -- AUTOINCREMENT where `usage`, a sealed API key or the export cursor refers to an id without a
--- foreign key: a new row must never be taken for a deleted one. `audit_event` does without: its ids
--- go on from the anchor.
+-- foreign key, or an open editor holds it: a new row must never be taken for a deleted one.
+-- `audit_event` does without: its ids go on from the anchor.
 
 CREATE TABLE user (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,7 +32,7 @@ CREATE TABLE invite (
 ) STRICT;
 
 CREATE TABLE grp (
-    id   INTEGER PRIMARY KEY,
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE
 ) STRICT;
 
@@ -43,7 +43,7 @@ CREATE TABLE grp_member (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE provider (
-    id   INTEGER PRIMARY KEY,
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE
 ) STRICT;
 
@@ -59,7 +59,8 @@ CREATE TABLE endpoint (
     priority    INTEGER NOT NULL,
     weight      INTEGER NOT NULL,
     max_running INTEGER, -- NULL = unlimited
-    enabled     INTEGER NOT NULL
+    enabled     INTEGER NOT NULL,
+    UNIQUE (provider_id, name)
 ) STRICT;
 
 CREATE TABLE discovered_model (

@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod conns;
 pub mod db;
+pub mod discovery;
 pub mod error;
 pub mod guard;
 pub mod join;

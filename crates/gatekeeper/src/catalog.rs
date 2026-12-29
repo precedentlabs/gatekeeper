@@ -74,7 +74,7 @@ pub enum AuthStyle {
     None,
 }
 
-/// What runs behind an endpoint; decides the defaults offered for a new one.
+/// What runs behind an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -86,44 +86,12 @@ pub enum Kind {
     Custom,
 }
 
-impl Kind {
-    pub const fn default_base_url(self) -> Option<&'static str> {
-        match self {
-            Self::OpenAi => Some("https://api.openai.com/v1"),
-            Self::Anthropic => Some("https://api.anthropic.com/v1"),
-            Self::Vllm | Self::Sglang | Self::LlamaCpp | Self::Custom => None,
-        }
-    }
-
-    /// `None`: the admin has to choose.
-    pub const fn default_auth_style(self, has_api_key: bool) -> Option<AuthStyle> {
-        match self {
-            Self::OpenAi => Some(AuthStyle::Bearer),
-            Self::Anthropic => Some(AuthStyle::XApiKey),
-            Self::Vllm | Self::Sglang | Self::LlamaCpp if has_api_key => Some(AuthStyle::Bearer),
-            Self::Vllm | Self::Sglang | Self::LlamaCpp => Some(AuthStyle::None),
-            Self::Custom => None,
-        }
-    }
-
-    /// `None`: the admin has to choose.
-    pub fn default_apis(self) -> Option<ApiSet> {
-        let apis: &[Api] = match self {
-            Self::OpenAi => &[Api::Chat, Api::Completions, Api::Responses, Api::Embeddings],
-            Self::Anthropic => &[Api::Messages],
-            Self::Vllm | Self::Sglang | Self::LlamaCpp => &Api::ALL,
-            Self::Custom => return None,
-        };
-        Some(apis.iter().copied().collect())
-    }
-}
-
 /// One upstream server. Holds its credential, so it has no `Debug`.
 pub struct Endpoint {
     pub id: i64,
     pub name: Box<str>,
     pub kind: Kind,
-    /// Includes `/v1`.
+    /// Without a query or fragment: [`Self::url`] appends to its path.
     pub base_url: Url,
     pub credential: Option<(HeaderName, HeaderValue)>,
     pub apis: ApiSet,
@@ -133,6 +101,15 @@ pub struct Endpoint {
     /// Requests running at once; `None` is unlimited.
     pub max_running: Option<NonZeroU32>,
     pub enabled: bool,
+}
+
+impl Endpoint {
+    /// The address of `path`, such as `chat/completions`, below the base URL.
+    pub fn url(&self, path: &str) -> Url {
+        let mut url = self.base_url.clone();
+        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
+        url
+    }
 }
 
 /// An endpoint that serves a model, with the model's name and prices there.
@@ -202,40 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn kinds_have_the_documented_names_and_defaults() {
-        const ALL: &str = r#"["chat","completions","responses","messages","embeddings","rerank"]"#;
-        for (name, base_url, auth_with_key, auth_without_key, apis) in [
-            (
-                "openai",
-                r#""https://api.openai.com/v1""#,
-                r#""bearer""#,
-                r#""bearer""#,
-                r#"["chat","completions","responses","embeddings"]"#,
-            ),
-            (
-                "anthropic",
-                r#""https://api.anthropic.com/v1""#,
-                r#""x-api-key""#,
-                r#""x-api-key""#,
-                r#"["messages"]"#,
-            ),
-            ("vllm", "null", r#""bearer""#, r#""none""#, ALL),
-            ("sglang", "null", r#""bearer""#, r#""none""#, ALL),
-            ("llamacpp", "null", r#""bearer""#, r#""none""#, ALL),
-            ("custom", "null", "null", "null", "null"),
-        ] {
-            let kind: Kind = serde_json::from_str(&format!("\"{name}\"")).expect(name);
-            let defaults = (
-                kind.default_base_url(),
-                kind.default_auth_style(true),
-                kind.default_auth_style(false),
-                kind.default_apis(),
-            );
-            assert_eq!(
-                serde_json::to_string(&defaults).expect("serialises"),
-                format!("[{base_url},{auth_with_key},{auth_without_key},{apis}]"),
-                "{name}"
-            );
-        }
+    fn kinds_have_the_documented_names() {
+        let names = r#"["openai","anthropic","vllm","sglang","llamacpp","custom"]"#;
+        let kinds: Vec<Kind> = serde_json::from_str(names).expect("the documented names");
+        let expected = [
+            Kind::OpenAi,
+            Kind::Anthropic,
+            Kind::Vllm,
+            Kind::Sglang,
+            Kind::LlamaCpp,
+            Kind::Custom,
+        ];
+        assert_eq!(kinds, expected);
     }
 }
