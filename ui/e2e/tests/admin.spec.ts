@@ -6,7 +6,7 @@ import { expect, opened, test } from "../fixtures";
 test("a new price counts for the next request", async ({ page, everyday }) => {
   await page.goto("/gatekeeper/admin/prices");
   for (const [kind, price] of [["Input", "2"], ["Cache read", "1"], ["Output", "10"]] as const) {
-    await page.getByRole("textbox", { name: `${kind} price of gpt-oss-120b on gpu-01` }).fill(price);
+    await page.getByRole("textbox", { name: `${kind} price of gpt-oss-120b` }).fill(price);
   }
   await page.getByRole("button", { name: "Save 1 changed" }).click();
   await expect(page.getByText("Prices saved")).toBeVisible();

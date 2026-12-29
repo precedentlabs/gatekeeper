@@ -15,7 +15,6 @@ export type ApiErrorBody = {
     block_id?: string;
     /** `invalid_price`: the offending row. */
     model_id?: number;
-    endpoint_id?: number;
   };
 };
 
@@ -189,21 +188,24 @@ export type ProviderInput = Pick<Provider, "name" | "per_user_token" | "tokens_o
 
 // Models: /admin/models. Prices are written only through /admin/prices.
 
-export type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boolean };
+export type ModelEndpoint = { endpoint_id: number; upstream_name: string };
 
-export type Model = {
+export type Model = PriceFields & {
   id: number;
   provider_id: number;
   public_name: string;
   display_name: string;
   description: string;
   published: boolean;
+  /** Input or output has no price, so the reported cost is too low. */
+  unpriced: boolean;
   endpoints: ModelEndpoint[];
 };
 
-export type ModelUpdate = Omit<Model, "id" | "provider_id" | "endpoints"> & {
-  endpoints: Omit<ModelEndpoint, "unpriced">[];
-};
+export type ModelUpdate = Pick<
+  Model,
+  "public_name" | "display_name" | "description" | "published" | "endpoints"
+>;
 
 export type ModelCreate = ModelUpdate & Pick<Model, "provider_id">;
 
@@ -217,19 +219,7 @@ export type PriceFields = {
   price_out: number | null;
 };
 
-export type PriceListing = PriceFields & {
-  model_id: number;
-  endpoint_id: number;
-  public_name: string;
-  published: boolean;
-  provider_id: number;
-  provider: string;
-  endpoint_name: string;
-  upstream_name: string;
-  unpriced: boolean;
-};
-
-export type PriceUpdate = PriceFields & { model_id: number; endpoint_id: number };
+export type PriceUpdate = PriceFields & { model_id: number };
 
 // Policies: /admin/policies. The exact serde shape of `gk_policy::Policy`.
 

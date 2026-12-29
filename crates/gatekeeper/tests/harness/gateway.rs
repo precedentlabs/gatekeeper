@@ -97,14 +97,12 @@ impl Gateway {
     /// A published model called `up/<name>` upstream, for 1 USD per million tokens of input,
     /// 0.1 of cache read, 2 of cache write and 10 of output.
     pub async fn model(&self, name: &'static str, endpoints: &[i64]) -> i64 {
-        let (provider, endpoints) = (self.provider, endpoints.to_vec());
-        let served_by = {
-            let served_by = |&endpoint_id| ServedBy {
-                endpoint_id,
-                upstream_name: format!("up/{name}"),
-            };
-            endpoints.iter().map(served_by).collect()
+        let provider = self.provider;
+        let served_by = |&endpoint_id| ServedBy {
+            endpoint_id,
+            upstream_name: format!("up/{name}"),
         };
+        let served_by = endpoints.iter().map(served_by).collect();
         let model = self.server.write(move |t| {
             let model = ModelUpdate {
                 public_name: name.to_owned(),
@@ -116,24 +114,18 @@ impl Gateway {
             models::create(t, Timestamp::now(), Actor::default(), provider, &model)
         });
         let model = model.await;
-        for endpoint in endpoints {
-            self.set_output_price(model, endpoint, 10_000_000).await;
-        }
+        self.set_output_price(model, 10_000_000).await;
         model
     }
 
-    pub async fn set_output_price(&self, model_id: i64, endpoint_id: i64, output: i64) {
+    pub async fn set_output_price(&self, model_id: i64, output: i64) {
         let prices = Prices {
             input: Some(1_000_000),
             cache_read: Some(100_000),
             cache_write: Some(2_000_000),
             output: Some(output),
         };
-        let row = PriceRow {
-            model_id,
-            endpoint_id,
-            prices,
-        };
+        let row = PriceRow { model_id, prices };
         self.server
             .write(move |t| prices::put(t, Timestamp::now(), Actor::default(), &[row]))
             .await;

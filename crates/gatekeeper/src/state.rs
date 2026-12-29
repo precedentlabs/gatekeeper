@@ -149,7 +149,7 @@ mod tests {
         let route = &model.routes[0];
         live.policy
             .can_use(user, model.id)
-            .then(|| (route.upstream_name.to_string(), route.prices.output))
+            .then(|| (route.upstream_name.to_string(), model.prices.output))
     }
 
     #[tokio::test]
@@ -209,7 +209,6 @@ mod tests {
             };
             let row = PriceRow {
                 model_id: qwen,
-                endpoint_id: gpu,
                 prices,
             };
             prices::put(t, NOW, ADMIN, &[row])?;
@@ -244,7 +243,7 @@ mod tests {
             Some(("Qwen/Qwen3".to_owned(), Some(4)))
         );
         // A request that started before keeps what it was admitted with.
-        assert_eq!(published.routes[0].prices.output, None);
+        assert_eq!(published.prices.output, None);
     }
 
     /// Whether the endpoint is in use and takes user tokens, and what each user would send.

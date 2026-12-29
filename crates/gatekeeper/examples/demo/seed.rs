@@ -367,12 +367,7 @@ impl Founding<'_> {
             cache_write,
             output,
         };
-        let rows = endpoints.iter().map(|&endpoint_id| PriceRow {
-            model_id,
-            endpoint_id,
-            prices,
-        });
-        prices::put(t, at, by, &rows.collect::<Vec<_>>())
+        prices::put(t, at, by, &[PriceRow { model_id, prices }])
     }
 
     fn policy(&self, drawing: &Drawing, sort: i64) -> Result<Policy, ApiError> {

@@ -30,7 +30,7 @@ test("publishing again after refused prices makes no second model", async () => 
     const { published } = JSON.parse(init.body as string);
     sent.push(`${init.method} ${url.split("/api/")[1]} ${published}`);
     if (sent.length !== 2) return Response.json({ ...golden.models[0], id: 77 });
-    const error = { message: "This price is too large", model_id: 77, endpoint_id: 1 };
+    const error = { message: "This price is too large", model_id: 77 };
     return Response.json({ error }, { status: 400 });
   });
   const close = vi.fn();
@@ -39,16 +39,15 @@ test("publishing again after refused prices makes no second model", async () => 
       provider={golden.providers[0]!}
       target={{ upstream: "gpt-5" }}
       models={golden.models}
-      prices={golden.prices}
       onClose={close}
     />,
   );
   const user = userEvent.setup();
 
+  await user.type(screen.getByLabelText("Input price"), "1");
   await user.click(screen.getByRole("button", { name: "Publish" }));
-  // The refused endpoint is named: the form holds the prices of several.
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toBe("openai: This price is too large");
+  expect(alert.textContent).toBe("This price is too large");
 
   await user.click(screen.getByRole("button", { name: "Publish" }));
   await waitFor(() => expect(close).toHaveBeenCalled());
@@ -61,6 +60,47 @@ test("publishing again after refused prices makes no second model", async () => 
   ]);
 });
 
+test.each<[string, string, string, object[]]>([
+  // Another admin may have changed the price since the dialog opened.
+  ["a description edit sends no price", "Description", "x", []],
+  [
+    "a typed price is sent with the others as they are",
+    "Output price",
+    "2",
+    [
+      {
+        model_id: 1,
+        price_in: 1_250_000,
+        price_cache_read: 125_000,
+        price_cache_write: null,
+        price_out: 2_000_000,
+      },
+    ],
+  ],
+])("saving a published model: %s", async (name, label, text, expected) => {
+  const sent: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("prices")) sent.push(...JSON.parse(init.body as string));
+    return Response.json(golden.models[0]);
+  });
+  const close = vi.fn();
+  show(
+    <ModelDialog
+      provider={golden.providers[0]!}
+      target={{ model: golden.models[0]! }}
+      models={golden.models}
+      onClose={close}
+    />,
+  );
+  const user = userEvent.setup();
+  const field = screen.getByLabelText(label);
+  await user.clear(field);
+  await user.type(field, text);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  expect(sent, name).toStrictEqual(expected);
+});
+
 test("a long upstream name leaves a display name that the server takes", () => {
   // 200 characters, each two UTF-16 units: cutting by units would leave 50, or half of one.
   const upstream = "\u{1f999}".repeat(200);
@@ -69,7 +109,6 @@ test("a long upstream name leaves a display name that the server takes", () => {
       provider={golden.providers[0]!}
       target={{ upstream }}
       models={golden.models}
-      prices={golden.prices}
       onClose={vi.fn()}
     />,
   );
@@ -133,7 +172,7 @@ function showProviders(providers: Provider[] = golden.providers) {
       return Response.json(created);
     }
     if (url.endsWith("providers")) return Response.json(list);
-    return Response.json(url.endsWith("models") ? golden.models : golden.prices);
+    return Response.json(golden.models);
   });
   show(<Providers />);
   return writes;

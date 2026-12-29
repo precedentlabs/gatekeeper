@@ -1,5 +1,5 @@
 /** Prices as typed, and what of them has to be sent. */
-import type { PriceFields, PriceListing, PriceUpdate } from "@gatekeeper/shared/api";
+import type { Model, PriceFields, PriceUpdate } from "@gatekeeper/shared/api";
 import { formatMicroUsd, parseUsd } from "@gatekeeper/shared/money";
 
 export const PRICE_FIELDS: [keyof PriceFields, string][] = [
@@ -36,34 +36,21 @@ export function parsePrices(draft: PriceDraft): PriceFields | null {
   return prices;
 }
 
-export const rowKey = (row: { model_id: number; endpoint_id: number }) =>
-  `${row.model_id}/${row.endpoint_id}`;
+/** The typed text of the models that were touched, by model id. */
+export type Edits = Record<number, PriceDraft>;
 
-/** The typed text of the rows that were touched, by `rowKey`. */
-export type Edits = Record<string, PriceDraft>;
-
-/** The rows that now differ from the server's, and how many touched rows cannot be read. */
-export function priceChanges(rows: PriceListing[], edits: Edits) {
+/** The models that now differ from the server's, and how many touched ones cannot be read. */
+export function priceChanges(models: Model[], edits: Edits) {
   const updates: PriceUpdate[] = [];
   let invalid = 0;
-  for (const row of rows) {
-    const draft = edits[rowKey(row)];
+  for (const model of models) {
+    const draft = edits[model.id];
     if (!draft) continue;
     const prices = parsePrices(draft);
     if (!prices) invalid++;
-    else if (PRICE_FIELDS.some(([field]) => prices[field] !== row[field])) {
-      updates.push({ model_id: row.model_id, endpoint_id: row.endpoint_id, ...prices });
+    else if (PRICE_FIELDS.some(([field]) => prices[field] !== model[field])) {
+      updates.push({ model_id: model.id, ...prices });
     }
   }
   return { updates, invalid };
-}
-
-/** Gives every endpoint of the model the prices shown in `from`'s row. */
-export function copyToSiblings(rows: PriceListing[], edits: Edits, from: PriceListing): Edits {
-  const source = edits[rowKey(from)] ?? draftOf(from);
-  const next = { ...edits };
-  for (const row of rows) {
-    if (row.model_id === from.model_id) next[rowKey(row)] = source;
-  }
-  return next;
 }

@@ -172,11 +172,10 @@ impl Endpoint {
     }
 }
 
-/// An endpoint that serves a model, with the model's name and prices there.
+/// An endpoint that serves a model, with the model's name there.
 pub struct Route {
     pub endpoint: Arc<Endpoint>,
     pub upstream_name: Box<str>,
-    pub prices: Prices,
 }
 
 pub struct Model {
@@ -189,6 +188,8 @@ pub struct Model {
     pub provider: Box<str>,
     /// Requests carry the user's own token for this provider.
     pub per_user_token: bool,
+    /// Whichever endpoint answers.
+    pub prices: Prices,
     pub routes: Vec<Route>,
 }
 

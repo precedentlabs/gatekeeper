@@ -655,7 +655,6 @@ mod tests {
                 enabled: server.enabled,
             }),
             upstream_name: "u".into(),
-            prices: Prices::default(),
         });
         let model = Model {
             id: 5,
@@ -665,6 +664,7 @@ mod tests {
             description: "".into(),
             provider: "p".into(),
             per_user_token: false,
+            prices: Prices::default(),
             routes: routes.collect(),
         };
         std::iter::once(model).collect()

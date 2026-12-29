@@ -10,7 +10,7 @@ declare module "@tanstack/react-query" {
   }
 }
 
-/** Resources refer to each other (a renamed model changes prices), so a write refreshes all. */
+/** Resources refer to each other (a deleted provider takes its models), so a write refreshes all. */
 export const queryClient: QueryClient = new QueryClient({
   mutationCache: new MutationCache({ onSuccess: () => queryClient.invalidateQueries() }),
   defaultOptions: {

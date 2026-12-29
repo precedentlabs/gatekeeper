@@ -79,25 +79,25 @@ CREATE TABLE discovered_model (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE model (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    provider_id  INTEGER NOT NULL REFERENCES provider (id) ON DELETE CASCADE,
-    public_name  TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    description  TEXT NOT NULL,
-    published    INTEGER NOT NULL,
-    service_id   INTEGER UNIQUE -- NULL = own, otherwise the mirror of a global model
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider_id       INTEGER NOT NULL REFERENCES provider (id) ON DELETE CASCADE,
+    public_name       TEXT NOT NULL,
+    display_name      TEXT NOT NULL,
+    description       TEXT NOT NULL,
+    published         INTEGER NOT NULL,
+    service_id        INTEGER UNIQUE, -- NULL = own, otherwise the mirror of a global model
+    price_in          INTEGER,
+    price_cache_read  INTEGER,
+    price_cache_write INTEGER,
+    price_out         INTEGER
 ) STRICT;
 
 CREATE UNIQUE INDEX model_name ON model (public_name) WHERE service_id IS NULL;
 
 CREATE TABLE model_endpoint (
-    model_id          INTEGER NOT NULL REFERENCES model (id) ON DELETE CASCADE,
-    endpoint_id       INTEGER NOT NULL REFERENCES endpoint (id) ON DELETE CASCADE,
-    upstream_name     TEXT NOT NULL,
-    price_in          INTEGER,
-    price_cache_read  INTEGER,
-    price_cache_write INTEGER,
-    price_out         INTEGER,
+    model_id      INTEGER NOT NULL REFERENCES model (id) ON DELETE CASCADE,
+    endpoint_id   INTEGER NOT NULL REFERENCES endpoint (id) ON DELETE CASCADE,
+    upstream_name TEXT NOT NULL,
     PRIMARY KEY (model_id, endpoint_id)
 ) STRICT, WITHOUT ROWID;
 

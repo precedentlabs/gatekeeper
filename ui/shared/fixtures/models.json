@@ -6,11 +6,15 @@
     "display_name": "GPT-5",
     "description": "",
     "published": true,
+    "price_in": 1250000,
+    "price_cache_read": 125000,
+    "price_cache_write": null,
+    "price_out": 10000000,
+    "unpriced": false,
     "endpoints": [
       {
         "endpoint_id": 1,
-        "upstream_name": "gpt-5",
-        "unpriced": false
+        "upstream_name": "gpt-5"
       }
     ]
   },
@@ -21,11 +25,15 @@
     "display_name": "Claude Sonnet 4.5",
     "description": "Coding and long documents",
     "published": true,
+    "price_in": 3000000,
+    "price_cache_read": 300000,
+    "price_cache_write": 3750000,
+    "price_out": 15000000,
+    "unpriced": false,
     "endpoints": [
       {
         "endpoint_id": 2,
-        "upstream_name": "claude-sonnet-4-5",
-        "unpriced": false
+        "upstream_name": "claude-sonnet-4-5"
       }
     ]
   },
@@ -36,16 +44,19 @@
     "display_name": "Qwen3 Coder",
     "description": "Runs on our own servers",
     "published": true,
+    "price_in": null,
+    "price_cache_read": null,
+    "price_cache_write": null,
+    "price_out": null,
+    "unpriced": true,
     "endpoints": [
       {
         "endpoint_id": 3,
-        "upstream_name": "Qwen/Qwen3-Coder",
-        "unpriced": false
+        "upstream_name": "Qwen/Qwen3-Coder"
       },
       {
         "endpoint_id": 4,
-        "upstream_name": "qwen3-coder-q8",
-        "unpriced": true
+        "upstream_name": "qwen3-coder-q8"
       }
     ]
   },
@@ -56,11 +67,15 @@
     "display_name": "Text Embedding 3 Large",
     "description": "",
     "published": false,
+    "price_in": 130000,
+    "price_cache_read": null,
+    "price_cache_write": null,
+    "price_out": null,
+    "unpriced": true,
     "endpoints": [
       {
         "endpoint_id": 1,
-        "upstream_name": "text-embedding-3-large",
-        "unpriced": true
+        "upstream_name": "text-embedding-3-large"
       }
     ]
   }

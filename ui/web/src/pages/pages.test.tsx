@@ -148,10 +148,10 @@ test("what is typed in one tenant's page is gone in another's, and nothing is se
   // The same page at the other mount first: each mount loads it for itself.
   const { router, sent } = openAdmin("/admin/prices");
   const price = () =>
-    screen.findByRole<HTMLInputElement>("textbox", { name: "Input price of qwen3-coder on gpu-2" });
+    screen.findByRole<HTMLInputElement>("textbox", { name: "Input price of qwen3-coder" });
   const go = (base: string) => act(() => router.navigate(`/${base}prices`));
   await price();
-  // Both tenants' prices are cached, so that nothing but the base makes the page start over.
+  // Both tenants' models are cached, so that nothing but the base makes the page start over.
   await go(b!);
   await price();
   await go(a!);
@@ -159,7 +159,9 @@ test("what is typed in one tenant's page is gone in another's, and nothing is se
   await go(b!);
   expect((await price()).value).toBe("");
   expect(sent.filter(({ method }) => method !== "GET")).toEqual([]);
-  expect(keys()).toEqual(["admin/prices", `${b}prices`, `${a}prices`]);
+  expect(keys()).toEqual(
+    ["admin/", b, a].flatMap((base) => [`${base}models`, `${base}providers`]),
+  );
   expect(new Set(sent.map(({ path }) => path))).toEqual(new Set(keys()));
 
   await user.type(await price(), "1");

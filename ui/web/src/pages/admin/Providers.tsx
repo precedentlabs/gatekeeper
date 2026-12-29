@@ -1,4 +1,4 @@
-import type { Endpoint, Model, OnNewHost, PriceListing, Provider } from "@gatekeeper/shared/api";
+import type { Endpoint, Model, OnNewHost, Provider } from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
@@ -15,7 +15,6 @@ import { useState } from "react";
 
 import { Loaded } from "../../api/Loaded";
 import { useModels } from "../../api/models";
-import { usePrices } from "../../api/prices";
 import { useCreateProvider, useProviders, useUpdateProvider } from "../../api/providers";
 import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog, type ModelTarget } from "./providers/ModelDialog";
@@ -97,11 +96,10 @@ function ProviderDialog({
 type ProviderListProps = {
   providers: Provider[];
   models: Model[];
-  prices: PriceListing[];
   onRefresh: () => void;
 };
 
-function ProviderList({ providers, models, prices, onRefresh }: ProviderListProps) {
+function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
   const discovery = useDiscovery();
   /** `null` creates. */
   const [editing, setEditing] = useState<Provider | null>();
@@ -160,7 +158,6 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
           provider={modelProvider}
           target={modelOf!.target}
           models={models}
-          prices={prices}
           onClose={() => setModelOf(undefined)}
         />
       )}
@@ -171,22 +168,16 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
 export function Providers() {
   const providers = useProviders();
   const models = useModels();
-  const prices = usePrices();
   return (
     <Loaded query={providers}>
       {(list) => (
         <Loaded query={models}>
           {(known) => (
-            <Loaded query={prices}>
-              {(rows) => (
-                <ProviderList
-                  providers={list}
-                  models={known}
-                  prices={rows}
-                  onRefresh={() => void providers.refetch()}
-                />
-              )}
-            </Loaded>
+            <ProviderList
+              providers={list}
+              models={known}
+              onRefresh={() => void providers.refetch()}
+            />
           )}
         </Loaded>
       )}

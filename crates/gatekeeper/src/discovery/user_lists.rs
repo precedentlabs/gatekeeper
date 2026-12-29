@@ -598,7 +598,6 @@ mod tests {
                     enabled,
                 }),
                 upstream_name: "m".into(),
-                prices: Prices::default(),
             });
             let mut model = Model {
                 id: 1,
@@ -608,6 +607,7 @@ mod tests {
                 description: "".into(),
                 provider: "local".into(),
                 per_user_token: true,
+                prices: Prices::default(),
                 routes: routes.collect(),
             };
             let mut shown = Shown {

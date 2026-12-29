@@ -251,9 +251,10 @@ pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub base_
     pub credential: Credential, pub apis: ApiSet,
     pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug
 pub enum Credential { None, Shared(HeaderName, HeaderValue), PerUser(AuthStyle) }   // no Debug; section 8
-pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str>, pub prices: Prices }
+pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
 pub struct Model { pub id: i64, pub provider_id: i64, pub public_name: Box<str>, pub display_name: Box<str>,
-    pub description: Box<str>, pub provider: Box<str>, pub per_user_token: bool, pub routes: Vec<Route> }
+    pub description: Box<str>, pub provider: Box<str>, pub per_user_token: bool, pub prices: Prices,
+    pub routes: Vec<Route> }
 impl Catalog { pub fn by_name(&self, n: &str) -> Option<&Arc<Model>>; pub fn models(&self) -> impl Iterator<Item = &Arc<Model>>; }
 
 pub struct Want<'a> { pub user: i64, pub model: &'a Model, pub api: Api,
@@ -349,9 +350,8 @@ type Endpoint = { id: number; provider_id: number; name: string; kind: Kind; bas
                   auth_style: 'bearer'|'x-api-key'|'none'; apis: Api[]; priority: number; weight: number; enabled: boolean;
                   health: 'healthy'|'unhealthy'; discovered: { upstream_name: string; last_seen: number }[] }
 type Provider = { id: number; name: string; endpoints: Endpoint[] }     // section 8 adds the token fields
-type Model = { id: number; provider_id: number; public_name: string; display_name: string; description: string; published: boolean;
-               endpoints: { endpoint_id: number; upstream_name: string; price_in: number|null; price_cache_read: number|null;
-                            price_cache_write: number|null; price_out: number|null }[] }
+type Model = PriceFields & { id: number; provider_id: number; public_name: string; display_name: string; description: string;
+               published: boolean; unpriced: boolean; endpoints: { endpoint_id: number; upstream_name: string }[] }
 type Policy = /* exact serde shape of gk_policy::Policy */
 ```
 
@@ -527,7 +527,7 @@ This section applies where it differs from sections 1-6. Monthly limits on cost 
 
 ## Prices
 
-`Prices` lives in `Route`, as in section 2. A request is priced with the route it was admitted with, so a later price change or endpoint deletion does not touch it. There is no separate price table.
+A model has one set of prices, whichever endpoint serves it: `model.price_*`, `catalog::Model.prices`. A request is priced with the model it was admitted with, so a later price change does not touch it. There is no separate price table.
 
 ```rust
 // gatekeeper/src/prices.rs: the only place that knows NULL vs 0 and the cost formula
@@ -540,24 +540,21 @@ impl Prices {
 }
 
 // gatekeeper/src/store/prices.rs
-pub struct PriceRow { pub model_id: i64, pub endpoint_id: i64, pub prices: Prices }
-pub fn list(c: &Connection) -> rusqlite::Result<Vec<PriceListing>>;
+pub struct PriceRow { pub model_id: i64, pub prices: Prices }
 pub fn put(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, rows: &[PriceRow]) -> Result<(), ApiError>;   // all or nothing
 
 // gatekeeper/src/error.rs: 400 `invalid_price`
-InvalidPrice { model_id: i64, endpoint_id: i64 }
+InvalidPrice { model_id: i64 }
 ```
 
-`PUT /admin/prices` runs `store::prices::put` in one write transaction, then `state.reload()`, then responds. Recorded costs are never recalculated.
+`PUT /admin/prices` runs `store::prices::put` in one write transaction, then `state.reload()`, then answers all models. Recorded costs are never recalculated.
 
 | # | Issue | Resolution |
 |---|---|---|
 | P1 | "Publishing a model asks for its prices in the same form" suggests a second way to write prices | `/admin/prices` is the only price writer. The form creates the model unpublished, puts its prices, then publishes. A failure midway leaves it unpublished |
-| P2 | Saving a model by deleting and reinserting `model_endpoint` rows would erase prices | `PUT /admin/models/{id}` updates existing pairs, inserts new ones and deletes only removed ones |
 | P3 | A non-integer price must name its row, but typed `i64` parsing fails before the row is known | Read each price as `Option<serde_json::Number>`, then validate per row |
 | P4 | A missing price key would silently become `null` and clear the price | All four keys are required; a missing one is 400 `invalid_request` |
-| P5 | Unknown or repeated pairs in one `PUT` are undefined | 400 `invalid_price` naming the row; nothing is applied |
-| P6 | "The model is unpriced" is undefined when only some endpoints have prices | Unpriced if any of its endpoints is |
+| P5 | Unknown or repeated models in one `PUT` are undefined | 400 `invalid_price` naming the row; nothing is applied |
 | P8 | Embeddings and rerank have no output tokens, but an empty output price still flags them | Follow the spec; the page hints to enter `0` |
 
 ## QoS queue
@@ -610,7 +607,7 @@ impl Audit {                                                                    
 }
 ```
 
-`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as `<model> at <endpoint>`), a user token as `<username>/<provider>` (`token.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as the model's name), a user token as `<username>/<provider>` (`token.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
 
 | Kind | `detail` |
 |---|---|
@@ -643,14 +640,12 @@ impl Audit {                                                                    
 type Qos = 'high' | 'normal' | 'low'
 type PriceFields = { price_in: number|null; price_cache_read: number|null;
                      price_cache_write: number|null; price_out: number|null }
-type PriceListing = PriceFields & { model_id: number; endpoint_id: number; public_name: string; published: boolean;
-                     provider_id: number; provider: string; endpoint_name: string; upstream_name: string; unpriced: boolean }
-type PriceUpdate = PriceFields & { model_id: number; endpoint_id: number }       // PUT takes PriceUpdate[]
-type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boolean }   // replaces Model.endpoints
+type PriceUpdate = PriceFields & { model_id: number }                            // PUT takes PriceUpdate[], answers Model[]
+type ModelEndpoint = { endpoint_id: number; upstream_name: string }              // Model gains PriceFields and unpriced: boolean
 // Endpoint gains:  max_running: number|null; running: number
 // Provider gains:  waiting: number
 // UsageBucket gains: queued_ms: number (sum)
-// ApiErrorBody.error gains: model_id?: number; endpoint_id?: number
+// ApiErrorBody.error gains: model_id?: number
 ```
 
 ---

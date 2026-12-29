@@ -242,7 +242,7 @@ impl Meter {
             duration: request.arrived.elapsed(),
             ttfb: self.ttfb,
             usage,
-            cost_nusd: route.map_or(0, |route| route.prices.cost_nusd(&usage)),
+            cost_nusd: request.model.prices.cost_nusd(&usage),
             estimated,
             user_agent: request.user_agent.clone(),
             bytes_in: request.request_bytes,

@@ -114,7 +114,7 @@ fn millis(duration: Duration) -> i64 {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use crate::store::testing::NOW;
+    use crate::{prices::Prices, store::testing::NOW};
 
     /// A chat request of bob that no endpoint was asked for.
     pub fn completion() -> Completion {
@@ -137,6 +137,7 @@ pub mod testing {
                 description: "".into(),
                 provider: "p".into(),
                 per_user_token: false,
+                prices: Prices::default(),
                 routes: Vec::new(),
             }),
             endpoint: None,

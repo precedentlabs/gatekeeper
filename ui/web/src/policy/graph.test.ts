@@ -15,6 +15,7 @@ const provider = (id: number): Provider => ({
   endpoints: [],
 });
 const model = (id: number, provider_id: number, published = true): Model => ({
+  ...golden.models[0]!, // prices, which no graph rule reads
   id,
   provider_id,
   public_name: `m${id}`,

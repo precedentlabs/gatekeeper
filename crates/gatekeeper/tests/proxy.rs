@@ -1333,23 +1333,32 @@ async fn models_without_a_path_do_not_exist_for_the_user() {
 }
 
 #[tokio::test]
-async fn a_new_price_applies_to_the_next_request() {
+async fn the_prices_of_the_model_at_admission_count_at_whichever_endpoint_answers() {
     let gateway = Gateway::start().await;
-    let upstream = Upstream::start().await;
-    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
-    let model = gateway.model("m", &[gpu]).await;
+    let (first, second) = (Upstream::start().await, Upstream::start().await);
+    let a = gateway.endpoint("a", first.address, |_| {}).await;
+    let b = gateway
+        .endpoint("b", second.address, |endpoint| endpoint.priority = 1)
+        .await;
+    let model = gateway.model("m", &[a, b]).await;
     let bob = gateway.user("bob", BlockSettings::default()).await;
     let gate = gate();
-    upstream.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
+    (0..2).for_each(|_| first.script(status(503)));
+    second.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
     let running_since_before = spawn(chat(&bob, "m", ""));
-    running(&upstream, 1).await;
-    gateway.set_output_price(model, gpu, 70_000_000).await;
+    running(&second, 1).await;
+    gateway.set_output_price(model, 70_000_000).await;
     gate.add_permits(1);
     running_since_before.await.expect("ends");
     assert_eq!(gateway.last_usage(1).await, "chat 200 - 1/0/0/1 11000");
-    upstream.script(ok());
+    first.script(ok());
     text(chat(&bob, "m", "")).await;
     assert_eq!(gateway.last_usage(2).await, "chat 200 - 1/0/0/1 71000");
+    let rows = gateway.usage(2).await;
+    assert_eq!(
+        [&rows[0]["endpoint_name"], &rows[1]["endpoint_name"]],
+        ["b", "a"]
+    );
     gateway.stop().await;
 }
 

@@ -56,7 +56,7 @@ pub mod api {
     };
 
     /// Every admin route, with ids that exist in no database.
-    pub const ADMIN_ROUTES: [(Method, &str); 43] = [
+    pub const ADMIN_ROUTES: [(Method, &str); 42] = [
         (Method::GET, "users"),
         (Method::POST, "users"),
         (Method::PUT, "users/99"),
@@ -87,7 +87,6 @@ pub mod api {
         (Method::POST, "models"),
         (Method::PUT, "models/99"),
         (Method::DELETE, "models/99"),
-        (Method::GET, "prices"),
         (Method::PUT, "prices"),
         (Method::GET, "policies"),
         (Method::POST, "policies"),
@@ -352,16 +351,18 @@ pub mod api {
             }
             insert(server, "discovered_model", discovered).await;
         }
-        insert(server, "model", rows(&fixture("models"), &["endpoints"])).await;
-        let shown = [
-            "public_name",
-            "published",
-            "provider_id",
-            "provider",
-            "endpoint_name",
-            "unpriced",
-        ];
-        insert(server, "model_endpoint", rows(&fixture("prices"), &shown)).await;
+        let models = fixture("models");
+        insert(server, "model", rows(&models, &["endpoints", "unpriced"])).await;
+        let models = models.as_array().expect("models").iter();
+        let served = models.flat_map(|model| {
+            let endpoints = model["endpoints"].as_array().expect("endpoints").iter();
+            endpoints.map(|endpoint| {
+                let mut row = endpoint.clone();
+                row["model_id"] = model["id"].clone();
+                row
+            })
+        });
+        insert(server, "model_endpoint", served.collect()).await;
         state.reload().await.expect("reloads");
     }
 
@@ -556,7 +557,7 @@ pub mod api {
             (
                 &created["display_name"],
                 &created["description"],
-                &created["endpoints"][0]["unpriced"]
+                &created["unpriced"]
             ),
             (&json!("Qwen"), &json!("For code."), &json!(true))
         );
@@ -1137,8 +1138,6 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
     assert_eq!(get(&admin, "admin/providers").await, providers);
     let models = fixture("models");
     assert_eq!(get(&admin, "admin/models").await, models);
-    let prices = fixture("prices");
-    assert_eq!(get(&admin, "admin/prices").await, prices);
     drop(leases);
     server.stop().await;
 }
@@ -1277,54 +1276,67 @@ async fn the_token_options_are_stored_with_the_name_or_not_at_all() {
 }
 
 #[tokio::test]
-async fn a_price_table_is_stored_whole_or_not_at_all() {
+async fn a_table_of_prices_is_stored_whole_or_not_at_all() {
     let server = Server::start().await;
     let admin = server.connect("alice", true).await;
     seed_catalog(&server).await;
-    let row = |model: i64, endpoint: i64, price: Value| {
-        json!({"model_id": model, "endpoint_id": endpoint, "price_in": price,
-               "price_cache_read": null, "price_cache_write": null, "price_out": 2})
+    let row = |model: i64, price: Value| {
+        json!({"model_id": model, "price_in": price,
+               "price_cache_read": null, "price_cache_write": null, "price_out": 0})
     };
-    let good = row(1, 1, json!(7));
-    let before = get(&admin, "admin/prices").await;
-    let mut missing = row(2, 2, json!(1));
+    let good = row(1, json!(7));
+    let before = get(&admin, "admin/models").await;
+    let mut missing = row(2, json!(1));
     missing.as_object_mut().expect("fields").remove("price_out");
     for (case, bad, code, named) in [
-        ("fraction", row(2, 2, json!(1.5)), "invalid_price", (2, 2)),
-        ("negative", row(2, 2, json!(-1)), "invalid_price", (2, 2)),
+        ("fraction", row(2, json!(1.5)), "invalid_price", Some(2)),
+        ("negative", row(2, json!(-1)), "invalid_price", Some(2)),
         (
             "too large",
-            row(2, 2, json!(u64::MAX)),
+            row(2, json!(u64::MAX)),
             "invalid_price",
-            (2, 2),
+            Some(2),
         ),
-        ("unknown pair", row(2, 1, json!(1)), "invalid_price", (2, 1)),
-        ("repeated", row(1, 1, json!(7)), "invalid_price", (1, 1)),
-        ("text", row(2, 2, json!("1")), "invalid_request", (0, 0)),
-        ("missing key", missing, "invalid_request", (0, 0)),
+        (
+            "unknown model",
+            row(99, json!(1)),
+            "invalid_price",
+            Some(99),
+        ),
+        ("repeated", row(1, json!(7)), "invalid_price", Some(1)),
+        ("text", row(2, json!("1")), "invalid_request", None),
+        ("missing key", missing, "invalid_request", None),
     ] {
         let body = json!([good, bad]).to_string();
         let (status, answer) = call(&admin, Method::PUT, "admin/prices", Some(&body)).await;
         let error = &answer["error"];
         assert_eq!((status, &error["code"]), (400, &json!(code)), "{case}");
-        if named != (0, 0) {
-            assert_eq!(
-                (error["model_id"].as_i64(), error["endpoint_id"].as_i64()),
-                (Some(named.0), Some(named.1)),
-                "{case}"
-            );
-        }
-        assert_eq!(get(&admin, "admin/prices").await, before, "{case}");
+        assert_eq!(error["model_id"].as_i64(), named, "{case}");
+        assert_eq!(get(&admin, "admin/models").await, before, "{case}");
     }
     let saved = put(&admin, "admin/prices", &json!([good])).await;
+    assert_eq!(saved, get(&admin, "admin/models").await);
+    let prices = [
+        "price_in",
+        "price_cache_read",
+        "price_cache_write",
+        "price_out",
+        "unpriced",
+    ];
     assert_eq!(
-        (&saved[0]["price_in"], &saved[0]["price_cache_read"]),
-        (&json!(7), &Value::Null)
+        prices.map(|field| &saved[0][field]),
+        [
+            &json!(7),
+            &Value::Null,
+            &Value::Null,
+            &json!(0),
+            &json!(false)
+        ]
     );
     // In force without a restart.
     let live = server.state().live.load_full();
     let model = live.catalog.by_name("gpt-5").expect("published");
-    assert_eq!(model.routes[0].prices.input, Some(7));
+    assert_eq!(model.prices.input, Some(7));
     server.stop().await;
 }
 

@@ -191,7 +191,7 @@ fn completion(
         duration: ttfb + Duration::from_millis(12 * usage.output),
         ttfb: Some(ttfb),
         usage,
-        cost_nusd: route.prices.cost_nusd(&usage),
+        cost_nusd: model.prices.cost_nusd(&usage),
         estimated: status == 499,
         user_agent: Some(HeaderValue::from_static(user_agent)),
         bytes_in: 4 * (usage.input_uncached + usage.cache_read + usage.cache_write),

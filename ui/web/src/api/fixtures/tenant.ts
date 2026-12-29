@@ -5,7 +5,6 @@ import type {
   Model,
   Policy,
   PriceFields,
-  PriceListing,
   PriceUpdate,
   Provider,
   ProviderToken,
@@ -26,7 +25,6 @@ type State = {
   groups: Group[];
   providers: Provider[];
   models: Model[];
-  prices: PriceListing[];
   policies: Policy[];
   settings: Required<SettingsUpdate>;
 };
@@ -59,36 +57,16 @@ const allEndpoints = () => state.providers.flatMap((p) => p.endpoints);
 const endpointsOf = (match: (provider: Provider) => boolean) =>
   state.providers.find(match)?.endpoints ?? [];
 
-/** Brings what the server derives in line after a write: the price list, `unpriced`, membership. */
+/** Brings what the server derives in line after a write: `unpriced` and membership. */
 function derive() {
-  const priced = new Map(state.prices.map((row) => [`${row.model_id}/${row.endpoint_id}`, row]));
   state.models = state.models.filter((m) => state.providers.some((p) => p.id === m.provider_id));
-  state.prices = state.models.flatMap((model) => {
+  for (const model of state.models) {
     const provider = state.providers.find((p) => p.id === model.provider_id)!;
     model.endpoints = model.endpoints.filter((e) =>
       provider.endpoints.some((endpoint) => endpoint.id === e.endpoint_id),
     );
-    return model.endpoints.map((e) => {
-      const { price_in, price_cache_read, price_cache_write, price_out } =
-        priced.get(`${model.id}/${e.endpoint_id}`) ?? NOT_PRICED;
-      e.unpriced = price_in === null || price_out === null;
-      return {
-        model_id: model.id,
-        endpoint_id: e.endpoint_id,
-        public_name: model.public_name,
-        published: model.published,
-        provider_id: provider.id,
-        provider: provider.name,
-        endpoint_name: provider.endpoints.find((endpoint) => endpoint.id === e.endpoint_id)!.name,
-        upstream_name: e.upstream_name,
-        price_in,
-        price_cache_read,
-        price_cache_write,
-        price_out,
-        unpriced: e.unpriced,
-      };
-    });
-  });
+    model.unpriced = model.price_in === null || model.price_out === null;
+  }
   for (const group of state.groups) {
     group.user_ids = group.user_ids.filter((id) => state.users.some((user) => user.id === id));
   }
@@ -119,7 +97,7 @@ function collection(name: string, body: Body, id?: string): { items: Item[]; add
         added: { has_api_key: false, running: 0, health: "healthy", discovered: [] },
       };
     case "models":
-      return { items: state.models, added: {} };
+      return { items: state.models, added: NOT_PRICED };
     case "policies":
       return { items: state.policies, added: { version: 1 } };
     default:
@@ -141,11 +119,9 @@ function stored(name: string, id: Item["id"], { api_key, ...body }: Body): Body 
 }
 
 function savePrices(rows: PriceUpdate[]) {
-  for (const row of rows) {
-    const listing = state.prices.find(
-      (l) => l.model_id === row.model_id && l.endpoint_id === row.endpoint_id,
-    );
-    if (listing) Object.assign(listing, row);
+  for (const { model_id, ...prices } of rows) {
+    const model = state.models.find((m) => m.id === model_id);
+    if (model) Object.assign(model, prices);
   }
 }
 
@@ -245,8 +221,6 @@ export function read(path: string, params: URLSearchParams): unknown {
     case "me/usage":
     case "admin/usage":
       return usage(params);
-    case "admin/prices":
-      return state.prices;
     case "admin/audit":
       return auditPage(params);
     case "admin/access-review":
@@ -274,7 +248,7 @@ export function change(method: string, path: string, body: Body): unknown {
   if (path === "admin/prices") {
     savePrices(body as unknown as PriceUpdate[]);
     derive();
-    return state.prices;
+    return state.models;
   }
   const providerId = /\/tokens\/(\d+)/.exec(path)?.[1];
   if (providerId) return changeToken(method, Number(providerId));

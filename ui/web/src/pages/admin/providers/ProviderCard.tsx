@@ -24,7 +24,6 @@ import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { KINDS } from "./endpoint";
 import type { ModelTarget } from "./ModelDialog";
 import { UnpricedTag } from "./PriceInput";
-import { servedBy } from "./publish";
 
 /** Runs a discovery and says what came of it. */
 export function useDiscovery() {
@@ -132,7 +131,7 @@ export function ProviderCard({
       display_name,
       description,
       published: false,
-      endpoints: servedBy(endpoints),
+      endpoints,
     });
 
   return (
@@ -243,7 +242,7 @@ export function ProviderCard({
                       label="Delete"
                       name={`Delete endpoint ${endpoint.name}`}
                       title="Delete endpoint"
-                      description={`${endpoint.name} leaves every model it serves, with its prices for them.`}
+                      description={`${endpoint.name} leaves every model it serves.`}
                       action="Delete endpoint"
                       onConfirm={() => removeEndpoint.mutateAsync(endpoint.id)}
                     />
@@ -289,7 +288,7 @@ export function ProviderCard({
                       <Badge tone={model.published ? "success" : "neutral"}>
                         {model.published ? "published" : "not published"}
                       </Badge>
-                      {model.endpoints.some((e) => e.unpriced) && <UnpricedTag />}
+                      {model.unpriced && <UnpricedTag />}
                     </div>
                   </TableCell>
                   <TableCell>

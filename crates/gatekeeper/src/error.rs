@@ -79,8 +79,8 @@ pub enum ApiError {
     PricesMissing,
     #[error("Only ssh-mldsa87-p384 keys are supported.")]
     UnsupportedKeyType,
-    #[error("The prices of model {model_id} at endpoint {endpoint_id} are not valid.")]
-    InvalidPrice { model_id: i64, endpoint_id: i64 },
+    #[error("The prices of model {model_id} are not valid.")]
+    InvalidPrice { model_id: i64 },
     /// The source is logged, never shown.
     #[error("Internal error.")]
     Internal(#[source] anyhow::Error),
@@ -145,8 +145,6 @@ struct OpenAiError<'a> {
     block_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    endpoint_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -232,13 +230,10 @@ impl ApiError {
         let message = &self.to_string();
         let mut response = match dialect {
             Dialect::OpenAi => {
-                let (block_id, model_id, endpoint_id) = match *self {
-                    Self::InvalidPolicy(GraphError { block, .. }) => (block, None, None),
-                    Self::InvalidPrice {
-                        model_id,
-                        endpoint_id,
-                    } => (None, Some(model_id), Some(endpoint_id)),
-                    _ => (None, None, None),
+                let (block_id, model_id) = match *self {
+                    Self::InvalidPolicy(GraphError { block, .. }) => (block, None),
+                    Self::InvalidPrice { model_id } => (None, Some(model_id)),
+                    _ => (None, None),
                 };
                 let error = OpenAiError {
                     message,
@@ -247,7 +242,6 @@ impl ApiError {
                     code,
                     block_id,
                     model_id,
-                    endpoint_id,
                 };
                 (status, Json(OpenAiBody { error })).into_response()
             }
@@ -350,10 +344,7 @@ mod tests {
         })
     }
 
-    const BAD_PRICE: ApiError = ApiError::InvalidPrice {
-        model_id: 3,
-        endpoint_id: 4,
-    };
+    const BAD_PRICE: ApiError = ApiError::InvalidPrice { model_id: 3 };
 
     #[tokio::test]
     async fn proxy_errors_have_their_status_code_types_and_wait() {
@@ -544,7 +535,7 @@ mod tests {
             (
                 &BAD_PRICE,
                 Dialect::OpenAi,
-                r#"{"error":{"message":"The prices of model 3 at endpoint 4 are not valid.","type":"invalid_request_error","param":null,"code":"invalid_price","model_id":3,"endpoint_id":4}}"#,
+                r#"{"error":{"message":"The prices of model 3 are not valid.","type":"invalid_request_error","param":null,"code":"invalid_price","model_id":3}}"#,
             ),
             (
                 &ApiError::ServiceAdminRequired,

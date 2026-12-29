@@ -1,4 +1,4 @@
-import type { Group, Model, PriceListing, ProviderToken, User } from "@gatekeeper/shared/api";
+import type { Group, Model, ProviderToken, User } from "@gatekeeper/shared/api";
 import { expect, test } from "vitest";
 
 import { respond } from "./fixtures";
@@ -11,24 +11,16 @@ const send = async <T>(method: string, path: string, body?: unknown): Promise<T>
 test("prices and `unpriced` follow the models", async () => {
   const input = { public_name: "m", display_name: "", description: "", published: false };
   const endpoints = [{ endpoint_id: 1, upstream_name: "gpt-5" }];
-  const priceOf = async (model: Model) =>
-    (await send<PriceListing[]>("GET", "admin/prices")).find((row) => row.model_id === model.id);
 
   const edited = await send<Model>("PUT", "admin/models/1", { ...input, endpoints });
-  expect(edited.endpoints[0]?.unpriced).toBe(false);
-  expect(await priceOf(edited)).toMatchObject({ public_name: "m", price_in: 1_250_000 });
+  expect(edited).toMatchObject({ public_name: "m", price_in: 1_250_000, unpriced: false });
 
   const created = await send<Model>("POST", "admin/models", { ...input, provider_id: 1, endpoints });
-  expect(created.endpoints[0]?.unpriced).toBe(true);
-  expect(await priceOf(created)).toMatchObject({ price_in: null, unpriced: true });
+  expect(created).toMatchObject({ price_in: null, unpriced: true });
 
   const prices = { price_in: 1, price_cache_read: null, price_cache_write: null, price_out: 0 };
-  await send("PUT", "admin/prices", [{ model_id: created.id, endpoint_id: 1, ...prices }]);
-  const models = await send<Model[]>("GET", "admin/models");
-  expect(models.find((m) => m.id === created.id)?.endpoints[0]?.unpriced).toBe(false);
-
-  await send("DELETE", `admin/models/${created.id}`);
-  expect(await priceOf(created)).toBeUndefined();
+  const saved = await send<Model[]>("PUT", "admin/prices", [{ model_id: created.id, ...prices }]);
+  expect(saved.find((m) => m.id === created.id)).toMatchObject({ ...prices, unpriced: false });
 });
 
 test("membership is the same seen from users and from groups", async () => {

@@ -14,6 +14,7 @@ use crate::{
     audit::Actor,
     catalog::{self, Catalog, Route},
     error::ApiError,
+    prices::Prices,
 };
 
 #[derive(Serialize)]
@@ -24,6 +25,10 @@ pub struct Model {
     pub display_name: String,
     pub description: String,
     pub published: bool,
+    #[serde(flatten)]
+    pub prices: Prices,
+    /// Whether its reported cost is too low.
+    pub unpriced: bool,
     /// By endpoint id.
     pub endpoints: Vec<ModelEndpoint>,
 }
@@ -33,8 +38,6 @@ pub struct Model {
 pub struct ModelEndpoint {
     pub endpoint_id: i64,
     pub upstream_name: String,
-    /// Whether its reported cost is too low.
-    pub unpriced: bool,
 }
 
 /// Everything about a model that can change, except its prices.
@@ -59,6 +62,7 @@ impl Model {
 
     fn from_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Self> {
         let id = row.get(0)?;
+        let prices = prices::from_row(row, 6)?;
         Ok(Self {
             id,
             provider_id: row.get(1)?,
@@ -66,17 +70,17 @@ impl Model {
             display_name: row.get(3)?,
             description: row.get(4)?,
             published: row.get(5)?,
+            prices,
+            unpriced: prices.unpriced(),
             endpoints: conn
-                .prepare_cached(&format!(
-                    "SELECT endpoint_id, upstream_name, {} FROM model_endpoint \
+                .prepare_cached(
+                    "SELECT endpoint_id, upstream_name FROM model_endpoint \
                      WHERE model_id = ?1 ORDER BY endpoint_id",
-                    prices::COLUMNS
-                ))?
+                )?
                 .query_map([id], |row| {
                     Ok(ModelEndpoint {
                         endpoint_id: row.get(0)?,
                         upstream_name: row.get(1)?,
-                        unpriced: prices::from_row(row, 2)?.unpriced(),
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?,
@@ -86,15 +90,20 @@ impl Model {
 
 /// Every model, oldest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Model>> {
-    conn.prepare_cached(&format!("SELECT {} FROM model ORDER BY id", Model::COLUMNS))?
-        .query_map([], |row| Model::from_row(conn, row))?
-        .collect()
+    conn.prepare_cached(&format!(
+        "SELECT {}, {} FROM model ORDER BY id",
+        Model::COLUMNS,
+        prices::COLUMNS
+    ))?
+    .query_map([], |row| Model::from_row(conn, row))?
+    .collect()
 }
 
 pub fn get(conn: &Connection, id: i64) -> Result<Model, ApiError> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM model WHERE id = ?1",
-        Model::COLUMNS
+        "SELECT {}, {} FROM model WHERE id = ?1",
+        Model::COLUMNS,
+        prices::COLUMNS
     ))?
     .query_row([id], |row| Model::from_row(conn, row))
     .optional()?
@@ -114,15 +123,16 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
         .into_iter()
         .map(|endpoint| (endpoint.id, Arc::new(endpoint)))
         .collect();
-    let mut routes = conn.prepare_cached(&format!(
-        "SELECT endpoint_id, upstream_name, {} FROM model_endpoint \
+    let mut routes = conn.prepare_cached(
+        "SELECT endpoint_id, upstream_name FROM model_endpoint \
          WHERE model_id = ?1 ORDER BY endpoint_id",
-        prices::COLUMNS
-    ))?;
-    conn.prepare_cached(
+    )?;
+    conn.prepare_cached(&format!(
         "SELECT model.id, provider_id, public_name, display_name, description, provider.name, \
-         per_user_token FROM model JOIN provider ON provider.id = provider_id WHERE published",
-    )?
+         per_user_token, {} \
+         FROM model JOIN provider ON provider.id = provider_id WHERE published",
+        prices::COLUMNS
+    ))?
     .query_map([], |row| {
         let id = row.get(0)?;
         let routes = routes.query_map([id], |row| {
@@ -131,7 +141,6 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
                 // A foreign key and one read transaction: it is there.
                 endpoint: Arc::clone(endpoint.ok_or(rusqlite::Error::QueryReturnedNoRows)?),
                 upstream_name: row.get(1)?,
-                prices: prices::from_row(row, 2)?,
             })
         })?;
         Ok(catalog::Model {
@@ -142,6 +151,7 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
             description: row.get(4)?,
             provider: row.get(5)?,
             per_user_token: row.get(6)?,
+            prices: prices::from_row(row, 7)?,
             routes: routes.collect::<rusqlite::Result<_>>()?,
         })
     })?
@@ -183,7 +193,6 @@ pub fn create(
     Ok(id)
 }
 
-/// Endpoints that stay keep their prices.
 pub fn update(
     transaction: &Transaction<'_>,
     now: Timestamp,
@@ -306,7 +315,7 @@ mod tests {
     use crate::prices::Prices;
 
     #[tokio::test]
-    async fn an_edit_keeps_the_prices_of_endpoints_that_stay() {
+    async fn an_edit_keeps_the_prices_of_the_model() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
         let local = add_provider(&db, "local").await;
@@ -323,12 +332,11 @@ mod tests {
         };
         let entries = audit(&db).await.len();
         write(&db, move |t| {
-            let rows = [a, b].map(|endpoint_id| PriceRow {
+            let row = PriceRow {
                 model_id: qwen,
-                endpoint_id,
                 prices: priced,
-            });
-            prices::put(t, NOW, ADMIN, &rows)
+            };
+            prices::put(t, NOW, ADMIN, &[row])
         })
         .await
         .expect("valid prices");
@@ -342,17 +350,17 @@ mod tests {
         let endpoints: Vec<_> = stored
             .endpoints
             .iter()
-            .map(|to| (to.endpoint_id, to.upstream_name.as_str(), to.unpriced))
+            .map(|to| (to.endpoint_id, to.upstream_name.as_str()))
             .collect();
-        assert_eq!(endpoints, [(a, "Qwen/Qwen3", false), (c, "qwen3", true)]);
-        let prices = db.read(prices::list).await.expect("a valid query");
-        assert!(prices[0].prices == priced, "{:?}", prices[0].prices);
+        assert_eq!(endpoints, [(a, "Qwen/Qwen3"), (c, "qwen3")]);
+        assert!(stored.prices == priced, "{:?}", stored.prices);
+        assert!(!stored.unpriced);
 
         write(&db, move |t| delete(t, NOW, ADMIN, qwen))
             .await
             .expect("exists");
         assert_eq!(
-            audit(&db).await[entries + 2..],
+            audit(&db).await[entries + 1..],
             [
                 r#"info admin.changed root qwen {"new":{"description":"About qwen3.","display_name":"qwen3 (shown)","endpoints":[{"endpoint":"a","upstream_name":"Qwen/Qwen3"},{"endpoint":"c","upstream_name":"qwen3"}],"public_name":"qwen3"},"object":"model","old":{"description":"About qwen.","display_name":"qwen (shown)","endpoints":[{"endpoint":"a","upstream_name":"qwen"},{"endpoint":"b","upstream_name":"qwen"}],"public_name":"qwen"}}"#,
                 r#"info admin.changed root qwen3 {"new":null,"object":"model","old":{"description":"About qwen3.","display_name":"qwen3 (shown)","endpoints":[{"endpoint":"a","upstream_name":"Qwen/Qwen3"},{"endpoint":"c","upstream_name":"qwen3"}],"public_name":"qwen3","published":true}}"#,
