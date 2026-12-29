@@ -7,7 +7,9 @@ once, in `[workspace.package]` of the root `Cargo.toml`; `scripts/release.sh` ch
 
 You need push access and [git-cliff](https://git-cliff.org) (`cargo install --locked git-cliff`).
 
-1. Check out `main`, clean and equal to `origin/main`, with CI green on GitHub.
+1. Check out `main`, clean and equal to `origin/main`, with CI green on GitHub. If dependencies
+   changed since the last release, first regenerate `THIRD-PARTY-LICENSES.md` (its command is in
+   `AGENTS.md`) and merge it: the release only checks that the file exists.
 2. Run `scripts/release.sh` (on Windows in Git Bash). It derives the version from the commits since
    the last release: `fix:` makes a patch version, `feat:` a minor one, a breaking change (`!`) a
    minor one before 1.0 and a major one after. `scripts/release.sh 0.2.0-rc.1` sets the version

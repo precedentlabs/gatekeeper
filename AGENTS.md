@@ -14,6 +14,10 @@ resolved details of the design.
 
 ## Commands
 
+To build you need Rust (stable, at least the `rust-version` of `Cargo.toml`), Node 26 and a C
+compiler; on Linux the desktop app also needs `pkg-config` and the libraries that
+`.github/ubuntu-container.sh` installs (WebKitGTK 4.1, Ayatana AppIndicator, librsvg, D-Bus).
+
 | Task | Command |
 |---|---|
 | Format | `cargo +nightly fmt --all` |
@@ -26,9 +30,11 @@ resolved details of the design.
 | Browser for the end-to-end tests (once, and after a Playwright update) | `npm exec --prefix ui -- playwright install chromium` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
 | Server with a made-up company's data, on ports 8080 and 8081 | `cargo run -p gatekeeper --example demo` |
-| Desktop app, release build | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
+| README screenshots, from that server (after a visible UI change) | `npm run screenshots --workspace @gatekeeper/e2e --prefix ui` |
+| Desktop app, release build (after `npm ci --ignore-scripts --prefix ui`) | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |
 | Licences, bans, sources (gate) | `cargo deny check licenses bans sources` |
+| Third-party licences (after a dependency change) | `node scripts/third-party-licenses.mjs` (needs `cargo install --locked cargo-about --features cli` and the UI install) |
 | Duplicate check (gate) | `precedent index && precedent report` (must report nothing) |
 | Release (maintainer) | `scripts/release.sh [VERSION]`, then the push it prints: see `docs/releasing.md` |
 

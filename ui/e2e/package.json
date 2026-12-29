@@ -6,6 +6,8 @@
   "scripts": {
     "pree2e": "npm run build --prefix ../web && cargo build -p gatekeeper --bin gatekeeper --example demo",
     "e2e": "playwright test",
+    "prescreenshots": "npm run pree2e",
+    "screenshots": "playwright test -c screenshots.config.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
