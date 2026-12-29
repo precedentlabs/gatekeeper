@@ -26,8 +26,9 @@ the changes since the last release stand under `[Unreleased]` (rules in `AGENTS.
 
 If a job fails for a reason that passes (a download, a runner, Apple's notary service), choose
 "Re-run failed jobs". If the tagged commit itself is wrong, fix it on `main` and release the next
-version: tags `v*` cannot be moved or deleted. The script refuses an empty `[Unreleased]`, so say
-there what the new version corrects.
+version: tags `v*` cannot be moved or deleted. Before that, move the entries of the
+version that was not published back under `[Unreleased]`, remove its heading and add what the new
+version corrects. After a failed pre-release the entries are still there.
 
 **Trial run:** `gh workflow run release.yml` (or "Run workflow" on the Actions page) builds every
 file and publishes nothing. The files are artifacts of the run. A release, unlike a trial run, needs
