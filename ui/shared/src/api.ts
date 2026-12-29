@@ -152,9 +152,21 @@ export type EndpointCreate = EndpointUpdate & Pick<Endpoint, "provider_id">;
 export type EndpointTest = { reachable: boolean; status: number | null; duration_ms: number };
 
 /** `waiting` counts requests queued because every usable endpoint is full. */
-export type Provider = { id: number; name: string; waiting: number; endpoints: Endpoint[] };
+export type Provider = {
+  id: number;
+  name: string;
+  /** Requests carry each user's own token instead of the endpoints' API keys. */
+  per_user_token: boolean;
+  /** `null` until the switch is first turned on; never changes after that. */
+  tokens_on_new_host: OnNewHost | null;
+  waiting: number;
+  endpoints: Endpoint[];
+};
 
-export type ProviderInput = Pick<Provider, "name">;
+/** What an endpoint saved at a new scheme, host or port does to the stored user tokens. */
+export type OnNewHost = "delete" | "keep";
+
+export type ProviderInput = Pick<Provider, "name" | "per_user_token" | "tokens_on_new_host">;
 
 // Models: /admin/models. Prices are written only through /admin/prices.
 

@@ -268,6 +268,8 @@ export const golden = {
     {
       id: 1,
       name: "openai",
+      per_user_token: true,
+      tokens_on_new_host: "delete",
       waiting: 0,
       endpoints: [
         {
@@ -295,6 +297,8 @@ export const golden = {
     {
       id: 2,
       name: "anthropic",
+      per_user_token: false,
+      tokens_on_new_host: null,
       waiting: 0,
       endpoints: [
         {
@@ -322,6 +326,8 @@ export const golden = {
     {
       id: 3,
       name: "local",
+      per_user_token: false,
+      tokens_on_new_host: null,
       waiting: 3,
       endpoints: [
         {

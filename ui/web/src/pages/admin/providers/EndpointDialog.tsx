@@ -1,4 +1,4 @@
-import type { AuthStyle, Endpoint, Kind, Provider } from "@gatekeeper/shared/api";
+import type { AuthStyle, Endpoint, Kind, OnNewHost, Provider } from "@gatekeeper/shared/api";
 import { Checkbox } from "@gatekeeper/shared/components/checkbox";
 import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
@@ -20,11 +20,18 @@ import {
   KINDS,
   changesOrigin,
   formOf,
+  isNewHost,
   newForm,
   toUpdate,
   withKey,
   withKind,
 } from "./endpoint";
+
+const NEW_HOST: Record<OnNewHost, (provider: string) => string> = {
+  delete: (provider) =>
+    `This is a new host. All stored user tokens of ${provider}, if any, are deleted when you save.`,
+  keep: (provider) => `This is a new host. Stored user tokens of ${provider} will be sent to it.`,
+};
 
 type EndpointDialogProps = {
   provider: Provider;
@@ -44,6 +51,8 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
   );
   const stored = endpoint?.has_api_key ?? false;
   const moved = !!endpoint?.has_api_key && changesOrigin(endpoint.base_url, form.base_url);
+  // The stored choice counts, not the switch: tokens stay stored while it is off.
+  const onNewHost = isNewHost(provider, form.base_url) && provider.tokens_on_new_host;
 
   const text = (field: "name" | "base_url" | "priority" | "weight" | "max_running") => ({
     value: form[field],
@@ -88,7 +97,18 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
         </Field>
         <Field label="Name">{(control) => <Input {...control} required {...text("name")} />}</Field>
       </div>
-      <Field label="Base URL" help="Including /v1. Plain http is allowed for local servers.">
+      <Field
+        label="Base URL"
+        help={
+          onNewHost ? (
+            <span role="alert" className="text-warning">
+              {NEW_HOST[onNewHost](provider.name)}
+            </span>
+          ) : (
+            "Including /v1. Plain http is allowed for local servers."
+          )
+        }
+      >
         {(control) => (
           <Input
             {...control}
@@ -106,9 +126,11 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
           help={
             moved
               ? "The stored key was entered for another scheme, host or port. Enter it again or remove it."
-              : stored
-                ? "A key is stored. Leave empty to keep it."
-                : "Stored encrypted and never shown."
+              : provider.per_user_token
+                ? "Only for discovering models and for Test. Requests carry each user's own token."
+                : stored
+                  ? "A key is stored. Leave empty to keep it."
+                  : "Stored encrypted and never shown."
           }
         >
           {(control) => (
@@ -124,7 +146,14 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
             />
           )}
         </Field>
-        <Field label="Authentication">
+        <Field
+          label="Authentication"
+          help={
+            provider.per_user_token && form.auth_style === "none"
+              ? "Without authentication no user token is sent."
+              : undefined
+          }
+        >
           {(control) => (
             <Select
               value={form.auth_style}

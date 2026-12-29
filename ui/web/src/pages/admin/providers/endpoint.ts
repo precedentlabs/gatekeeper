@@ -1,5 +1,12 @@
 /** The endpoint form as typed, and the kind table of docs/design.md step 3 that fills it. */
-import type { Api, AuthStyle, Endpoint, EndpointUpdate, Kind } from "@gatekeeper/shared/api";
+import type {
+  Api,
+  AuthStyle,
+  Endpoint,
+  EndpointUpdate,
+  Kind,
+  Provider,
+} from "@gatekeeper/shared/api";
 
 export const APIS: Api[] = ["chat", "completions", "responses", "messages", "embeddings", "rerank"];
 
@@ -122,6 +129,14 @@ export function withKind(form: EndpointForm, kind: Kind, stored: boolean): Endpo
  */
 export function changesOrigin(saved: string, typed: string): boolean {
   return URL.canParse(typed) && new URL(typed).origin !== new URL(saved).origin;
+}
+
+/**
+ * Whether `typed` is a URL at a scheme, host and port that no endpoint of the provider has. Saving
+ * an endpoint there affects the stored user tokens (docs/design.md step 2).
+ */
+export function isNewHost({ endpoints }: Provider, typed: string): boolean {
+  return URL.canParse(typed) && endpoints.every((e) => changesOrigin(e.base_url, typed));
 }
 
 /** What is sent; `api_key` is left out to keep the stored key and `null` to remove it. */

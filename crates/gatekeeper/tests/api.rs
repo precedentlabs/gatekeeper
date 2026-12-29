@@ -18,7 +18,7 @@ use gatekeeper::{
 use gk_client::tunnel::TunnelState;
 use gk_policy::Qos;
 use gk_proto::{crypto, invite::Invite};
-use harness::{Server, detail, new_key, until, upstream::Upstream};
+use harness::{Server, detail, gateway::set_token, new_key, until, upstream::Upstream};
 use http::Method;
 use jiff::{SignedDuration, Timestamp};
 use russh::keys::{Algorithm, PrivateKey};
@@ -888,7 +888,11 @@ async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_ha
                  'user', 1, '{', 0, 0)",
     )
     .await;
-    let change = ("POST", "admin/providers", r#"{"name":"p"}"#);
+    let change = (
+        "POST",
+        "admin/providers",
+        r#"{"name":"p","per_user_token":false,"tokens_on_new_host":null}"#,
+    );
     let is_done = "SELECT EXISTS (SELECT 1 FROM provider)";
     change_and_leave(&server, &admin, change, is_done).await;
     until("a line in the log", async || {
@@ -1118,12 +1122,17 @@ async fn providers_endpoints_and_models_are_managed_without_showing_a_key() {
     let server = Server::start().await;
     let admin = server.connect("alice", true).await;
     let upstream = Upstream::start().await;
-    let provider = post(&admin, "admin/providers", &json!({"name": "p"})).await;
+    let mut named = json!({"name": "p", "per_user_token": false, "tokens_on_new_host": null});
+    let provider = post(&admin, "admin/providers", &named).await;
     assert_eq!(
         provider,
-        json!({"id": 1, "name": "p", "waiting": 0, "endpoints": []})
+        json!({
+            "id": 1, "name": "p", "per_user_token": false, "tokens_on_new_host": null,
+            "waiting": 0, "endpoints": [],
+        })
     );
-    let renamed = put(&admin, "admin/providers/1", &json!({"name": "pool"})).await;
+    named["name"] = "pool".into();
+    let renamed = put(&admin, "admin/providers/1", &named).await;
     assert_eq!(renamed["name"], "pool");
 
     let base_url = format!("http://{}/v1", upstream.address);
@@ -1193,6 +1202,50 @@ async fn providers_endpoints_and_models_are_managed_without_showing_a_key() {
     delete(&admin, "admin/endpoints/1").await;
     delete(&admin, "admin/providers/1").await;
     assert_eq!(get(&admin, "admin/providers").await, json!([]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_token_options_are_stored_with_the_name_or_not_at_all() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let body = |name: &str, on: bool, choice: Option<&str>| json!({"name": name, "per_user_token": on, "tokens_on_new_host": choice});
+    let options = |of: &Value| json!([of["name"], of["per_user_token"], of["tokens_on_new_host"]]);
+
+    let new = body("p", true, Some("keep"));
+    let created = post(&admin, "admin/providers", &new).await;
+    assert_eq!(options(&created), json!(["p", true, "keep"]));
+    post(&admin, "admin/providers", &body("plain", false, None)).await;
+    let renamed = body("pool", true, Some("keep"));
+    let renamed = put(&admin, "admin/providers/1", &renamed).await;
+    assert_eq!(options(&renamed), json!(["pool", true, "keep"]));
+    let off = body("pool", false, Some("keep"));
+    let off = put(&admin, "admin/providers/1", &off).await;
+    assert_eq!(options(&off), json!(["pool", false, "keep"]));
+
+    let stored = get(&admin, "admin/providers").await;
+    let (chosen, unchosen) = ("admin/providers/1", "admin/providers/2");
+    let mut wrong = vec![
+        (Method::PUT, chosen, body("x", true, Some("delete"))),
+        (Method::PUT, chosen, body("x", false, None)),
+        (Method::PUT, unchosen, body("x", true, None)),
+        (Method::PUT, unchosen, body("x", false, Some("delete"))),
+        (Method::POST, "admin/providers", body("x", true, None)),
+    ];
+    // Each would be accepted if the missing field had a default.
+    for field in ["name", "per_user_token", "tokens_on_new_host"] {
+        for (method, path) in [(Method::PUT, unchosen), (Method::POST, "admin/providers")] {
+            let mut incomplete = body("x", false, None);
+            incomplete.as_object_mut().expect("fields").remove(field);
+            wrong.push((method, path, incomplete));
+        }
+    }
+    for (method, path, body) in wrong {
+        let what = format!("{method} {path} {body}");
+        let answer = refused(&admin, method, path, &body.to_string()).await;
+        assert_eq!(answer, (400, "invalid_request".to_owned()), "{what}");
+        assert_eq!(get(&admin, "admin/providers").await, stored, "{what}");
+    }
     server.stop().await;
 }
 
@@ -1367,6 +1420,8 @@ async fn a_policy_is_saved_over_the_version_that_was_edited() {
         ],
         "edges": [link(1, 2), link(2, 3)],
     });
+    // The provider of this model requires user tokens.
+    set_token(&server, 1, 1, "sk-alice").await;
     let created = post(&admin, "admin/policies", &new).await;
     // In force for the next request.
     assert_eq!(get(&admin, "me/models").await[0]["public_name"], "gpt-5");

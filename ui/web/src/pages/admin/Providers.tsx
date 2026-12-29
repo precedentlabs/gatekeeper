@@ -1,8 +1,16 @@
-import type { Endpoint, Model, PriceListing, Provider } from "@gatekeeper/shared/api";
+import type { Endpoint, Model, OnNewHost, PriceListing, Provider } from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
 import { Page } from "@gatekeeper/shared/components/page";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@gatekeeper/shared/components/select";
+import { Switch } from "@gatekeeper/shared/components/switch";
 import { useState } from "react";
 
 import { Loaded } from "../../api/Loaded";
@@ -27,14 +35,20 @@ function ProviderDialog({
   const create = useCreateProvider();
   const update = useUpdateProvider();
   const [name, setName] = useState(provider?.name ?? "");
+  const [perUser, setPerUser] = useState(provider?.per_user_token ?? false);
+  const fixed = provider?.tokens_on_new_host ?? null;
+  const [choice, setChoice] = useState<OnNewHost>(fixed ?? "delete");
+  const choosing = perUser || fixed !== null;
   return (
     <FormDialog
-      title={provider ? "Rename provider" : "New provider"}
+      title={provider ? "Edit provider" : "New provider"}
       action={provider ? "Save" : "Create and add an endpoint"}
       onClose={onClose}
       onSubmit={async () => {
-        if (provider) await update.mutateAsync({ id: provider.id, name });
-        else onCreated(await create.mutateAsync({ name }));
+        const tokens_on_new_host = choosing ? choice : null;
+        const body = { name, per_user_token: perUser, tokens_on_new_host };
+        if (provider) await update.mutateAsync({ ...body, id: provider.id });
+        else onCreated(await create.mutateAsync(body));
       }}
     >
       <Field label="Name" help="Models of a provider are served by any of its endpoints.">
@@ -48,6 +62,34 @@ function ProviderDialog({
           />
         )}
       </Field>
+      <Field
+        label="Per-user token required"
+        help="Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models."
+      >
+        {(control) => <Switch {...control} checked={perUser} onCheckedChange={setPerUser} />}
+      </Field>
+      {choosing && (
+        <Field
+          label="When an endpoint moves to a new host"
+          help={fixed ? "Fixed since the switch was first turned on." : "Cannot be changed later."}
+        >
+          {(control) => (
+            <Select
+              value={choice}
+              disabled={fixed !== null}
+              onValueChange={(value) => setChoice(value as OnNewHost)}
+            >
+              <SelectTrigger {...control} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="delete">Delete all user tokens</SelectItem>
+                <SelectItem value="keep">Keep the user tokens and send them there</SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+        </Field>
+      )}
     </FormDialog>
   );
 }
@@ -62,11 +104,11 @@ type ProviderListProps = {
 function ProviderList({ providers, models, prices, onRefresh }: ProviderListProps) {
   const discovery = useDiscovery();
   /** `null` creates. */
-  const [naming, setNaming] = useState<Provider | null>();
+  const [editing, setEditing] = useState<Provider | null>();
   const [endpointOf, setEndpointOf] = useState<{ provider: Provider; endpoint?: Endpoint }>();
   const [modelOf, setModelOf] = useState<{ providerId: number; target: ModelTarget }>();
   // Looked up by id, so that the dialogs follow the refetched lists. A provider just created is not
-  // in them yet, and its endpoint dialog must open as the naming one closes, or the focus is lost.
+  // in them yet, and its endpoint dialog must open as the provider one closes, or the focus is lost.
   const endpointProvider =
     endpointOf && (providers.find((p) => p.id === endpointOf.provider.id) ?? endpointOf.provider);
   const modelProvider = providers.find((p) => p.id === modelOf?.providerId);
@@ -77,7 +119,7 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
       actions={
         <>
           <Button onClick={onRefresh}>Refresh</Button>
-          <Button variant="primary" onClick={() => setNaming(null)}>
+          <Button variant="primary" onClick={() => setEditing(null)}>
             New provider
           </Button>
         </>
@@ -93,16 +135,16 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
           key={provider.id}
           provider={provider}
           models={models.filter((model) => model.provider_id === provider.id)}
-          onRename={() => setNaming(provider)}
+          onEdit={() => setEditing(provider)}
           onEndpoint={(endpoint) => setEndpointOf({ provider, endpoint })}
           onModel={(target) => setModelOf({ providerId: provider.id, target })}
         />
       ))}
-      {naming !== undefined && (
+      {editing !== undefined && (
         <ProviderDialog
-          provider={naming}
+          provider={editing}
           onCreated={(provider) => setEndpointOf({ provider })}
-          onClose={() => setNaming(undefined)}
+          onClose={() => setEditing(undefined)}
         />
       )}
       {endpointProvider && (

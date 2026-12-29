@@ -21,13 +21,15 @@ use crate::{
     proxy::balance::Balancer,
     seal::Cipher,
     state::AppState,
-    store::providers::{self, ApiKeyUpdate, EndpointUpdate},
+    store::providers::{self, ApiKeyUpdate, EndpointUpdate, OnNewHost, TokenOptions},
 };
 
 #[derive(Serialize)]
 struct Provider {
     id: i64,
     name: String,
+    per_user_token: bool,
+    tokens_on_new_host: Option<OnNewHost>,
     /// Requests that wait because every endpoint they could use is full.
     waiting: usize,
     endpoints: Vec<Endpoint>,
@@ -44,6 +46,9 @@ struct Endpoint {
 #[derive(Deserialize)]
 struct ProviderInput {
     name: String,
+    per_user_token: bool,
+    #[serde(deserialize_with = "Option::deserialize")] // a plain `Option` may be missing
+    tokens_on_new_host: Option<OnNewHost>,
 }
 
 /// Holds a secret, so it has no `Debug`.
@@ -133,6 +138,8 @@ impl Provider {
         Self {
             id: provider.id,
             name: provider.name,
+            per_user_token: provider.per_user_token,
+            tokens_on_new_host: provider.tokens_on_new_host,
             waiting: balancer.waiting(provider.id),
             endpoints: endpoints
                 .map(|endpoint| Endpoint::new(endpoint, balancer))
@@ -158,32 +165,42 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Provider>>,
     Ok(Json(shown.collect()))
 }
 
+/// Writes the name with `write_name` and then the token options, in one transaction.
 async fn save(
     commit: Commit,
-    write: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<i64, ApiError> + Send + 'static,
+    input: ProviderInput,
+    write_name: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>, &str) -> Result<i64, ApiError>
+    + Send
+    + 'static,
 ) -> Result<Json<Provider>, ApiError> {
     let state = Arc::clone(&commit.state);
+    let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
+        let id = write_name(t, now, actor, &input.name)?;
+        let options = TokenOptions {
+            per_user_token: input.per_user_token,
+            tokens_on_new_host: input.tokens_on_new_host,
+        };
+        providers::set_token_options(t, now, actor, id, options)?;
+        Ok(id)
+    };
     let Json(provider) = commit.save(write, providers::get).await?;
     Ok(Json(Provider::new(provider, &state.balancer)))
 }
 
 async fn create(
     commit: Commit,
-    JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
+    JsonBody(input): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    save(commit, move |t, now, actor| {
-        providers::create(t, now, actor, &name)
-    })
-    .await
+    save(commit, input, providers::create).await
 }
 
 async fn update(
     commit: Commit,
     Ids(id): Ids<i64>,
-    JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
+    JsonBody(input): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    save(commit, move |t, now, actor| {
-        providers::update(t, now, actor, id, &name).map(|()| id)
+    save(commit, input, move |t, now, actor, name| {
+        providers::update(t, now, actor, id, name).map(|()| id)
     })
     .await
 }

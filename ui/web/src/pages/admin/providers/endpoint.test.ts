@@ -2,7 +2,15 @@ import type { Api, AuthStyle, Kind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import { expect, test } from "vitest";
 
-import { changesOrigin, formOf, newForm, toUpdate, withKey, withKind } from "./endpoint";
+import {
+  changesOrigin,
+  formOf,
+  isNewHost,
+  newForm,
+  toUpdate,
+  withKey,
+  withKind,
+} from "./endpoint";
 
 const all: Api[] = ["chat", "completions", "responses", "messages", "embeddings", "rerank"];
 
@@ -42,6 +50,25 @@ test.each<[string, boolean]>([
   ["", false],
 ])("%j is at another origin than the saved address: %s", (typed, expected) => {
   expect(changesOrigin("https://api.example.com/v1", typed)).toBe(expected);
+});
+
+// The endpoints of `local` are at 10.0.0.11:8000 and 10.0.0.12:8080.
+test.each<[string, boolean]>([
+  ["http://10.0.0.11:8000/v2", false],
+  ["http://10.0.0.12:8080/v1", false],
+  ["http://10.0.0.11:8080/v1", true],
+  ["https://10.0.0.11:8000/v1", true],
+  ["http://10.0.0.13:8000/v1", true],
+  ["http://", false],
+  ["", false],
+])("%j is a new host of the provider: %s", (typed, expected) => {
+  expect(isNewHost(golden.providers[2]!, typed)).toBe(expected);
+});
+
+test("every host is new to a provider without endpoints, but not an incomplete address", () => {
+  const emptied = { ...golden.providers[2]!, endpoints: [] };
+  expect(isNewHost(emptied, "http://10.0.0.11:8000/v1")).toBe(true);
+  expect(isNewHost(emptied, "http://")).toBe(false);
 });
 
 test("a change of kind keeps a typed address", () => {

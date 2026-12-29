@@ -62,7 +62,7 @@ type ProviderCardProps = {
   provider: Provider;
   /** This provider's models. */
   models: Model[];
-  onRename: () => void;
+  onEdit: () => void;
   onEndpoint: (endpoint?: Endpoint) => void;
   onModel: (target: ModelTarget) => void;
 };
@@ -70,7 +70,7 @@ type ProviderCardProps = {
 export function ProviderCard({
   provider,
   models,
-  onRename,
+  onEdit,
   onEndpoint,
   onModel,
 }: ProviderCardProps) {
@@ -110,18 +110,21 @@ export function ProviderCard({
       <CardHeader
         title={provider.name}
         qualifier={
-          provider.waiting > 0 && (
-            <Badge look="tag" tone="warning" title="Requests waiting for a free endpoint">
-              {provider.waiting} waiting
-            </Badge>
-          )
+          <span className="inline-flex gap-1.5">
+            {provider.per_user_token && <Badge tone="accent">per-user tokens</Badge>}
+            {provider.waiting > 0 && (
+              <Badge look="tag" tone="warning" title="Requests waiting for a free endpoint">
+                {provider.waiting} waiting
+              </Badge>
+            )}
+          </span>
         }
       >
         <Button size="small" onClick={() => onEndpoint()}>
           Add endpoint
         </Button>
-        <Button size="small" aria-label={`Rename ${provider.name}`} onClick={onRename}>
-          Rename
+        <Button size="small" aria-label={`Edit provider ${provider.name}`} onClick={onEdit}>
+          Edit
         </Button>
         <ConfirmButton
           label="Delete"

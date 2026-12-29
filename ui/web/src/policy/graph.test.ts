@@ -5,7 +5,14 @@ import { expect, test } from "vitest";
 import { toCatalog } from "./catalog";
 import { type Graph, addError, autoLink, grantsNothing, linkError } from "./graph";
 
-const provider = (id: number): Provider => ({ id, name: `p${id}`, waiting: 0, endpoints: [] });
+const provider = (id: number): Provider => ({
+  id,
+  name: `p${id}`,
+  per_user_token: false,
+  tokens_on_new_host: null,
+  waiting: 0,
+  endpoints: [],
+});
 const model = (id: number, provider_id: number, published = true): Model => ({
   id,
   provider_id,
