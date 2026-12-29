@@ -3,6 +3,7 @@
 //! A function that changes something takes the acting [`Actor`] and appends its audit entry itself.
 //! After an error the caller must roll the transaction back, as `Db::write` does.
 
+pub mod audit;
 mod column;
 pub mod groups;
 pub mod invites;
@@ -20,7 +21,7 @@ use rusqlite::Transaction;
 use serde_json::{Map, Value};
 
 use crate::{
-    audit::{self, Actor, Event, Kind, Severity},
+    audit::{Actor, Event, Kind, Severity, append},
     error::ApiError,
 };
 
@@ -28,8 +29,8 @@ use crate::{
 struct Change<'a> {
     severity: Severity,
     object: &'static str,
-    /// Name of the changed object.
-    target: &'a str,
+    /// Name of the changed object, if it has one.
+    target: Option<&'a str>,
     /// The fields before; `null` when it was created.
     old: Value,
     /// The fields after; `null` when it was deleted.
@@ -45,7 +46,7 @@ impl<'a> Change<'a> {
         Self {
             severity: Severity::Info,
             object,
-            target,
+            target: Some(target),
             old,
             new,
         }
@@ -78,14 +79,14 @@ impl<'a> Change<'a> {
             kind: Kind::AdminChanged,
             severity: self.severity,
             actor,
-            target: Some(self.target.into()),
+            target: self.target.map(Into::into),
             detail: Map::from_iter([
                 ("object".to_owned(), self.object.into()),
                 ("old".to_owned(), self.old),
                 ("new".to_owned(), self.new),
             ]),
         };
-        audit::append(transaction, now, &event)?;
+        append(transaction, now, &event)?;
         Ok(())
     }
 }
@@ -141,7 +142,7 @@ pub mod testing {
     use uuid::Uuid;
 
     use super::{
-        Actor, ApiError, Timestamp, Transaction,
+        Actor, ApiError, Event, Map, Severity, Timestamp, Transaction, append,
         invites::{self, Created, NewInvite},
         keys::{self, NewKey},
         models::{self, ModelUpdate, ServedBy},
@@ -315,6 +316,61 @@ pub mod testing {
             policies::get(t, id)
         })
         .await
+    }
+
+    /// An audit entry per time, in milliseconds.
+    pub async fn add_entries(
+        db: &Db,
+        times: impl IntoIterator<Item = i64, IntoIter: Send> + Send + 'static,
+    ) {
+        write(db, move |t| {
+            for ts in times {
+                let event = Event {
+                    kind: super::Kind::LoginAccepted,
+                    severity: Severity::Info,
+                    actor: ADMIN,
+                    target: None,
+                    detail: Map::new(),
+                };
+                append(t, Timestamp::from_millisecond(ts).expect("valid"), &event)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("valid entries");
+    }
+
+    /// A request record per time, in milliseconds.
+    pub async fn add_requests(
+        db: &Db,
+        times: impl IntoIterator<Item = i64, IntoIter: Send> + Send + 'static,
+    ) {
+        write(db, move |t| {
+            for ts in times {
+                t.execute(
+                    "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
+                     provider_name, api, status, duration_ms, queued_ms, tok_in, tok_cache_read, \
+                     tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, user_agent, \
+                     bytes_in, bytes_out) VALUES (?1, 1, 'bob', 2, 3, 'gpt', 'openai', 'chat', 200, \
+                     5, 0, 10, 0, 0, 20, 30, 1, 7, '192.0.2.1', 'a\"b', 100, 200)",
+                    [ts],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("valid records");
+    }
+
+    /// The ids of an audited table, in order.
+    pub async fn ids(db: &Db, table: &str) -> Vec<i64> {
+        let query = format!("SELECT id FROM {table} ORDER BY id");
+        let ids = db.read(move |conn| {
+            conn.prepare(&query)?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        });
+        ids.await.expect("a valid query")
     }
 
     pub async fn write<T: Send + 'static>(

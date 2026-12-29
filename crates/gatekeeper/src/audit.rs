@@ -8,13 +8,14 @@ mod flood;
 
 use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
+use gk_proto::display;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::{Row, Transaction};
 use serde::{Serialize, Serializer, ser::Error as _};
 use serde_json::{Map, Value, value::RawValue};
 
-pub use self::chain::{Broken, verify};
+pub use self::chain::{Broken, Expired, remove_start, verify};
 use self::flood::{Flood, Source};
 use crate::db::Db;
 
@@ -260,22 +261,13 @@ impl Audit {
     }
 }
 
-/// Control characters and those that reorder or break a displayed line.
-pub fn is_unsafe_to_display(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        )
-}
-
 /// Cuts to [`MAX_TEXT`] characters and escapes those that are unsafe to display. Apply once: the
 /// escaped text may be longer.
 fn clean(text: &str) -> String {
     let text = cut(text);
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {
-        if is_unsafe_to_display(c) {
+        if display::is_unsafe(c) {
             clean.extend(c.escape_default());
         } else {
             clean.push(c);
@@ -301,11 +293,21 @@ fn clean_value(value: &Value) -> Value {
     }
 }
 
+/// `value` as JSON, for a column or a hash.
+pub fn to_json(value: &impl Serialize) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
 fn as_json<S: Serializer>(detail: &str, serializer: S) -> Result<S::Ok, S::Error> {
     let raw: &RawValue = serde_json::from_str(detail).map_err(S::Error::custom)?;
     // `RawValue` drops white space around the value, which the hash would then not cover.
     if raw.get().len() != detail.len() {
         return Err(S::Error::custom("white space around the JSON"));
+    }
+    // It could end the line of an export and start a forged one. `Record::new` escapes them.
+    if detail.contains(char::is_control) {
+        return Err(S::Error::custom("a control character in the JSON"));
     }
     raw.serialize(serializer)
 }
@@ -431,46 +433,70 @@ mod tests {
         let swap = "UPDATE audit_event SET id = -3 WHERE id = 3;
                     UPDATE audit_event SET id = 3 WHERE id = 5;
                     UPDATE audit_event SET id = 5 WHERE id = -3";
+        let moved_anchor =
+            "UPDATE audit_anchor SET (id, hash) = (SELECT id, hash FROM audit_event WHERE id = 2);
+             DELETE FROM audit_event WHERE id <= 2";
         for (case, tampering, expected) in [
             ("untouched", "", Ok(6)),
-            ("edited text", "UPDATE audit_event SET username = 'eve' WHERE id = 3", Err(3)),
-            ("edited detail", "UPDATE audit_event SET detail = '{\"new\":6}' WHERE id = 3", Err(3)),
-            ("detail is not JSON", "UPDATE audit_event SET detail = '{' WHERE id = 3", Err(3)),
-            ("padded detail", "UPDATE audit_event SET detail = ' ' || detail || char(10) WHERE id = 3", Err(3)),
-            ("edited hash", "UPDATE audit_event SET hash = 'x' WHERE id = 3", Err(3)),
-            ("hash is not UTF-8", "UPDATE audit_event SET hash = CAST(x'ff' AS TEXT) WHERE id = 3", Err(3)),
-            ("deleted in the middle", "DELETE FROM audit_event WHERE id = 3", Err(4)),
-            ("swapped", swap, Err(3)),
-            ("oldest deleted", "DELETE FROM audit_event WHERE id <= 2", Err(3)),
             (
-                "oldest removed by retention",
-                "UPDATE audit_anchor SET (id, hash) = (SELECT id, hash FROM audit_event WHERE id = 2);
-                 DELETE FROM audit_event WHERE id <= 2",
-                Ok(4),
+                "edited text",
+                "UPDATE audit_event SET username = 'eve' WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "edited detail",
+                "UPDATE audit_event SET detail = '{\"new\":6}' WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "detail is not JSON",
+                "UPDATE audit_event SET detail = '{' WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "padded detail",
+                "UPDATE audit_event SET detail = ' ' || detail || char(10) WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "line feed in detail",
+                "UPDATE audit_event SET detail = replace(detail, ':', ':' || char(10)) WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "edited hash",
+                "UPDATE audit_event SET hash = 'x' WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "hash is not UTF-8",
+                "UPDATE audit_event SET hash = CAST(x'ff' AS TEXT) WHERE id = 3",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "deleted in the middle",
+                "DELETE FROM audit_event WHERE id = 3",
+                Err(Broken::Entry(4)),
+            ),
+            ("swapped", swap, Err(Broken::Entry(3))),
+            (
+                "oldest deleted",
+                "DELETE FROM audit_event WHERE id <= 2",
+                Err(Broken::Entry(3)),
+            ),
+            (
+                "oldest removed as if by retention",
+                moved_anchor,
+                Err(Broken::Anchor(2)),
             ),
         ] {
             let dir = tempfile::tempdir().expect("temp dir");
             let (_db, mut conn) = open(dir.path());
             append_changes(&mut conn, 6);
             conn.execute_batch(tampering).expect(case);
-            let result = verify(&conn).expect(case).map_err(|broken| broken.id);
+            let result = verify(&conn).expect(case);
             assert_eq!(result, expected, "{case}");
         }
-    }
-
-    #[test]
-    fn the_chain_goes_on_after_everything_was_removed() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let (_db, mut conn) = open(dir.path());
-        append_changes(&mut conn, 2);
-        conn.execute_batch(
-            "UPDATE audit_anchor SET (id, hash) = (SELECT id, hash FROM audit_event WHERE id = 2);
-             DELETE FROM audit_event",
-        )
-        .expect("valid statements");
-        let transaction = conn.transaction().expect("begins");
-        assert_eq!(append(&transaction, NOW, &change("policy")), Ok(3));
-        assert_eq!(verify(&transaction), Ok(Ok(1)));
     }
 
     #[tokio::test]
@@ -632,13 +658,13 @@ mod tests {
         let control = "\n".repeat(10_000);
         let mut event = refusal(Kind::AdminChanged, [192, 0, 2, 1].into());
         event.actor.username = Some(&control);
-        event.target = Some("a\r\n\u{1b}[31m\u{202e}\u{61c}\u{200e}\u{200f}b".into());
+        event.target = Some("a\r\n\u{1b}[31m\u{202e}\u{61c}\u{200b}\u{feff}b".into());
         event.detail = Map::from_iter([("new".to_owned(), Value::from(vec![long.as_str()]))]);
         let records = written(|audit| audit.note_at(NOW, &event));
         assert_eq!(records[0].username, Some(r"\n".repeat(200)));
         assert_eq!(
             records[0].target.as_deref(),
-            Some(r"a\r\n\u{1b}[31m\u{202e}\u{61c}\u{200e}\u{200f}b")
+            Some(r"a\r\n\u{1b}[31m\u{202e}\u{61c}\u{200b}\u{feff}b")
         );
         assert_eq!(
             records[0].detail,

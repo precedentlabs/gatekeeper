@@ -160,8 +160,12 @@ pub struct PublicAddress {
     pub port: u16,
 }
 
+/// What [`PublicAddress`] accepts, for people.
+pub const ADDRESS_RULE: &str =
+    "The public address must be host:port, for example gate.example.com:2222.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the public address must be host:port, for example gate.example.com:2222")]
+#[error("{ADDRESS_RULE}")]
 pub struct InvalidAddress;
 
 impl FromStr for PublicAddress {
