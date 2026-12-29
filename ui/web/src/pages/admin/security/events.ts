@@ -8,6 +8,7 @@ import type {
 import { formatCount, formatDate } from "@gatekeeper/shared/format";
 import { formatUsd } from "@gatekeeper/shared/money";
 
+import { MONTHLY_KINDS, monthlyAmounts, STATES } from "../../../limits/view";
 import { describeChanges } from "../../../policy/describe";
 
 /**
@@ -146,12 +147,6 @@ const MERGED: Partial<
   "guard.blocked": ["blocked web request", "blocked web requests", GUARD],
   "admin.denied": ["refused admin request", "refused admin requests"],
   "access.refused": ["refused model request", "refused model requests", ACCESS],
-};
-
-const LIMIT: Words<"limit.warning", "limit"> = {
-  budget: "budget",
-  tokens_in: "input token limit",
-  tokens_out: "output token limit",
 };
 
 const SOURCE: Words<"limit.warning", "source"> = {
@@ -422,16 +417,16 @@ export function sentence(event: AuditEvent): string {
       return `${who} opened the admin pages${from}`;
     case "limit.warning":
     case "limit.used_up": {
-      const isBudget = detail.limit === "budget";
-      const format = isBudget ? formatUsd : formatCount;
-      const used = number(detail.used, format);
-      const amount = number(detail.amount, format);
-      const state = kind === "limit.used_up" ? "is used up" : "has reached its warning level";
+      const amounts = monthlyAmounts(detail.limit);
+      const { unit } = amounts;
+      const used = number(detail.used, amounts.used);
+      const amount = number(detail.amount, amounts.format);
+      const state = STATES[kind === "limit.used_up" ? "used_up" : "warning"].alert.says;
       const isShared = detail.shared !== false;
       const all = detail.source === "assignment" ? "The organization's" : "The group's";
       const owner = isShared ? all : `${who}'s`;
       const cause = isShared && who !== null ? ` after a request${by}` : "";
-      return `${owner} monthly ${word(LIMIT, detail.limit)} of the ${word(SOURCE, detail.source)} ${quote(target)} ${state}${cause}: ${used} of ${amount}${isBudget ? "" : " tokens"} used in ${show(detail.month)}`;
+      return `${owner} monthly ${word(MONTHLY_KINDS, detail.limit)} of the ${word(SOURCE, detail.source)} ${quote(target)} ${state}${cause}: ${used} of ${amount}${unit} used in ${show(detail.month)}`;
     }
     case "audit.purged":
       return `Retention removed ${number(detail.entries, formatCount)} audit entries, up to #${number(detail.anchor, String)}, dated ${number(detail.from, formatDate)} to ${number(detail.to, formatDate)}`;

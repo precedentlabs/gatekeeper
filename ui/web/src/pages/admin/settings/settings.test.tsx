@@ -213,6 +213,53 @@ test("a shorter period is confirmed with the server's count, a longer one is sav
   expect(saved).toHaveLength(2);
 });
 
+test("a warning level from 1 to 99 is saved and nothing else with it", async () => {
+  let stored: Document = golden.settings;
+  const saved: unknown[] = [];
+  let answer = () => {};
+  vi.stubGlobal("fetch", async (_: string, init: RequestInit) => {
+    if (init.method === "PUT") {
+      saved.push(JSON.parse(init.body as string));
+      await new Promise<void>((resolve) => (answer = resolve));
+      stored = { ...stored, ...(saved.at(-1) as SettingsUpdate) };
+    }
+    return Response.json(stored);
+  });
+  const user = userEvent.setup();
+  show(<Settings />);
+  const level = () => input("Warning level, percent");
+  const save = () => card("Warning level").getByRole<HTMLButtonElement>("button", { name: "Save" });
+  const type = async (label: string, value: string) => {
+    await user.clear(input(label));
+    if (value) await user.type(input(label), value);
+  };
+
+  await screen.findByLabelText("Warning level, percent");
+  expect(level().value).toBe("80");
+  expect(save().disabled).toBe(true);
+  for (const wrong of ["", "0", "100", "1.5"]) {
+    await type("Warning level, percent", wrong);
+    expect(save().disabled, wrong).toBe(true);
+    expect(level().getAttribute("aria-invalid"), wrong).toBe("true");
+  }
+  for (const right of ["1", "99"]) {
+    await type("Warning level, percent", right);
+    expect(save().disabled, right).toBe(false);
+  }
+
+  await type("Audit log, days", "400");
+  await user.click(save());
+  await waitFor(() => expect(saved).toEqual([{ warn_percent: 99 }]));
+  // What is typed now would be lost with the reset that follows the answer.
+  expect(level().readOnly).toBe(true);
+  answer();
+  await waitFor(() => expect(level().readOnly).toBe(false));
+  expect(save().disabled).toBe(true);
+  expect(level().value).toBe("99");
+  // The other card keeps what was typed there.
+  expect(input("Audit log, days").value).toBe("400");
+});
+
 test("a service admin's shorter audit period is previewed with that period alone", async () => {
   const saved: ServiceSettingsUpdate[] = [];
   const queries: string[] = [];
@@ -247,13 +294,15 @@ test("an organization has both periods and no public address, the service only i
     respond(url.slice(API.length), init),
   );
   for (const [base, labels] of [
-    ["admin/", ["Audit log, days", "Request records, days"]],
+    ["admin/", ["Audit log, days", "Request records, days", "Warning level, percent"]],
     ["service/", ["New address", "Audit log, days"]],
   ] as const) {
     show(<Settings />, base);
     await screen.findByLabelText("Audit log, days");
     const fields = [...document.querySelectorAll("label")].map((label) => label.textContent);
     expect(fields).toEqual(labels);
+    const told = screen.queryByText(/^Service admins have full access to this organization\./);
+    expect(told !== null, base).toBe(base === "admin/");
     cleanup();
   }
 });

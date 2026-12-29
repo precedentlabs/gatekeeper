@@ -123,7 +123,7 @@ test("while the code of a page loads, the page before stays and the navigation w
   await page.keyboard.type("1");
   await expect(days).toHaveValue(before);
   await expect(main.getByRole("status").first()).toHaveText("Loading");
-  await expect(main.locator("> div")).toHaveCSS("opacity", "0.45");
+  await expect(main.locator("> [inert]")).toHaveCSS("opacity", "0.45");
   await expect(page.locator("h1")).toHaveText("Settings");
   await page.getByRole("link", { name: "Groups" }).click();
   await opened(page, "Groups");

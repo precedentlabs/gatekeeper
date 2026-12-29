@@ -8,6 +8,7 @@ import { createMemoryRouter, MemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
 import { afterEach, expect, test, vi } from "vitest";
 
+import { API } from "./api/client";
 import * as service from "./api/fixtures/service";
 import { queryClient } from "./api/query";
 import { Shell, Sidebar } from "./Shell";
@@ -46,7 +47,11 @@ test.each<[string, string, Me]>([
   ["/admin/users", "/admin/users", golden.me],
   ["/", "/", user],
 ])("%s leads to %s for the role of %o", async (address, end, me) => {
-  vi.stubGlobal("fetch", async () => Response.json(me));
+  const asked: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    asked.push(url.slice(API.length));
+    return Response.json(url === `${API}me` ? me : []);
+  });
   const seen: string[] = [];
   function Page() {
     seen.push(router.state.location.pathname);
@@ -64,4 +69,6 @@ test.each<[string, string, Me]>([
   await screen.findByRole("heading", { name: "A page" });
   // The page before the redirect is never shown.
   expect(new Set(seen)).toEqual(new Set([end]));
+  // A service admin has no such route.
+  expect(asked.includes("me/budgets")).toBe(me.role !== "service");
 });

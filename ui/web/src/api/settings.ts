@@ -17,6 +17,9 @@ export type Periods = Pick<Retained, "audit_retention_days" | "usage_retention_d
 
 export const useSettings = () => useAdminGet<Retained>("settings");
 
+/** For a page of a tenant. */
+export const useTenantSettings = () => useAdminGet<Settings>("settings");
+
 /** For a page of the service. */
 export const useServiceSettings = () => useAdminGet<ServiceSettings>("settings");
 

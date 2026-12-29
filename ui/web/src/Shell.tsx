@@ -7,6 +7,7 @@ import { Loaded } from "./api/Loaded";
 import { useMe } from "./api/me";
 import type { Base } from "./api/scope";
 import { useTenantName } from "./api/tenants";
+import { Banner } from "./limits/Banner";
 import { nav } from "./routes";
 
 type NavListProps = {
@@ -116,6 +117,8 @@ export function Shell() {
             Loading
           </span>
         )}
+        {/* A service admin uses no models and so has no limits. */}
+        {me.data && me.data.role !== "service" && <Banner />}
         {/* The delay keeps a page that opens at once from flickering. */}
         <div
           // What is typed now would be lost with the page, after its question about unsaved changes.

@@ -109,7 +109,7 @@ test("every kind reads as a sentence", () => {
     "limit.warning":
       "The group's monthly input token limit of the policy block “Engineering” has reached its warning level after a request by bob: 1,600,000 of 2,000,000 tokens used in 2026-12",
     "limit.used_up":
-      "The organization's monthly budget of the provider “openai” is used up: $2000.4125 of $2000 used in 2026-12",
+      "The organization's monthly budget of the provider “openai” is used up: $2000.41 of $2000 used in 2026-12",
   };
   const events = [...golden.audit_page.events, ...NOT_IN_FIXTURES];
   for (const kind of Object.keys(KINDS)) {

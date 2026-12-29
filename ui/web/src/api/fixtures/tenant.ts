@@ -215,6 +215,8 @@ export function read(path: string, params: URLSearchParams): unknown {
   switch (path) {
     case "me":
       return golden.me;
+    case "me/budgets":
+      return golden.monthly_limits;
     case "me/models":
       return golden.my_models;
     case "me/keys":

@@ -1,8 +1,6 @@
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
-import { Field } from "@gatekeeper/shared/components/field";
-import { Input } from "@gatekeeper/shared/components/input";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { formatCount } from "@gatekeeper/shared/format";
 import { useContext, useState } from "react";
@@ -16,6 +14,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "../../../api/settings";
+import { isWholeNumber, WholeNumberField } from "./WholeNumberField";
 
 const MIN = 30;
 const MAX = 3650;
@@ -53,7 +52,7 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
     if (was === undefined) return [];
     const text = input[period.days];
     const value = Number(text);
-    const ok = /^\d+$/.test(text) && value >= MIN && value <= MAX;
+    const ok = isWholeNumber(text, MIN, MAX);
     return [{ ...period, was, text, value, ok }];
   });
   const next = Object.fromEntries(periods.map(({ days, value }) => [days, value])) as Periods;
@@ -94,11 +93,12 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
         void submit();
       }}
     >
-      {periods.map(({ days, purge, label, noun, was, text, value, ok }) => (
-        <Field
+      {periods.map(({ days, purge, label, noun, was, text, value }) => (
+        <WholeNumberField
           key={days}
           label={label}
-          error={ok ? undefined : `A whole number from ${MIN} to ${MAX}`}
+          min={MIN}
+          max={MAX}
           help={
             value === was
               ? `The daily purge removes ${noun} older than ${value} days: ${formatCount(stored[purge]!)} at the next one.`
@@ -106,20 +106,9 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
                 ? `Shorter than the saved ${was} days: older ${noun} will be removed for good.`
                 : `${noun[0]!.toUpperCase()}${noun.slice(1)} will be kept for ${value} days.`
           }
-        >
-          {(control) => (
-            <Input
-              {...control}
-              type="number"
-              inputMode="numeric"
-              min={MIN}
-              max={MAX}
-              className="w-28"
-              value={text}
-              onChange={(event) => setInput({ ...input, [days]: event.target.value })}
-            />
-          )}
-        </Field>
+          value={text}
+          onChange={(changed) => setInput({ ...input, [days]: changed })}
+        />
       ))}
       <div className="flex flex-wrap items-center gap-3">
         <Button type="submit" variant="primary" disabled={!valid || unchanged || busy}>
