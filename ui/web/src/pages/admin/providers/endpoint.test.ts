@@ -2,7 +2,7 @@ import type { Api, AuthStyle, Kind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import { expect, test } from "vitest";
 
-import { formOf, newForm, toUpdate, withKey, withKind } from "./endpoint";
+import { changesOrigin, formOf, newForm, toUpdate, withKey, withKind } from "./endpoint";
 
 const all: Api[] = ["chat", "completions", "responses", "messages", "embeddings", "rerank"];
 
@@ -29,6 +29,19 @@ test.each<[Kind, string, AuthStyle, AuthStyle, Api[]]>([
     });
     expect(withKey(form, { api_key: "sk" }, false).auth_style, kind).toBe(keyed);
   }
+});
+
+test.each<[string, boolean]>([
+  ["https://api.example.com/v2", false],
+  ["https://API.example.com:443/v1", false],
+  ["http://api.example.com/v1", true],
+  ["https://other.example.com/v1", true],
+  ["https://api.example.com:8443/v1", true],
+  ["https://", false],
+  ["api.exam", false],
+  ["", false],
+])("%j is at another origin than the saved address: %s", (typed, expected) => {
+  expect(changesOrigin("https://api.example.com/v1", typed)).toBe(expected);
 });
 
 test("a change of kind keeps a typed address", () => {

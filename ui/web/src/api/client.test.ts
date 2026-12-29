@@ -47,7 +47,7 @@ test.each([
   [
     "plain text from the tunnel client",
     () => new Response("tunnel is down", { status: 503 }),
-    { status: 503, message: "GateKeeper answered with status 503", detail: {} },
+    { status: 503, message: "GateKeeper answered with status 503.", detail: {} },
   ],
   [
     "a body cut off by a dropped tunnel",

@@ -116,6 +116,14 @@ export function withKind(form: EndpointForm, kind: Kind, stored: boolean): Endpo
   );
 }
 
+/**
+ * Whether `typed` is a URL with another scheme, host or port than `saved`. The server does not let a
+ * stored key follow there (docs/design.md step 3).
+ */
+export function changesOrigin(saved: string, typed: string): boolean {
+  return URL.canParse(typed) && new URL(typed).origin !== new URL(saved).origin;
+}
+
 /** What is sent; `api_key` is left out to keep the stored key and `null` to remove it. */
 export function toUpdate({ api_key, remove_key, ...form }: EndpointForm): EndpointUpdate {
   return {

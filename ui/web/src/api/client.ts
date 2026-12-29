@@ -32,7 +32,7 @@ async function failure(response: Response): Promise<ApiError> {
   const detail = body?.error;
   return detail
     ? new ApiError(response.status, detail.message, detail)
-    : new ApiError(response.status, `GateKeeper answered with status ${response.status}`);
+    : new ApiError(response.status, `GateKeeper answered with status ${response.status}.`);
 }
 
 async function request<T>(method: string, path: string, init: RequestInit): Promise<T> {

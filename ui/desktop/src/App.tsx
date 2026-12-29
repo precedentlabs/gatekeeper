@@ -1,6 +1,7 @@
 import { Button } from "@gatekeeper/shared/components/button";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
 import { Page } from "@gatekeeper/shared/components/page";
+import { toast } from "@gatekeeper/shared/components/toast";
 import { KeyRound, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
@@ -102,7 +103,11 @@ export function App() {
           description="This removes the connection and its key from this computer. You need a new invite to connect again. An admin can remove the key from the server as well."
           action="Delete connection"
           onConfirm={async () => {
-            await backend.deleteProfile(open.profile.id);
+            // A toast, and the list read again: the connection is gone even when its key file
+            // cannot be removed.
+            await backend
+              .deleteProfile(open.profile.id)
+              .catch((error: Error) => toast.error(error.message));
             await reload();
           }}
         />

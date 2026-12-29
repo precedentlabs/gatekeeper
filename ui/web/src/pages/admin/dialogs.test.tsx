@@ -3,7 +3,7 @@ import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { queryClient } from "../../api/query";
 import { Groups } from "./Groups";
 import { Providers } from "./Providers";
 import { Users } from "./Users";
+import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog } from "./providers/ModelDialog";
 
 afterEach(() => {
@@ -57,6 +58,48 @@ test("publishing again after refused prices makes no second model", async () => 
     "PUT admin/prices undefined",
     "PUT admin/models/77 true",
   ]);
+});
+
+test.each<[string, (user: UserEvent) => Promise<void>, string | null]>([
+  ["a new key", (user) => user.type(screen.getByLabelText("API key"), "sk-new"), "sk-new"],
+  [
+    "removing it",
+    (user) => user.click(screen.getByRole("checkbox", { name: "Remove the stored key" })),
+    null,
+  ],
+])("a stored key does not follow to another host without %s", async (_, decide, sent) => {
+  const provider = golden.providers[0]!;
+  const bodies: { api_key?: string | null }[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    bodies.push(JSON.parse(init.body as string));
+    return Response.json(provider.endpoints[0]);
+  });
+  const close = vi.fn();
+  show(
+    <EndpointDialog
+      provider={provider}
+      endpoint={provider.endpoints[0]!}
+      onCreated={vi.fn()}
+      onClose={close}
+    />,
+  );
+  const user = userEvent.setup();
+  const key = screen.getByLabelText<HTMLInputElement>("API key");
+  const url = screen.getByLabelText("Base URL");
+  screen.getByText("A key is stored. Leave empty to keep it.");
+
+  await user.clear(url);
+  await user.type(url, "https://proxy.example.com/v1");
+  screen.getByText(/entered for another scheme, host or port/);
+  expect(screen.queryByText(/Leave empty to keep it/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(key.validity.valueMissing).toBe(true);
+  expect(bodies).toEqual([]);
+
+  await decide(user);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  expect(bodies.map((body) => body.api_key)).toEqual([sent]);
 });
 
 test("a new provider's endpoint dialog leaves the focus where the naming one was opened", async () => {
