@@ -25,9 +25,11 @@ As root on the host, in this folder. Take the FreeBSD release of the host.
 ```sh
 bastille bootstrap 15.2-STABLE
 bastille create gatekeeper 15.2-STABLE inherit
+bastille config gatekeeper set allow.mlock 1
+bastille restart gatekeeper
 bastille pkg gatekeeper install -y sqlite3
 J=/usr/local/bastille/jails/gatekeeper/root
-jexec gatekeeper pw useradd gatekeeper -u 1200 -d /nonexistent -s /usr/sbin/nologin -c "GateKeeper"
+jexec gatekeeper pw useradd gatekeeper -u 1200 -L daemon -d /nonexistent -s /usr/sbin/nologin -c "GateKeeper"
 jexec gatekeeper install -d -o root -g wheel -m 0755 /opt/gatekeeper/releases /usr/local/libexec \
     /usr/local/etc/newsyslog.conf.d
 jexec gatekeeper install -d -o gatekeeper -g gatekeeper -m 0700 /var/db/gatekeeper
@@ -38,6 +40,9 @@ install -m 0644 newsyslog.conf $J/usr/local/etc/newsyslog.conf.d/gatekeeper.conf
 echo '30 3 * * * root /usr/local/libexec/gatekeeper-backup.sh' > $J/etc/cron.d/gatekeeper-backup
 install -m 0700 deploy.sh /root/deploy-gatekeeper.sh
 ```
+
+`allow.mlock` and the login class `daemon`, which may lock 128 MB, let the server keep its keys out of
+the swap.
 
 ## First start
 
