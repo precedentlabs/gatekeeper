@@ -26,7 +26,8 @@ use gk_client::{
 };
 use gk_proto::{JOIN_USER, crypto, invite::Invite};
 use harness::{
-    Client, Server, audit as audit_of, detail, in_time, new_key, refusal, until, within, write,
+    Client, Server, audit as audit_of, detail, in_time, is_failed, new_key, refusal, until, within,
+    write,
 };
 use http::{
     Method,
@@ -415,8 +416,9 @@ pub mod realms {
 
         let config = Config::load(&file).expect("valid");
         let tenant = files::database(&config, Realm::Tenant(1)).expect("opens beside the server");
-        let add =
-            |t: &Transaction<'_>| users::create(t, Timestamp::now(), Actor::default(), "root", "");
+        let add = |t: &Transaction<'_>| {
+            users::create(t, Timestamp::now(), Actor::default(), ("root", ""), None)
+        };
         tenant.write(add).await.expect("a new user");
         (serve, invite, config)
     }
@@ -487,10 +489,6 @@ pub mod realms {
 
 /// How long a connection that has to end may last.
 const SECOND: Duration = Duration::from_secs(1);
-
-const fn is_failed(state: &TunnelState) -> bool {
-    matches!(state, TunnelState::Failed { .. })
-}
 
 async fn disable(server: &Server, user_id: i64) {
     let update = UserUpdate {
@@ -875,7 +873,7 @@ async fn a_revoked_user_or_key_is_cut_off_for_good() {
         let lost = client.reached(reason, |state| *state != TunnelState::Connected);
         within(SECOND, reason, lost).await;
 
-        let state = client.reached("failed", is_failed).await;
+        let state = client.failed().await;
         let TunnelState::Failed {
             reason: message, ..
         } = state
@@ -1266,7 +1264,7 @@ async fn tenants_with_the_same_names_and_ids_see_only_their_own() {
         .body(change.to_string());
     let disabled = disabled.send().await.expect("an answer");
     assert_eq!(disabled.status(), 200);
-    other.reached("cut off", is_failed).await;
+    other.failed().await;
     assert_eq!(log_of(&b).await, before);
 
     // A sealed key is of no use in another database, although all ids are the same.
@@ -1325,7 +1323,7 @@ async fn a_login_is_checked_in_the_realm_that_it_names() {
         ),
     ] {
         let state = server.client(login, Arc::clone(key));
-        let state = state.reached("failed", is_failed).await;
+        let state = state.failed().await;
         let TunnelState::Failed {
             reason: message, ..
         } = state
@@ -1366,7 +1364,7 @@ async fn a_login_is_checked_in_the_realm_that_it_names() {
     })
     .await;
     let tenant = write(&service, |t| gatekeeper::store::tenants::get(t, 2)).await;
-    b.standing.store(Arc::new(tenant));
+    b.standing.store(Arc::new((&tenant).into()));
     let _first = server.connect("b/bob", false).await;
     let second = new_key();
     server.add_key("b/bob", &second, false).await;

@@ -66,7 +66,7 @@ impl Gateway {
     /// A new provider in a realm of the server.
     pub async fn in_realm(server: Server, state: Arc<AppState>, provider: &'static str) -> Self {
         let create = |t: &Transaction<'_>| {
-            providers::create(t, Timestamp::now(), Actor::default(), provider)
+            providers::create(t, Timestamp::now(), Actor::default(), provider, None)
         };
         let provider = write(&state, create).await;
         Self {
@@ -83,7 +83,7 @@ impl Gateway {
     /// The same gateway after a restart of its server, for the first tenant only.
     pub async fn restart(self) -> Self {
         drop(self.state);
-        let server = self.server.restart().await;
+        let server = self.server.restart(|_| ()).await;
         Self {
             state: Arc::clone(server.state()),
             server,

@@ -18,7 +18,7 @@ use harness::{
         Busy, Gateway, OK, PRICES, STREAM, chat, list, listed, max, ok, one_slot, require_tokens,
         row, running, set_token, settings, spawn, status, text, token_gateway,
     },
-    in_time, refusal, until,
+    in_time, pass, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
 };
 use http::{
@@ -1086,13 +1086,6 @@ async fn a_free_slot_goes_to_the_highest_class_and_never_to_a_client_that_left()
     gateway.stop().await;
 }
 
-/// Moves the clock, and lets the tasks go on by real time.
-async fn advance(time: Duration) {
-    tokio::time::pause();
-    tokio::time::advance(time).await;
-    tokio::time::resume();
-}
-
 #[tokio::test]
 async fn waiting_ends_after_30_seconds_in_total() {
     let Busy {
@@ -1119,7 +1112,7 @@ async fn waiting_ends_after_30_seconds_in_total() {
     let waiting = chat(&alice, "both", "");
     let waiting = tokio::spawn(async { waiting.send().await.expect("an answer") });
     gateway.waiting(1).await;
-    advance(Duration::from_secs(20)).await;
+    pass(Duration::from_secs(20)).await;
     assert_eq!(text(alice.request(Method::GET, "/v1/models")).await.0, 200);
     gateway.waiting(1).await;
     // The first endpoint is free now, but down. The time at the second one is what is left.
@@ -1134,7 +1127,7 @@ async fn waiting_ends_after_30_seconds_in_total() {
     .await;
     // In small steps, so that the end is seen when it comes.
     until("the refusal", async || {
-        advance(Duration::from_millis(250)).await;
+        pass(Duration::from_millis(250)).await;
         waiting.is_finished().then_some(())
     })
     .await;

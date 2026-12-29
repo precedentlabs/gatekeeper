@@ -15,7 +15,7 @@ use crate::{
     attempts::network,
     audit::{Actor, Event, Kind, REASON, Severity},
     conns::{Full, Holder},
-    realm::Realm,
+    realm::{Realm, Refusal},
     state::AppState,
     store::keys::{self, KeyOwner},
 };
@@ -35,15 +35,15 @@ pub(super) enum Source {
     Username(Realm, Box<str>),
 }
 
-/// Why `owner`'s key may not log in to the realm as `username`.
-fn refusal(realm: Realm, owner: Option<&KeyOwner>, username: &str) -> Option<&'static str> {
+/// Why `owner`'s key may not log in to the realm of `state` as `username` now.
+fn refusal(state: &AppState, owner: Option<&KeyOwner>, username: &str) -> Option<&'static str> {
     match owner {
         None => Some("unknown_key"),
         Some(owner) if owner.username != username => Some("wrong_user"),
         Some(owner) if !owner.enabled => Some("user_disabled"),
         // Service admins have no everyday keys: there is nothing that one could be used for.
-        Some(owner) if realm == Realm::Service && !owner.is_admin => Some("not_an_admin_key"),
-        Some(_) => None,
+        Some(owner) if state.realm == Realm::Service && !owner.is_admin => Some("not_an_admin_key"),
+        Some(_) => state.refusal(Timestamp::now()).map(Refusal::reason),
     }
 }
 
@@ -146,7 +146,7 @@ impl Handler {
             move |conn| keys::owner(conn, &fingerprint)
         });
         let owner = owner.await.context("looking up a key")?;
-        if let Some(reason) = refusal(realm.state.realm, owner.as_ref(), username) {
+        if let Some(reason) = refusal(&realm.state, owner.as_ref(), username) {
             let of = (&*fingerprint, owner.as_ref());
             self.refuse_login(&realm.state, username, reason, of);
             return Ok(None);
@@ -241,10 +241,10 @@ impl Handler {
             .context("looking up a key again")?;
         // A key that was deleted and added again is not the one that `conn` is registered for.
         let owner = owner.filter(|owner| owner.key_id == verified.key_id);
-        if let Some(reason) = refusal(state.realm, owner.as_ref(), &verified.username) {
+        if let Some(reason) = refusal(state, owner.as_ref(), &verified.username) {
             let of = (&*fingerprint, owner.as_ref());
             self.refuse_login(state, &verified.username, reason, of);
-            anyhow::bail!("the key was changed during its login");
+            anyhow::bail!("the key or its tenant was changed during the login");
         }
         let owner = owner.context("the key is gone")?;
 
@@ -307,6 +307,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        realm::Standing,
         server,
         ssh::{Channels, Timing},
         store::testing::{ADMIN, NOW, add_key, add_user, key, write},
@@ -325,7 +326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_key_added_again_during_its_login_is_refused() {
+    async fn a_change_during_a_login_refuses_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let server = server(&dir);
         let acme = server.tenants.get("acme").expect("a tenant");
@@ -346,10 +347,15 @@ mod tests {
             .expect("deletes");
         register().await.expect("a new key");
 
-        for (case, verified, expected) in [
-            ("deleted key", deleted, false),
-            ("current key", owner().await, true),
+        for (case, verified, suspended, expected) in [
+            ("deleted key", deleted, false, false),
+            ("current key", owner().await, false, true),
+            ("suspended tenant", owner().await, true, false),
         ] {
+            acme.state.standing.store(Arc::new(Standing {
+                suspended,
+                ..Standing::service()
+            }));
             let (sender, mut login) = oneshot::channel();
             let ip = [192, 0, 2, 1].into();
             let mut handler = Handler::new(Arc::clone(&server), ip, Channels::new(), sender);

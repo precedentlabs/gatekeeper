@@ -51,7 +51,7 @@ pub mod skill {
         server
             .write(move |t| {
                 let (now, actor) = (Timestamp::now(), Actor::default());
-                let provider = providers::create(t, now, actor, &format!("{name}-pool"))?;
+                let provider = providers::create(t, now, actor, &format!("{name}-pool"), None)?;
                 let base_url = format!("http://{upstream}/v1");
                 let mut served = Vec::new();
                 for (n, &(apis, enabled)) in endpoints.iter().enumerate() {

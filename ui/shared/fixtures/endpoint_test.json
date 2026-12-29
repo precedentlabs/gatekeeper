@@ -1,5 +1,6 @@
 {
   "reachable": true,
   "status": 200,
+  "not_public": false,
   "duration_ms": 143
 }

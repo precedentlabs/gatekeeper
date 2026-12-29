@@ -80,6 +80,10 @@ async fn redeem(
     peer: JoinPeer,
     request: JoinRequest,
 ) -> Result<Json<JoinReply>, ApiError> {
+    if let Some(refusal) = state.refusal(Timestamp::now()) {
+        refused(state, &peer, refusal.reason(), None);
+        return Err(ApiError::InvalidInvite);
+    }
     let redeemed = state.db.write({
         let peer = peer.clone();
         move |transaction| {
@@ -133,6 +137,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        realm::Standing,
         server::testing,
         store::testing::{audit, key},
     };
@@ -217,6 +222,34 @@ mod tests {
             .await
             .expect("a valid query");
         assert_eq!(owner.expect("registered").username, "bob");
+    }
+
+    #[tokio::test]
+    async fn an_invite_of_a_tenant_that_refuses_logins_is_not_valid() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = testing::tenants(&dir);
+        let router = router(Arc::clone(&tenants));
+        let state = &tenants.get("acme").expect("a tenant").state;
+        let code = invite(state, Timestamp::now()).await;
+        let end = |hours: i64| Some((Timestamp::now() + hours.hours()).as_millisecond());
+        for (n, suspended, ends_at, expected) in [
+            (1, true, None, StatusCode::BAD_REQUEST),
+            (2, false, end(-1), StatusCode::BAD_REQUEST),
+            (3, false, end(1), StatusCode::OK),
+        ] {
+            state.standing.store(Arc::new(Standing {
+                suspended,
+                ends_at,
+                ..Standing::service()
+            }));
+            let answer = post(&router, &peer(n), body(code)).await;
+            assert_eq!(answer.0, expected, "{n}: {}", answer.1);
+        }
+        let entries = audit(&state.db).await.into_iter();
+        let entries: Vec<_> = entries.filter(|entry| entry.contains("refused")).collect();
+        let expected = ["tenant_suspended", "tenant_ended"]
+            .map(|reason| format!(r#"warning invite.refused - {{"reason":"{reason}"}}"#));
+        assert_eq!(entries, expected);
     }
 
     #[tokio::test]

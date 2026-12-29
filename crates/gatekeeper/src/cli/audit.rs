@@ -30,9 +30,9 @@ impl Args {
         let service_db = files::database(&config, Realm::Service)?;
         let tenants = service_db.read(tenants::list).await?;
         verify(out, "the service", &service_db).await?;
-        for (id, standing) in tenants {
-            let db = files::database(&config, Realm::Tenant(id))?;
-            verify(out, &standing.slug, &db).await?;
+        for tenant in tenants {
+            let db = files::database(&config, Realm::Tenant(tenant.id))?;
+            verify(out, &tenant.slug, &db).await?;
         }
         Ok(())
     }

@@ -54,6 +54,14 @@ pub const ADMIN_ROUTES: [(Method, &str); 42] = [
     (Method::PUT, "settings"),
 ];
 
+/// `ui/shared/fixtures/<name>.json`.
+#[expect(clippy::disallowed_methods, reason = "a small file, in a test")]
+pub fn fixture(name: &str) -> Value {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/shared/fixtures");
+    let json = std::fs::read(format!("{folder}/{name}.json")).expect(name);
+    serde_json::from_slice(&json).expect(name)
+}
+
 /// The status and body; a body that is not JSON is a string.
 pub async fn call(client: &Client, method: Method, path: &str, body: Option<&str>) -> (u16, Value) {
     let path = format!("/gatekeeper/api/{path}");

@@ -73,7 +73,7 @@ pub enum ApiError {
     QuotaReached(&'static str),
     #[error("Suspend the organization before you delete it.")]
     TenantActive,
-    #[error("The last organization cannot be deleted.")]
+    #[error("The last organization that works cannot be deleted.")]
     LastTenant,
     #[error("A global model can be published only with all four prices.")]
     PricesMissing,

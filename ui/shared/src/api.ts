@@ -167,7 +167,13 @@ export type EndpointUpdate = Omit<
 export type EndpointCreate = EndpointUpdate & Pick<Endpoint, "provider_id">;
 
 /** `status` is `null` when the endpoint did not answer. */
-export type EndpointTest = { reachable: boolean; status: number | null; duration_ms: number };
+export type EndpointTest = {
+  reachable: boolean;
+  status: number | null;
+  /** Not asked: the organization may use public addresses only, and the endpoint has none. */
+  not_public: boolean;
+  duration_ms: number;
+};
 
 /** `waiting` counts requests queued because every usable endpoint is full. */
 export type Provider = {
@@ -366,10 +372,10 @@ export type AuditDetails = {
   "guard.blocked":
     { reason: "host" | "origin" | "csrf"; value?: string; since?: number } | TooManySources;
   "admin.denied": { method: string; path: string } | MergedDetail;
-  /** An API key appears only as `api_key: "changed"` in `new`. */
+  /** An API key and the contact fields of a tenant appear only as `"changed"` in `new`. */
   "admin.changed": Changes & {
     object:
-      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting";
+      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting" | "tenant";
   };
   /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
   "token.changed": Changes & { object: "token" };
@@ -519,7 +525,6 @@ export type TenantUpdate = {
   contact: string;
   email: string;
   note: string;
-  suspended: boolean;
   ends_at: number | null;
   max_users: Limit;
   max_connections: Limit;
@@ -528,16 +533,20 @@ export type TenantUpdate = {
   public_only: boolean;
 };
 
-export type TenantCreate = Omit<TenantUpdate, "suspended"> & { slug: string };
+export type TenantCreate = TenantUpdate & { slug: string };
 
 export type Tenant = TenantUpdate & {
+  /** Changed only by `PUT /service/tenants/{slug}/suspended`. */
+  suspended: boolean;
   id: number;
   slug: string;
   created_at: number;
-  status: "active" | "suspended" | "ended";
-  users: number;
+  /** `unavailable`: not served, because its database cannot be used. */
+  status: "active" | "suspended" | "ended" | "unavailable";
+  /** null, like `providers`: not countable now. */
+  users: number | null;
   connections: number;
-  providers: number;
+  providers: number | null;
 };
 
 // Assignments of global providers: /service/tenants/{slug}/assignments

@@ -1,7 +1,7 @@
 //! Changes: each one is committed in a transaction of its own and then put into force. The
 //! connections that a change ends are closed.
 
-use std::{marker::PhantomData, sync::Arc, time::Duration};
+use std::{future::ready, marker::PhantomData, sync::Arc, time::Duration};
 
 use axum::{Json, extract::FromRequestParts, response::Response};
 use http::{StatusCode, request::Parts};
@@ -26,7 +26,7 @@ use crate::{
 const LAST_ANSWER: Duration = Duration::from_millis(500);
 
 /// The connections that a change ends.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cut {
     Nothing,
     User(i64),
@@ -80,15 +80,14 @@ impl<R: Right> Commit<R> {
         nothing.run(|_, _, _| Ok(())).await
     }
 
-    /// [`Self::run_and_cut`] for a change that ends no connection.
+    /// [`Self::run_and`] for a change that ends no connection.
     pub(super) async fn run<T: Send + 'static>(
         self,
         change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<T, ApiError>
         + Send
         + 'static,
     ) -> Result<T, ApiError> {
-        self.run_and_cut(move |t, now, actor| Ok((change(t, now, actor)?, Cut::Nothing)))
-            .await
+        self.run_and(change, |answer| ready(Ok(answer))).await
     }
 
     /// Runs `write`, which returns the id of what it wrote, and answers with that as stored.
@@ -117,48 +116,74 @@ impl<R: Right> Commit<R> {
         .await
     }
 
-    /// Commits `change`, closes the connections it ends and puts it into force, then returns its
-    /// answer. All of it runs in a task of its own: the request is dropped when its client goes
-    /// away, and what is committed must take effect nevertheless.
+    /// [`Self::run_and`] for a change that ends connections.
     pub(super) async fn run_and_cut<T: Send + 'static>(
         self,
         change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<(T, Cut), ApiError>
         + Send
         + 'static,
     ) -> Result<T, ApiError> {
+        let (state, caller) = (Arc::clone(&self.state), Arc::clone(&self.caller));
+        self.run_and(change, move |(answer, cut)| {
+            close(&state.conns, &caller.identity, cut);
+            ready(Ok(answer))
+        })
+        .await
+    }
+
+    /// Commits `change`, takes the `step` that follows from what it wrote, puts it into force and
+    /// returns the answer of the step. All of it runs in a task of its own: the request is dropped
+    /// when its client goes away, and what is committed must take effect nevertheless.
+    pub(super) async fn run_and<W, T, F>(
+        self,
+        change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<W, ApiError>
+        + Send
+        + 'static,
+        step: impl FnOnce(W) -> F + Send + 'static,
+    ) -> Result<T, ApiError>
+    where
+        W: Send + 'static,
+        T: Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send,
+    {
         let Self { state, caller, .. } = self;
         let task = async move {
             let written = write::<R, _>(&state, &caller, change).await;
-            let (answer, cut) = written.inspect_err(|error| match error {
+            let written = written.inspect_err(|error| match error {
                 // Here, because the connection is being closed, and the request goes with it.
                 ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
                 _ => log("a change failed", error),
             })?;
-            let Identity {
-                conn_id,
-                user_id,
-                key_id,
-                ..
-            } = caller.identity;
-            // Before the reload, which waits for a thread and may fail: a login asks the database.
-            match cut {
-                Cut::Nothing => {}
-                Cut::User(id) => state.conns.close_user(id, Some(conn_id)),
-                Cut::Key(id) => state.conns.close_key(id, Some(conn_id)),
-            }
-            // In a tenant they are those of someone else when a service admin asks, but no
-            // connection there has the id of the one to close.
-            if cut == Cut::User(user_id) || cut == Cut::Key(key_id) {
-                // Detached: it ends by itself, whether or not anyone still waits for the answer.
-                tokio::spawn(close_later(Arc::clone(&state.conns), conn_id));
-            }
+            // Before the reload, which waits for a thread and may fail.
+            let answer = step(written).await;
             let reloaded = state.reload().await;
-            reloaded.inspect_err(|error| log("a change is stored but not in force", error))?;
-            Ok(answer)
+            let answer = answer.and_then(|answer| reloaded.map(|()| answer));
+            answer.inspect_err(|error| log("a change is stored but not in force", error))
         };
         // Detached when the request goes away; it ends by itself.
         let task = tokio::spawn(task.in_current_span());
         task.await.map_err(anyhow::Error::from)?
+    }
+}
+
+/// Closes the connections that a committed change ends. A login that comes now asks the database.
+fn close(conns: &Arc<Conns>, asking: &Identity, cut: Cut) {
+    let &Identity {
+        conn_id,
+        user_id,
+        key_id,
+        ..
+    } = asking;
+    match cut {
+        Cut::Nothing => {}
+        Cut::User(id) => conns.close_user(id, Some(conn_id)),
+        Cut::Key(id) => conns.close_key(id, Some(conn_id)),
+    }
+    // In a tenant they are those of someone else when a service admin asks, but no connection there
+    // has the id of the one to close.
+    if cut == Cut::User(user_id) || cut == Cut::Key(key_id) {
+        // Detached: it ends by itself, whether or not anyone still waits for the answer.
+        tokio::spawn(close_later(Arc::clone(conns), conn_id));
     }
 }
 

@@ -58,7 +58,7 @@ impl Args {
             let is_service = realm == Realm::Service;
             let user_id = match users::by_username(transaction, &username) {
                 Err(ApiError::NotFound) if is_service => {
-                    users::create(transaction, now, actor, &username, &username)
+                    users::create(transaction, now, actor, (&username, &username), None)
                 }
                 user => user.map(|user| user.id),
             };

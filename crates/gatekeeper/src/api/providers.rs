@@ -102,6 +102,8 @@ enum KeyChange {
 struct EndpointTest {
     reachable: bool,
     status: Option<u16>,
+    /// The tenant may use public addresses only, and the endpoint has none.
+    not_public: bool,
     duration_ms: u64,
 }
 
@@ -250,7 +252,12 @@ async fn create(
     commit: Commit,
     JsonBody(input): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    save(commit, input, providers::create).await
+    let state = Arc::clone(&commit.state);
+    save(commit, input, move |t, now, actor, name| {
+        let max = state.standing.load().max_providers;
+        providers::create(t, now, actor, name, max)
+    })
+    .await
 }
 
 async fn update(
@@ -309,6 +316,7 @@ async fn test(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<EndpointTest>, A
     Ok(Json(EndpointTest {
         reachable: test.status.is_some(),
         status: test.status.map(|status| status.as_u16()),
+        not_public: test.not_public,
         duration_ms: u64::try_from(test.duration.as_millis()).unwrap_or(u64::MAX),
     }))
 }

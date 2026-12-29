@@ -4,8 +4,8 @@
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    busy, change_and_leave, check_my_models, create_group_grant, create_policies, fixture, insert,
-    leave, publish_and_rename_a_model, request, requests, seed_accounts, seed_catalog, send,
+    busy, change_and_leave, check_my_models, create_group_grant, create_policies, insert, leave,
+    publish_and_rename_a_model, request, requests, seed_accounts, seed_catalog, send,
     send_and_leave, set_keys, shifted, sql, test_and_discover,
 };
 use futures_util::future::join_all;
@@ -25,7 +25,7 @@ use gk_proto::{
 use harness::{
     Server, detail,
     gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
-    management::{ADMIN_ROUTES, call, delete, get, post, put, refused},
+    management::{ADMIN_ROUTES, call, delete, fixture, get, post, put, refused},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
 };
@@ -56,7 +56,7 @@ pub mod api {
 
     use super::harness::{
         Client, Server, holding, in_time,
-        management::{get, post, put, refused},
+        management::{fixture, get, post, put, refused},
         until,
         upstream::{Reply, Upstream},
     };
@@ -115,14 +115,6 @@ pub mod api {
             done.then_some(())
         })
         .await;
-    }
-
-    /// `ui/shared/fixtures/<name>.json`.
-    #[expect(clippy::disallowed_methods, reason = "a small file, in a test")]
-    pub fn fixture(name: &str) -> Value {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/shared/fixtures");
-        let json = std::fs::read(format!("{folder}/{name}.json")).expect(name);
-        serde_json::from_slice(&json).expect(name)
     }
 
     /// The objects of an array without the fields that are not columns of their table.

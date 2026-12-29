@@ -19,6 +19,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, ffi};
 use tokio::{
     sync::{Semaphore, oneshot},
     task::spawn_blocking,
+    time::timeout,
 };
 use tracing::Span;
 
@@ -31,6 +32,10 @@ const SCHEMA_VERSION: u32 = 3;
 
 /// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for one read or write of a realm. They take milliseconds unless the realm keeps
+/// its database busy, and the others wait meanwhile.
+pub(crate) const DATABASE_WITHIN: Duration = Duration::from_secs(2);
 
 /// Reads at once. With one database per tenant, no tenant can take all threads of the blocking pool,
 /// which logins need too.
@@ -275,6 +280,15 @@ impl Readers {
         }
         result
     }
+}
+
+/// Waits for a read or write of a realm, but not longer than [`DATABASE_WITHIN`]. A write still runs
+/// when its turn comes.
+pub(crate) async fn in_time<T>(
+    work: impl Future<Output = rusqlite::Result<T>>,
+) -> anyhow::Result<T> {
+    let done = timeout(DATABASE_WITHIN, work).await;
+    Ok(done.context("the database is busy")??)
 }
 
 fn for_writing(conn: Connection) -> rusqlite::Result<Connection> {

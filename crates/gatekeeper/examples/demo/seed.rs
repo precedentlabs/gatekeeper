@@ -204,7 +204,7 @@ pub async fn service_admin(state: &AppState) -> anyhow::Result<Login> {
     let public_key = key.public_key().clone();
     let add = move |t: &Transaction<'_>| {
         let (now, by) = (Timestamp::now(), Actor::default());
-        let user_id = users::create(t, now, by, username, "Anna Berger")?;
+        let user_id = users::create(t, now, by, (username, "Anna Berger"), None)?;
         let key = NewKey {
             name: "laptop",
             public_key: &public_key,
@@ -256,7 +256,9 @@ fn add_people(
             requests,
         } = person;
         let user_id = match users::by_username(t, username) {
-            Err(ApiError::NotFound) => users::create(t, at, Actor::default(), username, name),
+            Err(ApiError::NotFound) => {
+                users::create(t, at, Actor::default(), (username, name), None)
+            }
             user => user.map(|user| user.id),
         }?;
         let key = NewKey {
@@ -349,7 +351,7 @@ impl Founding<'_> {
             max_running,
         } = endpoint;
         if let Entry::Vacant(entry) = self.ids.entry(("provider", provider)) {
-            entry.insert(providers::create(t, at, by, provider)?);
+            entry.insert(providers::create(t, at, by, provider, None)?);
         }
         let update = EndpointUpdate {
             name,

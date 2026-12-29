@@ -15,7 +15,7 @@ use crate::{
     error::ApiError,
     realm::Realm,
     seal::MasterKey,
-    store::tenants::{self, NewTenant},
+    store::tenants::{self, TenantUpdate},
 };
 
 /// The tenant that a new server has from the start.
@@ -28,7 +28,7 @@ fn tenants_folder(config: &Config) -> PathBuf {
     config.data_dir.join("tenants")
 }
 
-fn tenant_folder(config: &Config, id: i64) -> PathBuf {
+pub(crate) fn tenant_folder(config: &Config, id: i64) -> PathBuf {
     tenants_folder(config).join(id.to_string())
 }
 
@@ -76,44 +76,45 @@ pub fn create(config: &Config, first: &FirstTenant<'_>) -> anyhow::Result<()> {
     private_file::create(&path, host_key.as_bytes())
         .with_context(|| format!("creating the host key {}", path.display()))?;
     let &FirstTenant { slug, name } = first;
-    let first = NewTenant {
-        slug,
-        name,
-        public_only: false,
-    };
+    let terms = TenantUpdate::new(name, false);
     let service = database_path(config, Realm::Service);
     Db::create(&service, Schema::Service, |transaction| {
-        create_tenant(
-            config,
-            transaction,
-            (Timestamp::now(), Actor::default()),
-            &first,
-        )?;
+        let by = (Timestamp::now(), Actor::default());
+        create_tenant(config, transaction, by, slug, &terms)?;
         Ok(())
     })
 }
 
 /// Adds the tenant to the service's database and creates its own.
 ///
-/// Returns the id, for [`Tenants::open`](crate::tenants::Tenants::open) after the commit. Without a
-/// commit the row is gone and the id free again, so a folder that is there already is left from
-/// such a time.
+/// Returns the id. The caller commits and then calls
+/// [`Tenants::open`](crate::tenants::Tenants::open). Without a commit the row is gone and the id
+/// free again, so a folder that is there already is left from such a time.
 pub fn create_tenant(
     config: &Config,
     transaction: &Transaction<'_>,
     (now, actor): (Timestamp, Actor<'_>),
-    new: &NewTenant<'_>,
+    slug: &str,
+    terms: &TenantUpdate,
 ) -> Result<i64, ApiError> {
-    let id = tenants::create(transaction, now, actor, new)?;
+    let id = tenants::create(transaction, now, actor, slug, terms)?;
+    remove_tenant(config, id)?;
     let folder = tenant_folder(config, id);
-    match fs::remove_dir_all(&folder) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => fs::create_dir_all(&folder),
-    }
-    .with_context(|| format!("creating {}", folder.display()))?;
+    fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
     let path = database_path(config, Realm::Tenant(id));
     Db::create(&path, Schema::Tenant, |_| Ok(()))?;
     Ok(id)
+}
+
+/// Removes the folder of a tenant, if there is one.
+pub(crate) fn remove_tenant(config: &Config, id: i64) -> anyhow::Result<()> {
+    let folder = tenant_folder(config, id);
+    match fs::remove_dir_all(&folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", folder.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn host_key(config: &Config) -> anyhow::Result<PrivateKey> {

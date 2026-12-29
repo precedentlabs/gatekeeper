@@ -1,9 +1,8 @@
 //! Whom a database, its connections and its keys belong to: the service or one tenant.
 
-use std::{borrow::Cow, num::NonZeroU32, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
 use gk_proto::login;
-use jiff::Timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Realm {
@@ -38,12 +37,31 @@ pub struct Standing {
     pub slug: Arc<str>,
     pub name: Arc<str>,
     pub suspended: bool,
-    pub ends_at: Option<Timestamp>,
+    /// Unix milliseconds.
+    pub ends_at: Option<i64>,
     /// Quotas; `None` is unlimited.
-    pub max_users: Option<NonZeroU32>,
-    pub max_connections: Option<NonZeroU32>,
-    pub max_providers: Option<NonZeroU32>,
+    pub max_users: Option<u32>,
+    pub max_connections: Option<u32>,
+    pub max_providers: Option<u32>,
+    /// Whether the endpoints of its own providers are reached at public addresses only.
     pub public_only: bool,
+}
+
+/// Why nobody may be connected to a tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Suspended,
+    Ended,
+}
+
+impl Refusal {
+    /// As the audit log names it.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Suspended => "tenant_suspended",
+            Self::Ended => "tenant_ended",
+        }
+    }
 }
 
 impl Standing {

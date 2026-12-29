@@ -117,6 +117,14 @@ async fn reach(
     meter: &mut Meter,
 ) -> Result<Option<Response>, ApiError> {
     let endpoint = &*route.endpoint;
+    let client = match state.client(endpoint, false) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(endpoint = endpoint.id, cause = %error, "a request failed");
+            state.balancer.report(endpoint.id, false, Instant::now());
+            return Ok(None);
+        }
+    };
     let render = || request.body.render(&route.upstream_name);
     let body = off_runtime(request.body_bytes, render)?;
     let mut url = endpoint.url(request.operation.path);
@@ -125,9 +133,7 @@ async fn reach(
         if is_retry {
             sleep(RETRY_PAUSE).await;
         }
-        let outgoing = state
-            .shared
-            .upstream
+        let outgoing = client
             .post(url.clone())
             .headers(headers::to_upstream(
                 request.headers,
@@ -203,19 +209,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::server::testing::state;
+
+    fn client() -> reqwest::Client {
+        let client = reqwest::Client::builder().no_proxy().build();
+        client.expect("a client")
+    }
 
     #[tokio::test]
     async fn the_log_does_not_quote_the_query_of_the_client() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = state(&dir);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("a free port");
         let address = listener.local_addr().expect("bound");
-        let request = state
-            .shared
-            .upstream
-            .get(format!("http://{address}/?q=SECRET"));
+        let request = client().get(format!("http://{address}/?q=SECRET"));
         let hang_up = async { drop(listener.accept().await.expect("accepts")) };
         let (answer, ()) = tokio::join!(request.send(), hang_up);
         let error = answer.expect_err("no answer");
@@ -226,19 +231,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_died_is_not_taken_for_a_slow_endpoint() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = state(&dir);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("a free port");
         let address = listener.local_addr().expect("bound");
         // What the system reports when a host stops answering, here from the body.
         let died = io::Error::from(io::ErrorKind::TimedOut);
         let body = reqwest::Body::wrap_stream(stream::iter([Err::<Bytes, _>(died)]));
-        let request = state
-            .shared
-            .upstream
-            .post(format!("http://{address}/"))
-            .body(body);
+        let request = client().post(format!("http://{address}/")).body(body);
         let error = request.send().await.expect_err("no answer");
         assert!(error.is_timeout() && !error.is_connect(), "{error:?}");
         assert!(!is_too_slow(&error), "{error:?}");

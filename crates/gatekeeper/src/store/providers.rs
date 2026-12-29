@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params, typ
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Change, column, must_exist, name, name_is_free, policies, secret};
+use super::{Change, column, must_exist, name, name_is_free, new_id, policies, secret};
 use crate::{
     audit::Actor,
     catalog::{self, ApiSet, AuthStyle, Credential, Kind},
@@ -198,12 +198,19 @@ pub(super) fn provider_name(conn: &Connection, id: i64) -> Result<String, ApiErr
         .ok_or(ApiError::NotFound)
 }
 
-/// Returns the id of the new provider.
+/// How many of the providers are the realm's own.
+pub fn count(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.prepare_cached("SELECT count(*) FROM provider WHERE service_id IS NULL")?
+        .query_row([], |row| row.get(0))
+}
+
+/// Returns the id of the new provider. `max` is the tenant's quota of own ones.
 pub fn create(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
     name: &str,
+    max: Option<u32>,
 ) -> Result<i64, ApiError> {
     let name = name::valid(name)?;
     name_is_free(
@@ -214,7 +221,7 @@ pub fn create(
             )?
             .execute([name])?,
     )?;
-    let id = transaction.last_insert_rowid();
+    let id = new_id(transaction, count, max, "own providers")?;
     Change::created("provider", name, json!({ "name": name })).append(transaction, now, actor)?;
     Ok(id)
 }
@@ -923,7 +930,7 @@ mod tests {
             ("taken", "other", "name_taken"),
             ("empty", " ", "invalid_request"),
         ] {
-            let created = write(db, move |t| create(t, NOW, ADMIN, name)).await;
+            let created = write(db, move |t| create(t, NOW, ADMIN, name, None)).await;
             assert_eq!(created.expect_err(case).status_and_code().1, code, "{case}");
             let updated = write(db, move |t| update(t, NOW, ADMIN, local, name)).await;
             assert_eq!(updated.expect_err(case).status_and_code().1, code, "{case}");

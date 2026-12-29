@@ -118,6 +118,20 @@ const fn name_is_free(changed: usize) -> Result<(), ApiError> {
     }
 }
 
+/// The id of the row just inserted, unless there are more than `max` now. `what` names the quota.
+fn new_id(
+    transaction: &Transaction<'_>,
+    count: fn(&Connection) -> rusqlite::Result<u32>,
+    max: Option<u32>,
+    what: &'static str,
+) -> Result<i64, ApiError> {
+    let id = transaction.last_insert_rowid();
+    match max {
+        Some(max) if count(transaction)? > max => Err(ApiError::QuotaReached(what)),
+        _ => Ok(id),
+    }
+}
+
 /// `NotFound` unless `query`, a `SELECT EXISTS` over one id, says the row is there.
 fn must_exist(conn: &Connection, query: &'static str, id: i64) -> Result<(), ApiError> {
     let exists: bool = conn
@@ -208,9 +222,11 @@ pub mod testing {
     }
 
     pub async fn add_user(db: &Db, username: &'static str) -> i64 {
-        write(db, move |t| users::create(t, NOW, ADMIN, username, ""))
-            .await
-            .expect("a new user")
+        write(db, move |t| {
+            users::create(t, NOW, ADMIN, (username, ""), None)
+        })
+        .await
+        .expect("a new user")
     }
 
     pub async fn add_key(
@@ -244,7 +260,7 @@ pub mod testing {
         write(db, move |t| {
             let user_id = match users::by_username(t, "bob") {
                 Ok(user) => user.id,
-                Err(_) => users::create(t, now, ADMIN, "bob", "")?,
+                Err(_) => users::create(t, now, ADMIN, ("bob", ""), None)?,
             };
             let new = NewInvite {
                 user_id,
@@ -259,7 +275,7 @@ pub mod testing {
     }
 
     pub async fn add_provider(db: &Db, name: &'static str) -> i64 {
-        write(db, move |t| providers::create(t, NOW, ADMIN, name))
+        write(db, move |t| providers::create(t, NOW, ADMIN, name, None))
             .await
             .expect("a new provider")
     }

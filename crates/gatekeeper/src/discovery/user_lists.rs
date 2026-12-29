@@ -301,7 +301,7 @@ async fn fetch(
             Err(failure) => {
                 let status = match failure {
                     Failure::Refused(status) => Some(status),
-                    Failure::NoAnswer(_) | Failure::NotAList => None,
+                    Failure::NoAnswer(_) | Failure::NotPublic | Failure::NotAList => None,
                 };
                 log(&endpoint, Some(&token), failure);
                 Err(status)

@@ -16,14 +16,15 @@ use tracing::Span;
 
 use crate::{
     audit::{Audit, Event},
-    catalog::Catalog,
+    catalog::{Catalog, Endpoint},
     config::{Config, PublicAddress},
     conns::{self, Conns},
     db::Db,
     discovery::user_lists::UserLists,
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
-    realm::{Realm, Standing},
+    public_ip::{self, NotPublic, PublicOnly},
+    realm::{Realm, Refusal, Standing},
     seal::Cipher,
     store::settings,
     tenants::Tenants,
@@ -42,11 +43,22 @@ const MAX_USER_LISTS: usize = 16;
 /// The same for all realms together.
 const MAX_ALL_USER_LISTS: usize = 32;
 
-#[expect(clippy::disallowed_types, reason = "held while the database is read")]
-type ReloadLock = tokio::sync::Mutex<()>;
+#[expect(
+    clippy::disallowed_types,
+    reason = "held while the database is read or a tenant changed"
+)]
+pub(crate) type AsyncLock = tokio::sync::Mutex<()>;
 
 #[expect(clippy::disallowed_types, reason = "held while a change is written")]
 pub type Rights = tokio::sync::RwLock<()>;
+
+/// The clients for all requests to endpoints. [`AppState::client`] picks one.
+pub struct Upstreams {
+    any: reqwest::Client,
+    /// Connects to public addresses only. It has connections of its own, so none that `any` has
+    /// opened is used again.
+    public: reqwest::Client,
+}
 
 /// What all realms share.
 pub struct Shared {
@@ -57,8 +69,7 @@ pub struct Shared {
     pub zone: TimeZone,
     /// Every invite carries it: the setting of the service, else the config's.
     pub public_address: ArcSwap<PublicAddress>,
-    /// For all requests to endpoints.
-    pub upstream: reqwest::Client,
+    pub upstream: Upstreams,
     /// Beside [`AppState::reports`].
     pub reports: Arc<Semaphore>,
     /// Beside [`AppState::user_lists_at_once`].
@@ -84,7 +95,7 @@ impl Shared {
             public_address: ArcSwap::from_pointee(config.public_address.clone()),
             config,
             host_fingerprint,
-            upstream: upstream_client()?,
+            upstream: Upstreams::new()?,
             reports: Arc::new(Semaphore::new(MAX_ALL_REPORTS)),
             user_lists_at_once: Arc::new(Semaphore::new(MAX_ALL_USER_LISTS)),
             service_db,
@@ -117,7 +128,7 @@ pub struct AppState {
     /// Load it once per request: two loads may see different states.
     pub live: ArcSwap<Snapshot>,
     /// Keeps an older read of the database from replacing a newer one.
-    reload: ReloadLock,
+    reload: AsyncLock,
     /// Set only for the service, once they are served.
     pub tenants: OnceLock<Weak<Tenants>>,
 }
@@ -150,7 +161,7 @@ impl AppState {
                 tokens: HashMap::default(),
                 warn_percent: settings::DEFAULT_WARN_PERCENT,
             }),
-            reload: ReloadLock::default(),
+            reload: AsyncLock::default(),
             tenants: OnceLock::new(),
             shared,
         }
@@ -169,6 +180,36 @@ impl AppState {
     pub fn span(&self) -> Span {
         // The level of the worst line: a filter that hides the span would hide the name in all.
         tracing::error_span!(parent: None, "realm", name = %self.standing.load().slug)
+    }
+
+    /// Why nobody may be connected to the realm at `now`.
+    pub fn refusal(&self, now: Timestamp) -> Option<Refusal> {
+        let standing = self.standing.load();
+        if standing.suspended {
+            Some(Refusal::Suspended)
+        } else if standing
+            .ends_at
+            .is_some_and(|end| end <= now.as_millisecond())
+        {
+            Some(Refusal::Ended)
+        } else {
+            None
+        }
+    }
+
+    /// The client for a request to the endpoint, which belongs to the service if it `is_global`.
+    pub fn client(
+        &self,
+        endpoint: &Endpoint,
+        is_global: bool,
+    ) -> Result<&reqwest::Client, NotPublic> {
+        let Upstreams { any, public } = &self.shared.upstream;
+        if is_global || !self.standing.load().public_only {
+            return Ok(any);
+        }
+        // The resolver of the client sees names only.
+        public_ip::check_url(&endpoint.base_url)?;
+        Ok(public)
     }
 
     /// [`Audit::note`] for a caller that does not run in [`Self::span`].
@@ -212,15 +253,25 @@ pub async fn both_permits(
     Ok([own, Arc::clone(all).acquire_owned().await?])
 }
 
-fn upstream_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        // Between two reads: a model may think for minutes before the next byte.
-        .read_timeout(Duration::from_mins(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .context("creating the HTTP client for endpoints")
+impl Upstreams {
+    fn new() -> anyhow::Result<Self> {
+        let builder = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                // Between two reads: a model may think for minutes before the next byte.
+                .read_timeout(Duration::from_mins(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+        };
+        let context = "creating the HTTP clients for endpoints";
+        Ok(Self {
+            any: builder().build().context(context)?,
+            public: builder()
+                .dns_resolver(PublicOnly)
+                .build()
+                .context(context)?,
+        })
+    }
 }
 
 #[cfg(test)]

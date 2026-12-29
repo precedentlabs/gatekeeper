@@ -123,8 +123,10 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, Api
 }
 
 async fn create(commit: Commit, JsonBody(new): JsonBody<NewUser>) -> Result<Json<User>, ApiError> {
+    let state = Arc::clone(&commit.state);
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
-        let id = users::create(t, now, actor, &new.username, &new.display_name)?;
+        let names = (&*new.username, &*new.display_name);
+        let id = users::create(t, now, actor, names, state.standing.load().max_users)?;
         groups::set_of_user(t, now, actor, id, &new.group_ids)?;
         Ok(id)
     };

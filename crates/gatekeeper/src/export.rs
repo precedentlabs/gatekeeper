@@ -22,13 +22,13 @@ use gk_proto::private_file;
 use rusqlite::{Connection, Transaction};
 use tokio::{
     task::spawn_blocking,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
-    db::Db,
+    db::{Db, in_time},
     realm::Realm,
     state::AppState,
     store::audit::{CHUNK, Chunk, Stream},
@@ -43,10 +43,6 @@ const FULL_LOOK: Duration = Duration::from_mins(1);
 
 /// The pause of a realm after an error, such as a full disk.
 const RETRY: Duration = Duration::from_secs(10);
-
-/// How long to wait for one read or write of a realm. They take milliseconds unless the realm keeps
-/// its database busy, and the others wait meanwhile.
-const DATABASE_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long the shutdown waits for what is not exported yet; the next start goes on from there.
 const FINISH_WITHIN: Duration = Duration::from_secs(5);
@@ -80,11 +76,27 @@ pub async fn finish(tenants: &Arc<Tenants>) {
     while exporter.step().await && Instant::now() < deadline {}
 }
 
-/// Waits for a read or write of a realm, but not longer than [`DATABASE_WITHIN`]. A write still runs
-/// when its turn comes.
-async fn in_time<T>(work: impl Future<Output = rusqlite::Result<T>>) -> anyhow::Result<T> {
-    let done = timeout(DATABASE_WITHIN, work).await;
-    Ok(done.context("the database is busy")??)
+/// Waits until [`run`] has exported all that a deleted tenant has queued or written, for as long as
+/// the export fails: the log says so already.
+pub async fn catch_up(state: &AppState) {
+    if state.shared.config.audit_file.is_none() {
+        return;
+    }
+    let is_behind = |transaction: &Transaction<'_>| -> rusqlite::Result<bool> {
+        for stream in Stream::ALL {
+            let exported = stream.exported(transaction)?;
+            if stream.lines_after(transaction, None, exported)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut pause = INTERVAL / 10;
+    // A write, because it runs after everything that was queued before it.
+    while !matches!(state.db.write(is_behind).await, Ok(false)) {
+        sleep(pause).await;
+        pause = RETRY.min(pause * 2);
+    }
 }
 
 struct Exporter {
@@ -339,10 +351,12 @@ mod tests {
     use std::sync::mpsc;
 
     use serde_json::{Map, Value};
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
         audit::{Actor, Event, Kind, Severity},
+        db::DATABASE_WITHIN,
         files,
         server::{
             self,

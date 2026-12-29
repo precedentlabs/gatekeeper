@@ -1,7 +1,6 @@
 //! Starting and stopping the server.
 
 use std::{
-    iter,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -9,6 +8,7 @@ use std::{
 
 use anyhow::Context as _;
 use gk_proto::crypto;
+use jiff::Timestamp;
 use russh::keys::PrivateKey;
 use tokio::{net::TcpListener, task::spawn_blocking, time::interval};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -23,11 +23,12 @@ use crate::{
     retention,
     ssh::{self, Timing},
     state::{AppState, Shared},
-    store,
+    store::{self, tenants::Tenant},
     tenants::{Served, Tenants, open_tenant},
 };
 
-/// How often counts of repeated refusals are written and unused readers closed.
+/// How often tenants that are over are looked for, counts of repeated refusals written and unused
+/// readers closed.
 const HOUSEKEEPING: Duration = Duration::from_secs(5);
 
 /// A server that accepts connections. Dropping it leaves the server running.
@@ -51,20 +52,31 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
     let Loaded {
         service,
         tenants,
+        deleted,
         host_key,
     } = loaded;
-    for state in iter::once(&service).chain(&tenants) {
-        let slug = Arc::clone(&state.standing.load().slug);
-        let context = || format!("reading the policies of {slug}");
-        let reloaded = state.reload().instrument(state.span()).await;
-        reloaded.with_context(context)?;
+    let service = in_force(service).await?;
+    let (mut served, mut failure) = (Vec::with_capacity(tenants.len()), None);
+    for tenant in tenants {
+        let tenant = async { in_force(tenant?).await };
+        match tenant.await {
+            Ok(tenant) => served.push(tenant),
+            Err(error) => {
+                let text = format!("{error:#}");
+                tracing::error!(error = text, "a tenant is not served");
+                failure = Some(error);
+            }
+        }
+    }
+    if let (true, Some(failure)) = (served.is_empty(), failure) {
+        return Err(failure);
     }
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("listening on {listen}"))?;
     let address = listener.local_addr().context("reading the own address")?;
 
-    let tenants = Tenants::new(Served::new(service), tenants.into_iter().map(Served::new));
+    let tenants = Tenants::new(service, served);
     let (stop, tasks) = (CancellationToken::new(), TaskTracker::new());
     let join = join::router(Arc::clone(&tenants));
     let server = ssh::Server::new(Arc::clone(&tenants), join, host_key, timing, stop.clone());
@@ -79,6 +91,9 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
         stop.clone()
             .run_until_cancelled_owned(retention::run(Arc::clone(&tenants))),
     );
+    for (id, state) in deleted {
+        tenants.close_deleted(id, state);
+    }
     Ok(Running {
         address,
         tenants,
@@ -87,10 +102,20 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
     })
 }
 
+async fn in_force(state: Arc<AppState>) -> anyhow::Result<Served> {
+    let context = || format!("reading the policies of {}", state.standing.load().slug);
+    let reloaded = state.reload().instrument(state.span()).await;
+    reloaded.with_context(context)?;
+    Ok(Served::new(state))
+}
+
 /// What the data folder holds.
 struct Loaded {
     service: Arc<AppState>,
-    tenants: Vec<Arc<AppState>>,
+    /// An error names the tenant whose database cannot be opened.
+    tenants: Vec<anyhow::Result<Arc<AppState>>>,
+    /// Deleted ones whose folders are still there, `None` when the database cannot be opened.
+    deleted: Vec<(i64, Option<Arc<AppState>>)>,
     host_key: PrivateKey,
 }
 
@@ -99,8 +124,10 @@ fn load(config: Config) -> anyhow::Result<Loaded> {
     let host_key = files::host_key(&config)?;
     let key = files::master_key(&config)?;
     let host_fingerprint = crypto::fingerprint(host_key.public_key());
-    let tenants = service_db
-        .read_blocking(store::tenants::list)
+    let (tenants, deleted) = service_db
+        .read_blocking(|conn| -> rusqlite::Result<_> {
+            Ok((store::tenants::list(conn)?, store::tenants::deleted(conn)?))
+        })
         .context("reading the tenants")?;
     let shared = Arc::new(Shared::new(
         config,
@@ -113,11 +140,20 @@ fn load(config: Config) -> anyhow::Result<Loaded> {
         service_db,
         key.cipher(Realm::Service),
     );
-    let tenants = tenants
-        .into_iter()
-        .map(|tenant| open_tenant(Arc::clone(&shared), &key, tenant).map(Arc::new));
+    let open = |tenant: &Tenant| {
+        open_tenant(Arc::clone(&shared), &key, tenant.id, tenant.into()).map(Arc::new)
+    };
+    let is_there = |tenant: &&Tenant| files::tenant_folder(&shared.config, tenant.id).exists();
+    let deleted = deleted.iter().filter(is_there).map(|tenant| {
+        let opened = open(tenant).inspect_err(|error| {
+            let error = format!("{error:#}");
+            tracing::error!(error, "a deleted tenant is removed without a last export");
+        });
+        (tenant.id, opened.ok())
+    });
     Ok(Loaded {
-        tenants: tenants.collect::<anyhow::Result<_>>()?,
+        tenants: tenants.iter().map(open).collect(),
+        deleted: deleted.collect(),
         service: Arc::new(service),
         host_key,
     })
@@ -127,6 +163,7 @@ async fn keep_house(tenants: Arc<Tenants>) {
     let mut ticks = interval(HOUSEKEEPING);
     loop {
         ticks.tick().await;
+        tenants.close_ended(Timestamp::now());
         let realms = tenants.realms();
         for state in &realms {
             state.span().in_scope(|| state.audit.write_due());
@@ -253,7 +290,7 @@ pub mod testing {
             mut tenants,
             ..
         } = load(config).expect("a data folder");
-        (service, tenants.remove(0))
+        (service, tenants.remove(0).expect("a database"))
     }
 
     /// Moves the clock of tokio on, which then runs as before. A clock that stands would jump to the
@@ -279,7 +316,6 @@ pub mod testing {
 mod tests {
     use std::{fs, io, net::Ipv4Addr};
 
-    use jiff::Timestamp;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpStream,
@@ -287,10 +323,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::store::{
-        audit::Stream,
-        providers::{self, EndpointUpdate},
-        testing::{ADMIN, NOW, add_entries, add_provider, endpoint, ids, write},
+    use crate::{
+        conns::Holder,
+        store::{
+            audit::Stream,
+            providers::{self, EndpointUpdate},
+            testing::{ADMIN, NOW, add_entries, add_provider, endpoint, ids, write},
+        },
     };
 
     /// Waits until the server closes the connection.
@@ -402,6 +441,25 @@ mod tests {
             sleep(Duration::from_millis(20)).await;
         }
         running.shutdown().await.expect("stops");
+    }
+
+    #[tokio::test]
+    async fn the_connections_of_a_tenant_that_has_ended_are_closed_every_few_seconds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = testing::tenants(&dir);
+        let state = Arc::clone(&tenants.get("acme").expect("a tenant").state);
+        let holder = Holder {
+            user_id: 1,
+            key_id: 1,
+        };
+        let conn = state.conns.register(holder, None).expect("the first one");
+        state.standing.store(Arc::new(Standing {
+            ends_at: Some(0),
+            ..Standing::service()
+        }));
+        let closed = conn.close.run_until_cancelled(keep_house(tenants));
+        let closed = timeout(Duration::from_secs(10), closed).await;
+        closed.expect("the connection is closed");
     }
 
     #[tokio::test]

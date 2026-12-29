@@ -442,6 +442,25 @@ test.each([
     "bob changed endpoint “openai”: API key changed",
   ],
   [
+    "changed terms of an organization, whose contact data is not in the log",
+    event("admin.changed", {
+      ...bob,
+      target: "globex",
+      detail: {
+        object: "tenant",
+        old: { ends_at: null },
+        new: {
+          ends_at: Date.UTC(2026, 11, 1, 12),
+          company: "changed",
+          contact: "changed",
+          email: "changed",
+          note: "changed",
+        },
+      },
+    }),
+    "bob changed organization “globex”: ends_at none → Dec 1, 2026, company changed, contact changed, email changed, note changed",
+  ],
+  [
     "a deletion on the server host",
     event("admin.changed", {
       target: "eve",

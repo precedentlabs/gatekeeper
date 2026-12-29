@@ -170,6 +170,7 @@ const OBJECTS: Words<"admin.changed" | "token.changed", "object"> = {
   price: "prices of",
   policy: "policy",
   setting: "settings",
+  tenant: "organization",
   token: "token",
 };
 
@@ -237,6 +238,7 @@ const newHost = (value: unknown) => `user tokens of the provider ${word(NEW_HOST
 function field(key: string, value: unknown): string {
   if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
+  if (key === "ends_at" && value !== null) return number(value, formatDate);
   return key.startsWith("price_") && typeof value === "number"
     ? formatUsd(value)
     : show(value, Infinity);
@@ -295,8 +297,8 @@ function difference(key: string, before: unknown, after: unknown): string {
       : `link ${whole(before)} → ${whole(after)}`;
   }
   if (type === "block") return block(before as AuditedBlock, after as AuditedBlock);
-  // Up to 1,000 characters; the details of the entry have both texts.
-  if (key === "description") return "description changed";
+  // A description is long, and contact data is not in the log.
+  if (["description", "company", "contact", "email", "note"].includes(key)) return `${key} changed`;
   if (Array.isArray(before) && Array.isArray(after)) {
     const missing = (from: unknown[], other: unknown[]) =>
       from.filter((value) => !other.some((o) => isSame(o, value))).map(item);

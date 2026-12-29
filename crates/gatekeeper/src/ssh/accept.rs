@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use russh::{Disconnect, server::start_stream};
 use serde_json::Map;
@@ -127,7 +128,7 @@ impl Server {
 enum End {
     Client,
     Keepalive,
-    /// The user was disabled, or the key deleted or changed.
+    /// The tenant was suspended or is over, the user was disabled, or the key deleted or changed.
     Revoked,
     Shutdown,
 }
@@ -236,8 +237,9 @@ impl Connection {
             End::Revoked => {
                 let fingerprint = Arc::clone(&login.identity.key_fingerprint);
                 let owner = state.db.read(move |conn| keys::owner(conn, &fingerprint));
-                match owner.await {
-                    Ok(Some(owner)) if !owner.enabled => "disabled",
+                match (state.refusal(Timestamp::now()), owner.await) {
+                    (Some(refusal), _) => refusal.reason(),
+                    (None, Ok(Some(owner))) if !owner.enabled => "disabled",
                     _ => "key_removed",
                 }
             }

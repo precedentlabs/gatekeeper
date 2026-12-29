@@ -1,5 +1,7 @@
 //! `/service`: what a service admin manages, and their way into the admin routes of every tenant.
 
+mod tenants;
+
 use std::sync::{Arc, Weak};
 
 use axum::{
@@ -13,13 +15,14 @@ use serde_json::Map;
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
 
-use super::{Caller, Ids, audit, models, prices, providers, settings, users};
+use super::{Caller, Commit, Ids, JsonBody, audit, models, prices, providers, settings, users};
 use crate::{
     audit::{Event, Kind, Severity},
     error::ApiError,
     realm::Realm,
     ssh::Identity,
     state::AppState,
+    tenants::Tenants,
 };
 
 /// Without a check of the key: the login lets only admin keys into the service.
@@ -30,6 +33,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(prices::routes())
         .merge(providers::routes())
         .merge(settings::routes())
+        .merge(tenants::routes())
         .merge(users::routes())
         .route("/tenants/{slug}/admin/{*path}", any(in_tenant))
 }
@@ -44,6 +48,12 @@ async fn refuse(State(state): State<Arc<AppState>>, caller: Caller) -> ApiError 
     ApiError::ServiceAdminRequired
 }
 
+/// Those that the service serves.
+fn served(state: &AppState) -> Result<Arc<Tenants>, ApiError> {
+    let tenants = state.tenants.get().and_then(Weak::upgrade);
+    tenants.ok_or(ApiError::NotFound)
+}
+
 /// Lets the tenant's own router answer, as if its admin had asked, but with the service admin's
 /// [`Identity`].
 async fn in_tenant(
@@ -52,9 +62,7 @@ async fn in_tenant(
     Ids((slug, _)): Ids<(String, String)>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let tenants = state.tenants.get().and_then(Weak::upgrade);
-    let tenant = tenants.and_then(|tenants| tenants.get(&slug));
-    let tenant = tenant.ok_or(ApiError::NotFound)?;
+    let tenant = served(&state)?.get(&slug).ok_or(ApiError::NotFound)?;
     if let Realm::Tenant(id) = tenant.state.realm
         && state.conns.first_visit(identity.conn_id, id)
     {

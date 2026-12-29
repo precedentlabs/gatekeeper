@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Change, keep_an_admin, name, name_is_free, policies};
+use super::{Change, keep_an_admin, name, name_is_free, new_id, policies};
 use crate::{audit::Actor, error::ApiError};
 
 #[derive(Serialize)]
@@ -68,13 +68,18 @@ pub fn by_username(conn: &Connection, username: &str) -> Result<User, ApiError> 
     .ok_or(ApiError::NotFound)
 }
 
-/// Creates an enabled user and returns its id.
+pub fn count(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.prepare_cached("SELECT count(*) FROM user")?
+        .query_row([], |row| row.get(0))
+}
+
+/// Creates an enabled user and returns its id. `max` is the tenant's quota.
 pub fn create(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
-    username: &str,
-    display_name: &str,
+    (username, display_name): (&str, &str),
+    max: Option<u32>,
 ) -> Result<i64, ApiError> {
     if !username::is_valid(username) {
         return Err(ApiError::InvalidRequest(username::RULE));
@@ -88,7 +93,7 @@ pub fn create(
             )?
             .execute(params![username, display_name, now.as_millisecond()])?,
     )?;
-    let id = transaction.last_insert_rowid();
+    let id = new_id(transaction, count, max, "users")?;
     Change::created("user", username, audited(display_name, true)).append(
         transaction,
         now,
@@ -159,7 +164,7 @@ mod tests {
     async fn each_change_is_audited_once() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
-        let id = write(&db, |t| create(t, NOW, ADMIN, "bob", "Bob"))
+        let id = write(&db, |t| create(t, NOW, ADMIN, ("bob", "Bob"), None))
             .await
             .expect("a new user");
         for (display_name, enabled) in [("Bob", false), ("Bob", false), ("Robert", true)] {
@@ -192,12 +197,12 @@ mod tests {
     async fn refused_changes_leave_no_entry() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
-        write(&db, |t| create(t, NOW, ADMIN, "bob", ""))
+        write(&db, |t| create(t, NOW, ADMIN, ("bob", ""), None))
             .await
             .expect("a new user");
-        let taken = write(&db, |t| create(t, NOW, ADMIN, "bob", "")).await;
+        let taken = write(&db, |t| create(t, NOW, ADMIN, ("bob", ""), None)).await;
         assert!(matches!(taken, Err(ApiError::NameTaken)));
-        let invalid = write(&db, |t| create(t, NOW, ADMIN, "Bob", "")).await;
+        let invalid = write(&db, |t| create(t, NOW, ADMIN, ("Bob", ""), None)).await;
         assert!(matches!(
             invalid,
             Err(ApiError::InvalidRequest(username::RULE))

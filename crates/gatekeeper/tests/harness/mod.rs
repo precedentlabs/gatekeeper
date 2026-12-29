@@ -27,7 +27,7 @@ use gatekeeper::{
     store::{
         invites::{self, NewInvite},
         keys::{self, NewKey},
-        tenants::NewTenant,
+        tenants::{self, TenantUpdate},
         users,
     },
     tenants::Served,
@@ -44,7 +44,7 @@ use rusqlite::Transaction;
 use russh::keys::PrivateKey;
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::time::{sleep, timeout};
+use tokio::time::{advance, pause, resume, sleep, timeout};
 
 /// The slug of the tenant that every server has.
 pub const TENANT: &str = "a";
@@ -94,9 +94,8 @@ impl Server {
         }
     }
 
-    /// Ends the server and starts it again on the same data folder, on another port: tunnels to it
-    /// have to be made anew.
-    pub async fn restart(self) -> Self {
+    /// Stops the server and starts it again after `meanwhile` has changed its folder.
+    pub async fn restart(self, meanwhile: impl FnOnce(&Config)) -> Self {
         let Self {
             running,
             first,
@@ -108,6 +107,7 @@ impl Server {
         in_time("the shutdown", running.shutdown())
             .await
             .expect("stops");
+        meanwhile(&config);
         Self::run(dir, config, timing).await
     }
 
@@ -138,16 +138,13 @@ impl Server {
         let service = self.realm(login::SERVICE);
         let shared = Arc::clone(&service.shared);
         let created = service.db.write(move |t| {
-            let new = NewTenant {
-                slug,
-                name: slug,
-                public_only: false,
-            };
             let by = (Timestamp::now(), Actor::default());
-            server::create_tenant(&shared.config, t, by, &new)
+            let terms = TenantUpdate::new(slug, false);
+            let id = server::create_tenant(&shared.config, t, by, slug, &terms)?;
+            tenants::get(t, id)
         });
-        let id = created.await.expect("a free slug");
-        let opened = self.running.tenants().open(id).await;
+        let created = created.await.expect("a free slug");
+        let opened = self.running.tenants().open(&created).await;
         opened.expect("the new tenant starts");
         self.realm(slug)
     }
@@ -171,7 +168,7 @@ impl Server {
         let username = username.to_owned();
         write(&state, move |t| match users::by_username(t, &username) {
             Err(ApiError::NotFound) => {
-                users::create(t, Timestamp::now(), Actor::default(), &username, "")
+                users::create(t, Timestamp::now(), Actor::default(), (&username, ""), None)
             }
             user => user.map(|user| user.id),
         })
@@ -319,6 +316,11 @@ impl Client {
         self.reached("connected", is_connected).await;
     }
 
+    /// Waits until the tunnel has given up.
+    pub async fn failed(&self) -> TunnelState {
+        self.reached("failed", is_failed).await
+    }
+
     /// Waits until the tunnel is in a state that `is_expected`.
     pub async fn reached(
         &self,
@@ -330,6 +332,10 @@ impl Client {
             .expect("the tunnel is alive")
             .clone()
     }
+}
+
+pub const fn is_failed(state: &TunnelState) -> bool {
+    matches!(state, TunnelState::Failed { .. })
 }
 
 /// Sends a request that is refused. Returns the status and the error code.
@@ -373,4 +379,11 @@ pub async fn until<T>(what: &str, mut ask: impl AsyncFnMut() -> Option<T>) -> T 
         }
     })
     .await
+}
+
+/// Moves the clock of tokio on, which then runs as before: tasks go on by real time.
+pub async fn pass(time: Duration) {
+    pause();
+    advance(time).await;
+    resume();
 }

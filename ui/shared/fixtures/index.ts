@@ -420,7 +420,12 @@ export const golden = {
 
   token_check: { outcome: "accepted" } satisfies TokenCheck,
 
-  endpoint_test: { reachable: true, status: 200, duration_ms: 143 } satisfies EndpointTest,
+  endpoint_test: {
+    reachable: true,
+    status: 200,
+    not_public: false,
+    duration_ms: 143,
+  } satisfies EndpointTest,
 
   models: [
     {

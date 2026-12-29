@@ -84,9 +84,9 @@ None. The pinned seams below take its place.
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
 | `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
-| `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`: a tenant's row and database |
+| `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`, `remove_tenant`: a tenant's row, folder and database |
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
-| `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; a tenant added while the server runs |
+| `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
@@ -122,6 +122,7 @@ None. The pinned seams below take its place.
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
+| `api/service/tenants.rs` | `/service/tenants` |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
@@ -790,9 +791,9 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 ```rust
 // realm.rs
 #[derive(Clone, Copy, PartialEq, Eq, Hash)] pub enum Realm { Service, Tenant(i64) }
-pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<Timestamp>,
-    pub max_users: Option<NonZeroU32>, pub max_connections: Option<NonZeroU32>,
-    pub max_providers: Option<NonZeroU32>, pub public_only: bool }
+pub struct Standing { pub slug: Arc<str>, pub name: Arc<str>, pub suspended: bool, pub ends_at: Option<i64>, // unix ms
+    pub max_users: Option<u32>, pub max_connections: Option<u32>, pub max_providers: Option<u32>, // 0 is allowed
+    pub public_only: bool }
 
 // state.rs
 pub struct Shared {
@@ -815,14 +816,18 @@ pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: A
 
 // tenants.rs
 pub struct Served { pub state: Arc<AppState>, pub router: Router }
-pub struct Tenants { pub service: Served, /* ArcSwap<HashMap<Arc<str>, Arc<Served>>>, change lock, TaskTracker, stop */ }
+pub struct Tenants { pub service: Arc<Served>, /* ArcSwap<Realms>: those served by slug, and the deleted ones that are still closing; change lock, TaskTracker, stop */ }
 impl Tenants { pub fn new(service: Served, tenants: impl IntoIterator<Item = Served>) -> Arc<Self>;
-    pub fn get(&self, slug: &str) -> Option<Arc<Served>>; pub fn realms(&self) -> Vec<Arc<AppState>>; }
+    pub fn get(&self, slug: &str) -> Option<Arc<Served>>; pub fn realms(&self) -> Vec<Arc<AppState>>;
+    pub async fn turn(&self) -> OwnedMutexGuard<()>;   // held from before the commit of a tenant's change until it is in force
+    pub async fn open(&self, tenant: &Tenant) -> anyhow::Result<()>; pub fn apply(&self, tenant: &Tenant);
+    pub fn close_ended(&self, now: Timestamp); pub fn close(self: &Arc<Self>, id: i64) -> JoinHandle<()>; }
+// open, apply and close are the step of `Commit::run_and`: after the commit, before the reload of the service, which may fail
 
 // ssh/identity.rs: Identity gains `realm: Realm`; for a service admin `username` is "service/<name>"
 // Actor::from(&Identity): user_id is None for a service admin, in every log
 // conns.rs: one `Conns` per realm, all with Shared.conn_ids
-pub fn register(self: &Arc<Self>, who: Holder, max: Option<NonZeroU32>) -> Result<ConnGuard, Full>; // Full::{Key, Tenant}
+pub fn register(self: &Arc<Self>, who: Holder, max: Option<u32>) -> Result<ConnGuard, Full>; // Full::{Key, Tenant}
 pub struct Holder { pub user_id: i64, pub key_id: i64, pub ends_at: Option<Timestamp> }
 pub fn close_all(&self);  pub fn close_ended(&self, now: Timestamp);  pub fn first_visit(&self, conn_id: u64, tenant: i64) -> bool;
 
@@ -969,12 +974,12 @@ type Me = { role: 'user' | 'admin' | 'service'; user_id: number; username: strin
 type User   // gains ends_at: number | null; UserCreate and UserUpdate require it
 type BlockSettings   // gains budget, tokens_in, tokens_out: Limit | null
 
-// GET, POST /service/tenants; PUT, DELETE /service/tenants/{slug}
-type TenantUpdate = { name: string; company: string; contact: string; email: string; note: string; suspended: boolean; ends_at: number | null;
+// GET, POST /service/tenants; PUT, DELETE /service/tenants/{slug}; PUT …/{slug}/suspended { suspended: boolean }
+type TenantUpdate = { name: string; company: string; contact: string; email: string; note: string; ends_at: number | null;
                       max_users: Limit; max_connections: Limit; max_providers: Limit; public_only: boolean }
-type TenantCreate = Omit<TenantUpdate, 'suspended'> & { slug: string }
-type Tenant = TenantUpdate & { id: number; slug: string; created_at: number; status: 'active' | 'suspended' | 'ended' | 'unavailable';
-                               users: number; connections: number; providers: number }
+type TenantCreate = TenantUpdate & { slug: string }
+type Tenant = TenantUpdate & { suspended: boolean; id: number; slug: string; created_at: number; status: 'active' | 'suspended' | 'ended' | 'unavailable';
+                               users: number | null; connections: number; providers: number | null } // null: not countable now
 
 // GET /service/tenants/{slug}/assignments; PUT, DELETE …/assignments/{provider_id}. budget is micro-USD
 type AssignmentInput = { models: 'all' | number[]; rpm: Limit; concurrency: Limit; budget: Limit; tokens_in: Limit; tokens_out: Limit;
@@ -1085,7 +1090,7 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 | Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
 | Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
 | End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
-| Delete | Set `deleted_at`, remove from the registry, wait for its records task, flush ledger, audit and export, close the database, remove the folder | Start removes folders of rows with `deleted_at` |
+| Delete | Set `deleted_at`, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
 
 **Shutdown order:** connections → each tenant's records task → ledger flush → audit counts of all realms → export → tenant databases → `service.db` last.
 

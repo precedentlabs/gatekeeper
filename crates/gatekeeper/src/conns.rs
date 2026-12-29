@@ -1,11 +1,8 @@
 //! Live tunnel connections, so that a disabled user or a deleted key is cut off at once.
 
-use std::{
-    num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 use foldhash::{HashMap, HashSet};
@@ -76,18 +73,15 @@ impl Conns {
     }
 
     /// Fails when the key or, with `max`, all together have too many connections. Otherwise read
-    /// the key's row again after this: a change committed before it did not see the entry.
-    pub fn register(
-        self: &Arc<Self>,
-        holder: Holder,
-        max: Option<NonZeroU32>,
-    ) -> Result<ConnGuard, Full> {
+    /// the key's row and the tenant's standing again after this: a change made before it did not see
+    /// the entry.
+    pub fn register(self: &Arc<Self>, holder: Holder, max: Option<u32>) -> Result<ConnGuard, Full> {
         let mut open = self.open.lock();
         let of_key = |conn: &&Conn| conn.holder.key_id == holder.key_id;
         if open.values().filter(of_key).count() >= MAX_PER_KEY {
             return Err(Full::Key);
         }
-        if max.is_some_and(|max| open.len() >= max.get() as usize) {
+        if max.is_some_and(|max| open.len() >= max as usize) {
             return Err(Full::Tenant);
         }
         let conn_id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -116,8 +110,18 @@ impl Conns {
         self.close(|id, conn| conn.holder.key_id == key_id && Some(id) != spared);
     }
 
+    /// Call after the tenant's standing has changed.
+    pub fn close_all(&self) {
+        self.close(|_, _| true);
+    }
+
     pub fn close_conn(&self, conn_id: u64) {
         self.close(|id, _| id == conn_id);
+    }
+
+    /// How many connections are open.
+    pub fn count(&self) -> usize {
+        self.open.lock().len()
     }
 
     /// Whether this is the first time that a service admin's connection opens the tenant.
@@ -176,6 +180,8 @@ mod tests {
         conns.close_user(4, None);
         assert!(key.close.is_cancelled() && user.close.is_cancelled());
         assert!(!other.close.is_cancelled());
+        conns.close_all();
+        assert!(other.close.is_cancelled());
     }
 
     #[test]
@@ -199,7 +205,7 @@ mod tests {
             user_id: 1,
             key_id: 10,
         };
-        let refused = conns.register(holder, NonZeroU32::new(16)).err();
+        let refused = conns.register(holder, Some(16)).err();
         assert_eq!(refused, Some(Full::Key), "one too many");
         let other = register(&conns, 1, 11);
         open.pop();
@@ -214,7 +220,7 @@ mod tests {
     #[test]
     fn all_keys_together_have_at_most_the_quota() {
         let conns = Arc::new(Conns::new(ids(STARTED)));
-        let register = |key_id| conns.register(Holder { user_id: 1, key_id }, NonZeroU32::new(2));
+        let register = |key_id| conns.register(Holder { user_id: 1, key_id }, Some(2));
         let first = register(1).expect("below the quota");
         let _second = register(2).expect("below the quota");
         assert_eq!(register(3).err(), Some(Full::Tenant));
