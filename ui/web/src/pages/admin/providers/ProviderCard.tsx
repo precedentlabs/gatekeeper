@@ -33,7 +33,8 @@ export function useDiscovery() {
     run: ({ id, name }: Endpoint) =>
       discover.mutateAsync(id).then(
         ({ discovered }) => {
-          toast.success(`${name}: ${discovered.length} models discovered`);
+          const count = discovered.length;
+          toast.success(`${name}: ${count} ${count === 1 ? "model" : "models"} discovered`);
         },
         (error: Error) => {
           toast.error(`${name}: ${error.message}`);
