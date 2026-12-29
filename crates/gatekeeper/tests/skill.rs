@@ -92,6 +92,7 @@ pub mod skill {
 
     pub fn no_limits() -> Value {
         json!({"rpm": null, "concurrency": null, "windows": null, "qos": null,
+               "budget": null, "tokens_in": null, "tokens_out": null,
                "all_models": false, "counting": "per_member"})
     }
 

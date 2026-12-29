@@ -6,7 +6,7 @@ use axum::{
     Json,
     response::{IntoResponse, Response},
 };
-use gk_policy::{Denial, GraphError};
+use gk_policy::{Denial, GraphError, MonthlyKind};
 use http::{StatusCode, header::RETRY_AFTER};
 use serde::Serialize;
 use uuid::Uuid;
@@ -107,6 +107,24 @@ fn denial_message(denial: &Denial) -> String {
         ),
         Denial::OutsideWindow { opens: None } => "This model is closed at this time.".to_owned(),
         Denial::Concurrency => "Too many requests for this model are running.".to_owned(),
+        Denial::Monthly {
+            kind,
+            resets,
+            by_assignment,
+        } => {
+            let whose = if *by_assignment {
+                "Your organization's"
+            } else {
+                "The"
+            };
+            let what = match kind {
+                MonthlyKind::Budget => "budget",
+                MonthlyKind::TokensIn => "limit of input tokens",
+                MonthlyKind::TokensOut => "limit of output tokens",
+            };
+            let day = resets.strftime("%-d %B %Y");
+            format!("{whose} monthly {what} is used up. It starts again on {day}.")
+        }
         Denial::Rate { .. } => "Too many requests for this model in the last minute.".to_owned(),
     }
 }
@@ -174,6 +192,9 @@ impl ApiError {
             }
             Self::Denied(Denial::Concurrency) => {
                 (StatusCode::TOO_MANY_REQUESTS, "concurrency_limit_exceeded")
+            }
+            Self::Denied(Denial::Monthly { .. }) => {
+                (StatusCode::FORBIDDEN, "monthly_limit_reached")
             }
             Self::Denied(Denial::Rate { .. }) => {
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
@@ -337,6 +358,15 @@ mod tests {
         ApiError::Denied(Denial::Rate { retry_in })
     }
 
+    fn used_up(kind: MonthlyKind, by_assignment: bool) -> ApiError {
+        let resets = "2027-02-01T00:00[Europe/Berlin]";
+        ApiError::Denied(Denial::Monthly {
+            kind,
+            resets: resets.parse().expect("a valid time"),
+            by_assignment,
+        })
+    }
+
     fn broken_link() -> ApiError {
         ApiError::InvalidPolicy(GraphError {
             block: Some(Uuid::from_u128(5)),
@@ -368,6 +398,10 @@ mod tests {
             (
                 closed,
                 "403 outside_time_window invalid_request_error permission_error -",
+            ),
+            (
+                used_up(MonthlyKind::Budget, false),
+                "403 monthly_limit_reached invalid_request_error permission_error -",
             ),
             (
                 rate(HOUR),
@@ -559,6 +593,27 @@ mod tests {
                 answer(&ApiError::Denied(Denial::NoAccess), dialect).await,
                 answer(&ApiError::ModelNotFound, dialect).await,
                 "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_used_up_month_names_the_limit_and_when_it_starts_again() {
+        use MonthlyKind::{Budget, TokensIn, TokensOut};
+        for (kind, by_assignment, expected) in [
+            (Budget, false, "The monthly budget"),
+            (TokensIn, false, "The monthly limit of input tokens"),
+            (TokensOut, false, "The monthly limit of output tokens"),
+            (Budget, true, "Your organization's monthly budget"),
+            (
+                TokensIn,
+                true,
+                "Your organization's monthly limit of input tokens",
+            ),
+        ] {
+            assert_eq!(
+                used_up(kind, by_assignment).to_string(),
+                format!("{expected} is used up. It starts again on 1 February 2027.")
             );
         }
     }

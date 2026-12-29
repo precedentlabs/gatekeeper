@@ -23,6 +23,9 @@ test.each<[BlockSettings["windows"], string | null]>([
     concurrency: null,
     windows,
     qos: null,
+    budget: null,
+    tokens_in: null,
+    tokens_out: null,
     all_models: false,
     counting: "per_member",
   };

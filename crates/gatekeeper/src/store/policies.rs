@@ -373,7 +373,7 @@ mod tests {
         }
         let block = |rpm: &str| {
             format!(
-                r#""block {}":{{"all_models":false,"concurrency":null,"counting":"per_member","kind":"model","name":"qwen","qos":null,"rpm":{rpm},"windows":null}}"#,
+                r#""block {}":{{"all_models":false,"budget":null,"concurrency":null,"counting":"per_member","kind":"model","name":"qwen","qos":null,"rpm":{rpm},"tokens_in":null,"tokens_out":null,"windows":null}}"#,
                 ids[3]
             )
         };

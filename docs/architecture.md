@@ -59,7 +59,8 @@ None. The pinned seams below take its place.
 | `graph.rs` | `validate` |
 | `compile.rs` | `Engine`, `Compiled`, path expansion |
 | `window.rs` | Time-window open/next-open |
-| `counters.rs` | `Counters`, `Permit`, RPM log, running slots |
+| `counters.rs` | `Counters`, `Permit`: running slots, RPM log and monthly use of blocks and assignments |
+| `month.rs` | `Month`, `Monthly`, `MonthlyKind`: what is limited per calendar month |
 | `admit.rs` | Check order and path choice |
 | `describe.rs` | Effective limits, current use, QoS class |
 
@@ -858,7 +859,7 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 ```
 
 - **Take, under the tenant's one lock:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
-- **Month:** a request counts in the month it was admitted. The entry keeps label and end; a zone change with the same label keeps the sum; a clock set back never resets it.
+- **Month:** a request counts in the month it was admitted. The entry keeps the label, its end follows from the present timezone; a zone change with the same label keeps the sum; a clock set back never resets it.
 - **An assignment is always counted**, also without a limit, so a budget set later covers the whole month. Its key is the service's provider id, so withdrawing and assigning again resets nothing.
 
 ## Balancer

@@ -1,0 +1,116 @@
+//! What is limited per calendar month, and the months.
+
+use std::{fmt, str::FromStr};
+
+use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
+use serde::Serialize;
+
+/// One value for each thing that is limited per month.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Monthly<T> {
+    pub budget: T,
+    pub tokens_in: T,
+    pub tokens_out: T,
+}
+
+/// Nano-USD and tokens.
+pub type Spent = Monthly<u64>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonthlyKind {
+    Budget,
+    TokensIn,
+    TokensOut,
+}
+
+impl MonthlyKind {
+    pub const ALL: [Self; 3] = [Self::Budget, Self::TokensIn, Self::TokensOut];
+}
+
+impl<T> Monthly<T> {
+    pub const fn get(&self, kind: MonthlyKind) -> &T {
+        match kind {
+            MonthlyKind::Budget => &self.budget,
+            MonthlyKind::TokensIn => &self.tokens_in,
+            MonthlyKind::TokensOut => &self.tokens_out,
+        }
+    }
+
+    pub(crate) const fn get_mut(&mut self, kind: MonthlyKind) -> &mut T {
+        match kind {
+            MonthlyKind::Budget => &mut self.budget,
+            MonthlyKind::TokensIn => &mut self.tokens_in,
+            MonthlyKind::TokensOut => &mut self.tokens_out,
+        }
+    }
+
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> Monthly<U> {
+        Monthly {
+            budget: f(self.budget),
+            tokens_in: f(self.tokens_in),
+            tokens_out: f(self.tokens_out),
+        }
+    }
+}
+
+/// A calendar month, as text `2027-01`. The default is before every real one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Month {
+    pub year: i16,
+    pub month: i8,
+}
+
+impl Month {
+    pub(crate) fn of(now: Timestamp, zone: &TimeZone) -> Self {
+        zone.to_datetime(now).date().into()
+    }
+
+    /// When the next month begins in `zone`; the end of time after the last supported month.
+    pub(crate) fn end(self, zone: &TimeZone) -> ZonedDateTime {
+        Date::new(self.year, self.month, 1)
+            .and_then(|first| first.last_of_month().tomorrow())
+            .and_then(|next| next.to_zoned_datetime(zone.clone()))
+            .unwrap_or_else(|_| Timestamp::MAX.to_zoned_datetime(zone.clone()))
+    }
+}
+
+impl From<Date> for Month {
+    fn from(date: Date) -> Self {
+        Self {
+            year: date.year(),
+            month: date.month(),
+        }
+    }
+}
+
+impl fmt::Display for Month {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}", self.year, self.month)
+    }
+}
+
+impl FromStr for Month {
+    type Err = jiff::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        format!("{text}-01").parse::<Date>().map(Self::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_month_is_written_as_it_is_read() {
+        for (text, year, month) in [("2027-01", 2027, 1), ("0999-12", 999, 12)] {
+            let parsed: Month = text.parse().expect("a month");
+            assert_eq!(parsed, Month { year, month });
+            assert_eq!(parsed.to_string(), text);
+        }
+        for text in ["", "2027", "2027-13", "2027-1", "2027-01-01"] {
+            assert!(text.parse::<Month>().is_err(), "{text:?}");
+        }
+    }
+}

@@ -236,6 +236,12 @@ export type BlockSettings = {
   concurrency: Limit | null;
   windows: "any" | TimeWindow[] | null;
   qos: Qos | null;
+  /** Per calendar month in the timezone of the policy; micro-USD. */
+  budget: Limit | null;
+  /** Per calendar month, with those read from and written to the cache. */
+  tokens_in: Limit | null;
+  /** Per calendar month. */
+  tokens_out: Limit | null;
   /** Provider blocks only. */
   all_models: boolean;
   /** Group blocks only. */

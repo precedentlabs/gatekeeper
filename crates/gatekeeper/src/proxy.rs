@@ -176,7 +176,7 @@ async fn relay(
     let (now, arrived) = (clock(), Instant::now());
     let (user, id) = (identity.user_id, model.id);
     let permit = if operation.is_limited {
-        let permit = live.policy.admit(&state.counters, user, id, now);
+        let permit = live.policy.admit(&state.counters, user, id, None, now);
         permit.map(Some)
     } else {
         live.policy.check_open(user, id, now).map(|()| None)
@@ -258,6 +258,7 @@ fn refuse(state: &AppState, identity: &Identity, model: &str, error: ApiError) -
         ApiError::ModelNotFound => "unknown_model",
         ApiError::Denied(Denial::NoAccess) => "not_allowed",
         ApiError::Denied(Denial::OutsideWindow { .. }) => "outside_window",
+        ApiError::Denied(Denial::Monthly { .. }) => "monthly_limit",
         ApiError::Denied(Denial::Rate { .. }) => "rate",
         ApiError::Denied(Denial::Concurrency) => "streams",
         ApiError::EndpointBusy => "endpoint_busy",
@@ -487,8 +488,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_that_does_not_answer_in_time_is_not_asked_again() {
-        assert_eq!(after_silence(false).await, 503);
-        assert_eq!(after_silence(true).await, 429, "of the other endpoint");
+        assert_eq!(Box::pin(after_silence(false)).await, 503);
+        assert_eq!(
+            Box::pin(after_silence(true)).await,
+            429,
+            "of the other endpoint"
+        );
     }
 
     #[tokio::test]

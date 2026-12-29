@@ -66,6 +66,9 @@ export const UNLIMITED = {
   concurrency: null,
   windows: null,
   qos: null,
+  budget: null,
+  tokens_in: null,
+  tokens_out: null,
   all_models: true,
   counting: "per_member",
 } as const;

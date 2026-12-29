@@ -1,6 +1,6 @@
 //! Requests to models: the real server, tunnels to it and scripted endpoints.
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
 
 use early::{EVENT, End, USAGE, ended};
 use futures_util::future::join_all;
@@ -13,7 +13,7 @@ use gatekeeper::{
         providers::EndpointUpdate,
     },
 };
-use gk_policy::{BlockSettings, Counting, Qos, Target, Windows};
+use gk_policy::{BlockSettings, Counting, Limit, Monthly, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
@@ -1329,6 +1329,38 @@ async fn models_without_a_path_do_not_exist_for_the_user() {
     // The only request that is let through, and its record is stored behind any earlier one.
     assert_eq!(text(chat(&bob, "open", "")).await.0, 503);
     assert_eq!(gateway.usage(1).await.len(), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_used_up_month_refuses_and_is_audited() {
+    let gateway = Gateway::start().await;
+    let nowhere = (Ipv4Addr::LOCALHOST, 1).into();
+    let gpu = gateway.endpoint("gpu", nowhere, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let one_token = settings(|s| s.tokens_out = Some(Limit::Max(NonZeroU64::MIN)));
+    let bob = gateway.user("bob", one_token).await;
+    let user_id = gateway.server.user("bob").await;
+    let state = gateway.server.state();
+    let live = state.live.load_full();
+    let access = live
+        .policy
+        .describe(&state.counters, user_id, Timestamp::now());
+    let spent = Monthly {
+        budget: 0,
+        tokens_in: 0,
+        tokens_out: 1,
+    };
+    // A month that does not end during the test.
+    let month = "9000-01".parse().expect("a month");
+    let limit = &access[0].paths[0].monthly[0];
+    state.counters.restore(limit.of, month, spent);
+
+    let refused = refusal(chat(&bob, "m", "")).await;
+    assert_eq!(refused, (403, "monthly_limit_reached".to_owned()));
+    let audited = gateway.server.audit(Kind::AccessRefused).await;
+    let reasons: Vec<_> = audited.iter().map(|entry| &entry.detail).collect();
+    assert_eq!(reasons, [r#"{"reason":"monthly_limit"}"#]);
     gateway.stop().await;
 }
 

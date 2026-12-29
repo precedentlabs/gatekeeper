@@ -501,7 +501,7 @@ pub mod api {
             .expect("published");
         let admit = || {
             live.policy
-                .admit(&state.counters, 1, claude.id, Timestamp::now())
+                .admit(&state.counters, 1, claude.id, None, Timestamp::now())
                 .expect("allowed")
         };
         let _running = admit();
@@ -598,6 +598,7 @@ pub mod api {
         .await;
         let settings = |all_models: bool, rpm: Value| {
             json!({"rpm": rpm, "concurrency": null, "windows": null, "qos": null,
+                   "budget": null, "tokens_in": null, "tokens_out": null,
                    "all_models": all_models, "counting": "per_member"})
         };
         let policy = json!({
@@ -1438,6 +1439,7 @@ async fn a_policy_is_saved_over_the_version_that_was_edited() {
         let mut block = json!({
             "id": format!("00000000-0000-0000-0000-{id:012}"),
             "settings": {"rpm": null, "concurrency": null, "windows": null, "qos": null,
+                         "budget": null, "tokens_in": null, "tokens_out": null,
                          "all_models": false, "counting": "per_member"},
             "x": 0.5, "y": 0.5,
         });

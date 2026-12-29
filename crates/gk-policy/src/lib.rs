@@ -8,19 +8,21 @@ pub mod counters;
 mod describe;
 mod document;
 pub mod graph;
+mod month;
 mod window;
 
 use std::time::Duration;
 
 pub use compile::{Compiled, Engine};
-pub use counters::{Counters, Permit};
-pub use describe::{LimitUse, ModelAccess, PathAccess, Via};
+pub use counters::{Assigned, Counted, Counters, Crossed, Permit, Scope};
+pub use describe::{LimitUse, ModelAccess, MonthlyUse, PathAccess, Via};
 pub use document::{
     Block, BlockSettings, Counting, Edge, Limit, Policy, PolicySet, Qos, Target, Weekday, Window,
     Windows,
 };
 pub use graph::{GraphError, GraphRule, validate};
 use jiff::ZonedDateTime;
+pub use month::{Month, Monthly, MonthlyKind, Spent};
 pub use window::Schedule;
 
 /// When to try again after [`Denial::Concurrency`]: nobody knows when a running request ends.
@@ -35,6 +37,13 @@ pub enum Denial {
     OutsideWindow { opens: Option<ZonedDateTime> },
     /// Too many requests are running.
     Concurrency,
+    /// The month's budget or tokens are used up until `resets`, those of the assignment for
+    /// everyone it covers.
+    Monthly {
+        kind: MonthlyKind,
+        resets: ZonedDateTime,
+        by_assignment: bool,
+    },
     /// Too many requests in the last minute.
     Rate { retry_in: Duration },
 }
