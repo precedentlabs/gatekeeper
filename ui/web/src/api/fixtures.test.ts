@@ -1,4 +1,4 @@
-import type { Group, Model, PriceListing, User } from "@gatekeeper/shared/api";
+import type { Group, Model, PriceListing, ProviderToken, User } from "@gatekeeper/shared/api";
 import { expect, test } from "vitest";
 
 import { respond } from "./fixtures";
@@ -46,4 +46,18 @@ test("membership is the same seen from users and from groups", async () => {
 
   await send("DELETE", "admin/users/3");
   expect(await members(3)).toEqual([]);
+});
+
+test("a token is kept until it is removed", async () => {
+  const tokens = () => send<ProviderToken[]>("GET", "me/tokens");
+  const missing = { provider_id: 1, provider: "openai", has_access: true, set_at: null };
+  expect(await tokens()).toEqual([missing]);
+
+  const set = await send<ProviderToken>("PUT", "me/tokens/1", { token: "sk-1" });
+  expect(set).toEqual({ ...missing, set_at: expect.any(Number) as number });
+  expect(await tokens()).toEqual([set]);
+  expect(await send("POST", "me/tokens/1/check")).toEqual({ outcome: "accepted" });
+
+  await send("DELETE", "admin/users/1/tokens/1");
+  expect(await tokens()).toEqual([missing]);
 });

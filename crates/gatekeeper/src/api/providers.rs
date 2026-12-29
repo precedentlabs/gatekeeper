@@ -9,7 +9,7 @@ use axum::{
 };
 use http::StatusCode;
 use jiff::Timestamp;
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{Commit, Cut, Ids, JsonBody};
@@ -20,8 +20,11 @@ use crate::{
     error::ApiError,
     proxy::balance::Balancer,
     seal::Cipher,
-    state::AppState,
-    store::providers::{self, ApiKeyUpdate, EndpointUpdate, OnNewHost, TokenOptions},
+    state::{AppState, Snapshot},
+    store::{
+        providers::{self, ApiKeyUpdate, EndpointUpdate, OnNewHost, TokenOptions},
+        users::{self, User},
+    },
 };
 
 #[derive(Serialize)]
@@ -30,9 +33,18 @@ struct Provider {
     name: String,
     per_user_token: bool,
     tokens_on_new_host: Option<OnNewHost>,
+    /// Enabled users who may use a model of the provider but have no usable token for it, by
+    /// username.
+    tokens_missing: Vec<WithoutToken>,
     /// Requests that wait because every endpoint they could use is full.
     waiting: usize,
     endpoints: Vec<Endpoint>,
+}
+
+#[derive(Serialize)]
+struct WithoutToken {
+    user_id: i64,
+    username: String,
 }
 
 #[derive(Serialize)]
@@ -133,13 +145,23 @@ impl EndpointInput {
 }
 
 impl Provider {
-    fn new(provider: providers::Provider, balancer: &Balancer) -> Self {
+    fn new(
+        provider: providers::Provider,
+        users: &[User],
+        live: &Snapshot,
+        balancer: &Balancer,
+    ) -> Self {
+        // The stored switch: `live` may be of another state.
+        let tokens_missing = provider
+            .per_user_token
+            .then(|| without_token(live, users, provider.id));
         let endpoints = provider.endpoints.into_iter();
         Self {
             id: provider.id,
             name: provider.name,
             per_user_token: provider.per_user_token,
             tokens_on_new_host: provider.tokens_on_new_host,
+            tokens_missing: tokens_missing.unwrap_or_default(),
             waiting: balancer.waiting(provider.id),
             endpoints: endpoints
                 .map(|endpoint| Endpoint::new(endpoint, balancer))
@@ -159,10 +181,38 @@ impl Endpoint {
     }
 }
 
+fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<WithoutToken> {
+    // A token is for the provider, so any of its models tells whether a user's is missing.
+    let mut models = live.catalog.models();
+    let Some(model) = models.find(|model| model.provider_id == provider_id) else {
+        return Vec::new();
+    };
+    // The token first: finding out about the access takes a look at every model.
+    let lacks_token = |user: &&User| {
+        user.enabled
+            && live.user_token(user.id, model).is_err()
+            && live.has_access(user.id, provider_id)
+    };
+    let users = users.iter().filter(lacks_token);
+    users
+        .map(|user| WithoutToken {
+            user_id: user.id,
+            username: user.username.clone(),
+        })
+        .collect()
+}
+
 async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Provider>>, ApiError> {
-    let providers = state.db.read(providers::list).await?.into_iter();
-    let shown = providers.map(|provider| Provider::new(provider, &state.balancer));
-    Ok(Json(shown.collect()))
+    let live = state.live.load_full();
+    let balancer = Arc::clone(&state.balancer);
+    // Off the runtime: every user is looked at for every provider with the switch on.
+    let shown = state.db.read(move |conn| {
+        let users = users::list(conn)?;
+        let providers = providers::list(conn)?.into_iter();
+        let shown = providers.map(|provider| Provider::new(provider, &users, &live, &balancer));
+        Ok::<_, ApiError>(shown.collect())
+    });
+    shown.await.map(Json)
 }
 
 /// Writes the name with `write_name` and then the token options, in one transaction.
@@ -183,8 +233,11 @@ async fn save(
         providers::set_token_options(t, now, actor, id, options)?;
         Ok(id)
     };
-    let Json(provider) = commit.save(write, providers::get).await?;
-    Ok(Json(Provider::new(provider, &state.balancer)))
+    let read = |conn: &Connection, id| Ok((providers::get(conn, id)?, users::list(conn)?));
+    let Json((provider, users)) = commit.save(write, read).await?;
+    let live = state.live.load();
+    let shown = Provider::new(provider, &users, &live, &state.balancer);
+    Ok(Json(shown))
 }
 
 async fn create(

@@ -87,7 +87,7 @@ None. The pinned seams below take its place.
 | `router.rs` | Merges routers, applies the guard |
 | `guard.rs` | Host, Origin, CSRF |
 | `join.rs` | Join router |
-| `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts; `network`, the source all per-IP limits count by (IPv6: per /64) |
+| `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts, changes under `/me`; `network`, the source all per-IP limits count by (IPv6: per /64) |
 | `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
@@ -695,9 +695,9 @@ pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint, token: Option<&UserT
 
 // gatekeeper/src/api.rs
 pub trait Right { fn check(t: &Transaction<'_>, id: &Identity) -> Result<(), ApiError>; }
-pub struct Admin; pub struct Own;          // Admin = today's still_admin; Own: key exists, user enabled, else NotFound
+pub struct Admin; pub struct Own;          // Admin: the key exists, is an admin key and its user is enabled, else AdminKeyRequired; Own: key exists, user enabled, else NotFound
 pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin; only /me handlers say Commit<Own>
-// AppState gains: attempts for /me changes (Attempts<i64>, 20 per user and minute, a route_layer on non-GET /me), user_lists
+// The layer on me::routes() holds Attempts<i64> (20 per user and minute, non-GET); AppState gains user_lists
 
 // gatekeeper/src/discovery.rs: request and list take the user token (Option<&UserToken>) and the timeout
 // (discovery: None, 30 s; lists and Check: the token, 5 s); list also reports whether the answer was complete.
@@ -706,7 +706,8 @@ pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin
 pub struct UserLists { /* moka::future::Cache<(token_id, endpoint_id), Listing>, 5 min, weighed by name bytes, 64 MiB */ }
 pub enum Listing { Names(..), Unknown }
 pub enum Outcome { Accepted, Refused, Unknown }       // snake_case
-pub async fn check(state: &AppState, live: &Snapshot, user: i64, provider_id: i64) -> Outcome;   // ≤ 8 at once, 5 s each
+pub async fn check(state: &Arc<AppState>, live: &Snapshot, user: i64, provider_id: i64) -> Result<Outcome, ApiError>;   // ≤ 8 at once, 5 s each; NotFound without a usable token
+// every fetch with a user's token takes a permit of AppState.user_lists_at_once (16, all users together) before its 5 s start
 impl UserLists { pub async fn shown(&self, state: &AppState, live: &Snapshot, user: i64) -> Shown; }
 pub struct Shown { .. }
 impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill

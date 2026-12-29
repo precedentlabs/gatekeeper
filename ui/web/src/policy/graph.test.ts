@@ -10,6 +10,7 @@ const provider = (id: number): Provider => ({
   name: `p${id}`,
   per_user_token: false,
   tokens_on_new_host: null,
+  tokens_missing: [],
   waiting: 0,
   endpoints: [],
 });

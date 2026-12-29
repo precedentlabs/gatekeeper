@@ -25,6 +25,9 @@ use crate::{
 
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
+/// Lists of models asked for with a user's token at once, of all users together: one user may start
+/// many checks at the same moment, and each answer holds up to 8 MiB and more once it is parsed.
+const MAX_USER_LISTS: usize = 16;
 
 #[expect(clippy::disallowed_types, reason = "held while the database is read")]
 type ReloadLock = tokio::sync::Mutex<()>;
@@ -37,6 +40,8 @@ pub struct AppState {
     /// A usage report holds a permit until it has left the blocking pool, which logins and
     /// [`Self::reload`] need too.
     pub reports: Arc<Semaphore>,
+    /// A request with a user's token for a list of models holds a permit until the list is parsed.
+    pub user_lists_at_once: Arc<Semaphore>,
     pub cipher: Arc<Cipher>,
     /// Of the SSH host key; every invite carries it.
     pub host_fingerprint: Fingerprint,
@@ -75,6 +80,7 @@ impl AppState {
             db,
             conns: Arc::new(Conns::new(Timestamp::now())),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
+            user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
             cipher: Arc::new(cipher),
             host_fingerprint,
             counters: Counters::default(),
@@ -124,6 +130,12 @@ impl Snapshot {
             catalog,
             tokens: user_tokens::all(conn, cipher)?,
         })
+    }
+
+    /// Whether a policy lets the user reach a published model of the provider.
+    pub fn has_access(&self, user: i64, provider_id: i64) -> bool {
+        let mut models = self.catalog.models();
+        models.any(|model| model.provider_id == provider_id && self.policy.can_use(user, model.id))
     }
 
     /// The user's token for the provider of `model`: `None` when it requires none, an error when it

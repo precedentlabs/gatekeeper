@@ -38,7 +38,8 @@
           "rpm": 60,
           "concurrency": 4,
           "windows": "always",
-          "qos": "high"
+          "qos": "high",
+          "token_missing": false
         },
         {
           "public_name": "qwen3-coder",
@@ -49,7 +50,8 @@
           "rpm": null,
           "concurrency": null,
           "windows": "always",
-          "qos": "normal"
+          "qos": "normal",
+          "token_missing": false
         }
       ]
     },
@@ -91,7 +93,8 @@
           "rpm": 60,
           "concurrency": 4,
           "windows": "always",
-          "qos": "high"
+          "qos": "high",
+          "token_missing": false
         },
         {
           "public_name": "qwen3-coder",
@@ -102,7 +105,8 @@
           "rpm": null,
           "concurrency": null,
           "windows": "always",
-          "qos": "normal"
+          "qos": "normal",
+          "token_missing": false
         },
         {
           "public_name": "qwen3-coder",
@@ -113,7 +117,8 @@
           "rpm": null,
           "concurrency": 16,
           "windows": "mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC",
-          "qos": "low"
+          "qos": "low",
+          "token_missing": false
         }
       ]
     },

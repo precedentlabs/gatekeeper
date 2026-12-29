@@ -22,7 +22,7 @@ use crate::{
 /// A key that was not used for this long stands out.
 const STALE_AFTER: SignedDuration = SignedDuration::from_hours(24 * 90);
 
-const CSV_COLUMNS: [&str; 20] = [
+const CSV_COLUMNS: [&str; 21] = [
     "username",
     "display_name",
     "enabled",
@@ -43,6 +43,7 @@ const CSV_COLUMNS: [&str; 20] = [
     "concurrency",
     "windows",
     "qos",
+    "token_missing",
 ];
 
 #[derive(Serialize)]
@@ -86,6 +87,8 @@ struct AccessModel {
     concurrency: Option<u32>,
     windows: String,
     qos: Qos,
+    /// The provider requires a token of the user's own, and there is no usable one.
+    token_missing: bool,
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -138,8 +141,9 @@ impl AccessReview {
                 // A policy grants published models only.
                 .filter_map(|access| Some((*published.get(&access.model)?, access.paths)))
                 .flat_map(|(model, paths)| {
+                    let token_missing = live.user_token(user.id, model).is_err();
                     let paths = paths.into_iter();
-                    paths.map(move |path| AccessModel::new(model, &path))
+                    paths.map(move |path| AccessModel::new(model, &path, token_missing))
                 });
             let groups = groups
                 .iter()
@@ -195,7 +199,7 @@ impl AccessUser {
             &last_login,
         ];
         // The columns of a key, then those of a model.
-        let mut line = |key: [&str; 7], model: [&str; 8]| {
+        let mut line = |key: [&str; 7], model: [&str; 9]| {
             push_line(csv, user.into_iter().chain(key).chain(model));
         };
         for key in &self.keys {
@@ -210,7 +214,7 @@ impl AccessUser {
                 &used,
                 yes_or_no(key.stale),
             ];
-            line(columns, [""; 8]);
+            line(columns, [""; 9]);
         }
         for model in &self.models {
             let block = model.block_id.to_string();
@@ -227,17 +231,18 @@ impl AccessUser {
                 &limit(model.concurrency),
                 &model.windows,
                 qos.as_str().unwrap_or_default(),
+                yes_or_no(model.token_missing),
             ];
             line(["model", &model.public_name, "", "", "", "", ""], columns);
         }
         if self.keys.is_empty() && self.models.is_empty() {
-            line(["user", "", "", "", "", "", ""], [""; 8]);
+            line(["user", "", "", "", "", "", ""], [""; 9]);
         }
     }
 }
 
 impl AccessModel {
-    fn new(model: &catalog::Model, path: &PathAccess<'_>) -> Self {
+    fn new(model: &catalog::Model, path: &PathAccess<'_>, token_missing: bool) -> Self {
         Self {
             public_name: model.public_name.as_ref().to_owned(),
             provider: model.provider.as_ref().to_owned(),
@@ -251,6 +256,7 @@ impl AccessModel {
                 |schedule| hours::in_words(&schedule.windows, &schedule.timezone),
             ),
             qos: path.qos,
+            token_missing,
         }
     }
 }

@@ -5,20 +5,27 @@ use std::{sync::Arc, time::Duration};
 
 use api::{
     ADMIN_ROUTES, busy, call, change_and_leave, check_my_models, create_group_grant,
-    create_policies, delete, fixture, get, insert, post, publish_and_rename_a_model, put, refused,
-    request, requests, seed_accounts, seed_catalog, send_and_leave, set_keys, shifted, sql,
-    test_and_discover,
+    create_policies, delete, fixture, get, insert, leave, post, publish_and_rename_a_model, put,
+    refused, request, requests, seed_accounts, seed_catalog, send, send_and_leave, set_keys,
+    shifted, sql, test_and_discover,
 };
 use futures_util::future::join_all;
 use gatekeeper::{
     audit::{Kind, to_json},
+    catalog::AuthStyle,
     proxy::balance::Lease,
     ssh::Timing,
+    store::providers::{ApiKeyUpdate, EndpointUpdate},
 };
 use gk_client::tunnel::TunnelState;
-use gk_policy::Qos;
+use gk_policy::{BlockSettings, Qos};
 use gk_proto::{crypto, invite::Invite};
-use harness::{Server, detail, gateway::set_token, new_key, until, upstream::Upstream};
+use harness::{
+    Client, Server, detail,
+    gateway::{Gateway, chat, ok, require_tokens, running, set_token, spawn, status},
+    new_key, refusal, until,
+    upstream::{Reply, Upstream, gate},
+};
 use http::Method;
 use jiff::{SignedDuration, Timestamp};
 use russh::keys::{Algorithm, PrivateKey};
@@ -49,7 +56,7 @@ pub mod api {
     };
 
     /// Every admin route, with ids that exist in no database.
-    pub const ADMIN_ROUTES: [(Method, &str); 39] = [
+    pub const ADMIN_ROUTES: [(Method, &str); 43] = [
         (Method::GET, "users"),
         (Method::POST, "users"),
         (Method::PUT, "users/99"),
@@ -59,6 +66,10 @@ pub mod api {
         (Method::PUT, "users/99/keys/99"),
         (Method::DELETE, "users/99/keys/99"),
         (Method::POST, "users/99/invites"),
+        (Method::GET, "users/99/tokens"),
+        (Method::PUT, "users/99/tokens/99"),
+        (Method::DELETE, "users/99/tokens/99"),
+        (Method::POST, "users/99/tokens/99/check"),
         (Method::GET, "groups"),
         (Method::POST, "groups"),
         (Method::PUT, "groups/99"),
@@ -154,9 +165,8 @@ pub mod api {
         (status, code.to_owned())
     }
 
-    /// Sends a request and goes away without waiting for the answer. Returns once the server has
-    /// given the request up, with what it answered before that.
-    pub async fn send_and_leave(client: &Client, method: &str, path: &str, body: &str) -> String {
+    /// Sends a request on a connection of its own; [`leave`] gives it up.
+    pub async fn send(client: &Client, method: &str, path: &str, body: &str) -> TcpStream {
         let request = format!(
             "{method} /gatekeeper/api/{path} HTTP/1.1\r\nHost: localhost\r\n\
              x-gatekeeper-csrf: 1\r\nContent-Length: {}\r\n\r\n{body}",
@@ -165,15 +175,27 @@ pub mod api {
         let address = client.tunnel.local_addr().expect("bound");
         let mut socket = TcpStream::connect(address).await.expect("connects");
         socket.write_all(request.as_bytes()).await.expect("sent");
-        // A round trip through the same tunnel, without the database: the server has most likely
-        // begun the request.
-        get(client, "me/models").await;
+        socket
+    }
+
+    /// Goes away without waiting for the answer. Returns once the server has given the request up,
+    /// with what it answered before that.
+    pub async fn leave(mut socket: TcpStream) -> String {
         socket.shutdown().await.expect("closes its side");
         let mut answer = String::new();
         in_time("the server's end", socket.read_to_string(&mut answer))
             .await
             .expect("readable");
         answer
+    }
+
+    /// [`send`] and [`leave`] at once.
+    pub async fn send_and_leave(client: &Client, method: &str, path: &str, body: &str) -> String {
+        let socket = send(client, method, path, body).await;
+        // A round trip through the same tunnel, without the database: the server has most likely
+        // begun the request.
+        get(client, "me/models").await;
+        leave(socket).await
     }
 
     /// Makes a change whose sender goes away after it was begun and before it is committed.
@@ -308,7 +330,7 @@ pub mod api {
         insert(
             server,
             "provider",
-            rows(&providers, &["waiting", "endpoints"]),
+            rows(&providers, &["tokens_missing", "waiting", "endpoints"]),
         )
         .await;
         let providers = providers.as_array().expect("providers").iter();
@@ -609,7 +631,12 @@ async fn only_an_admin_key_reaches_the_admin_routes() {
         (status, &answer["error"]["code"]),
         (404, &json!("not_found"))
     );
-    for path in ["me", "me/models", "me/usage?from=0&to=1&bucket=day"] {
+    for path in [
+        "me",
+        "me/models",
+        "me/tokens",
+        "me/usage?from=0&to=1&bucket=day",
+    ] {
         get(&bob, path).await;
     }
     let keys = get(&bob, "me/keys").await;
@@ -1128,7 +1155,7 @@ async fn providers_endpoints_and_models_are_managed_without_showing_a_key() {
         provider,
         json!({
             "id": 1, "name": "p", "per_user_token": false, "tokens_on_new_host": null,
-            "waiting": 0, "endpoints": [],
+            "tokens_missing": [], "waiting": 0, "endpoints": [],
         })
     );
     named["name"] = "pool".into();
@@ -1510,7 +1537,7 @@ async fn the_review_as_csv_starts_no_formula() {
             line.starts_with(r#"'=cmd(),"'+1,""x""",yes,'@team,"#),
             "{line}"
         );
-        assert_eq!(line.matches(',').count() - 1, 19, "{line}");
+        assert_eq!(line.matches(',').count() - 1, 20, "{line}");
     }
     assert!(lines[1].contains(",key,laptop,SHA512:"), "{}", lines[1]);
     assert!(
@@ -1518,10 +1545,10 @@ async fn the_review_as_csv_starts_no_formula() {
         "{}",
         lines[1]
     );
-    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(14)));
+    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(15)));
     assert!(
         lines[2].ends_with(
-            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,always,normal"
+            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,always,normal,yes"
         ),
         "{}",
         lines[2]
@@ -1797,5 +1824,460 @@ async fn settings_change_only_what_they_are_sent() {
     assert_eq!(cleared["public_address"], Value::Null);
     assert_eq!(cleared["audit_retention_days"], 100);
     assert_eq!(invite().await, ("10.20.0.5".to_owned(), 2222));
+    server.stop().await;
+}
+
+/// A provider that requires user tokens, with the model `m` at one endpoint. alice may use it.
+async fn token_gateway() -> (Gateway, Upstream, Client) {
+    let gateway = Gateway::start().await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    require_tokens(&gateway.server, gateway.provider, true).await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    (gateway, upstream, alice)
+}
+
+#[tokio::test]
+async fn tokens_are_managed_by_admins_and_by_each_user_for_themselves() {
+    let (gateway, upstream, alice) = token_gateway().await;
+    let server = &gateway.server;
+    let admin = server.connect("root", true).await;
+    let bob = server.connect("bob", false).await;
+    let ids = [server.user("alice").await, server.user("bob").await];
+    let [of_alice, of_bob] = ids.map(|id| format!("admin/users/{id}/tokens"));
+    let provider = gateway.provider;
+    let own = format!("me/tokens/{provider}");
+    let row = |has_access: bool, set_at: &Value| {
+        json!([{"provider_id": provider, "provider": "pool", "has_access": has_access,
+                "set_at": set_at}])
+    };
+
+    let none = row(true, &Value::Null);
+    assert_eq!(get(&alice, "me/tokens").await, none);
+    assert_eq!(get(&admin, &of_alice).await, none);
+    // Of no concern to bob, but an admin may prepare it.
+    assert_eq!(get(&bob, "me/tokens").await, json!([]));
+    assert_eq!(get(&admin, &of_bob).await, row(false, &Value::Null));
+
+    let admins = format!("{of_alice}/{provider}");
+    let mut answers = Vec::new();
+    for (sender, path, token) in [
+        (&admin, &admins, "sk-1"),
+        (&alice, &own, " sk-2 "),
+        (&admin, &admins, "sk-3"),
+    ] {
+        let before = api::now();
+        let set = put(sender, path, &json!({"token": token})).await;
+        let set_at = &set["set_at"];
+        let at = set_at.as_i64().expect("a time");
+        assert!((before..=api::now()).contains(&at), "{token}: {at}");
+        assert_eq!(json!([set]), row(true, set_at), "{token}");
+        assert_eq!(get(&alice, "me/tokens").await, row(true, set_at), "{token}");
+        assert_eq!(get(&admin, &of_alice).await, row(true, set_at), "{token}");
+        upstream.script(ok());
+        let answer = chat(&alice, "m", "").send().await.expect("an answer");
+        assert_eq!(answer.status(), 200, "{token}");
+        let sent = &upstream.take_seen()[0].headers["authorization"];
+        assert_eq!(sent, &format!("Bearer {}", token.trim()));
+        answers.push(set);
+    }
+    delete(&alice, &own).await;
+    let missing = refusal(chat(&alice, "m", "")).await;
+    assert_eq!(missing, (403, "user_token_required".to_owned()));
+
+    // A user without access may look at, but not replace, what an admin has set.
+    let bobs = format!("{of_bob}/{provider}");
+    answers.push(put(&admin, &bobs, &json!({"token": "sk-bob"})).await);
+    let set_at = &answers[3]["set_at"];
+    assert_eq!(get(&bob, "me/tokens").await, row(false, set_at));
+    assert_eq!(get(&alice, "me/tokens").await, none);
+    let replaced = refused(&bob, Method::PUT, &own, r#"{"token":"sk-4"}"#).await;
+    assert_eq!(replaced, (404, "not_found".to_owned()));
+    // alice has none, and hers is the only one she can name.
+    let gone = refused(&alice, Method::DELETE, &own, "").await;
+    assert_eq!(gone, (404, "not_found".to_owned()));
+    delete(&admin, &bobs).await;
+
+    let changes = server.audit(Kind::TokenChanged).await;
+    let entries: Vec<_> = changes
+        .iter()
+        .map(|entry| {
+            let actor = entry.username.as_deref().unwrap_or_default();
+            let target = entry.target.as_deref().unwrap_or_default();
+            let new = &detail(entry)["new"]["token"];
+            format!("{} {actor} {target} {new}", entry.severity)
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            r#"warning root alice/pool "set""#,
+            r#"info alice alice/pool "changed""#,
+            r#"warning root alice/pool "changed""#,
+            "info alice alice/pool null",
+            r#"warning root bob/pool "set""#,
+            "warning root bob/pool null",
+        ]
+    );
+    answers.push(get(&admin, "admin/audit").await);
+    answers.push(get(&admin, "admin/providers").await);
+    for answer in answers {
+        assert!(!answer.to_string().contains("sk-"), "{answer}");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_be_kept_or_used_is_refused() {
+    let (gateway, upstream, alice) = token_gateway().await;
+    let server = &gateway.server;
+    let admin = server.connect("root", true).await;
+    let id = server.user("alice").await;
+    let provider = gateway.provider;
+    let not_found = (404, "not_found".to_owned());
+    let invalid = (400, "invalid_request".to_owned());
+    let good = r#"{"token":"sk-1"}"#;
+    let own = format!("me/tokens/{provider}");
+    let users = format!("admin/users/{id}/tokens/{provider}");
+    let long = json!({"token": "x".repeat(8193)}).to_string();
+    for (client, method, path, body, expected) in [
+        (&admin, Method::GET, "admin/users/99/tokens", "", &not_found),
+        (
+            &admin,
+            Method::PUT,
+            &format!("admin/users/99/tokens/{provider}"),
+            good,
+            &not_found,
+        ),
+        (
+            &admin,
+            Method::PUT,
+            &format!("admin/users/{id}/tokens/99"),
+            good,
+            &not_found,
+        ),
+        (&alice, Method::PUT, "me/tokens/99", good, &not_found),
+        (&alice, Method::PUT, "me/tokens/x", good, &not_found),
+        (&alice, Method::DELETE, &own, "", &not_found),
+        (
+            &alice,
+            Method::POST,
+            &format!("{own}/check"),
+            "",
+            &not_found,
+        ),
+        (&admin, Method::DELETE, &users, "", &not_found),
+        (
+            &admin,
+            Method::POST,
+            &format!("{users}/check"),
+            "",
+            &not_found,
+        ),
+        (&alice, Method::PUT, &own, r#"{"token":" "}"#, &invalid),
+        (&alice, Method::PUT, &own, r#"{"token":"a\nb"}"#, &invalid),
+        (&alice, Method::PUT, &own, &long, &invalid),
+        (&alice, Method::PUT, &own, "{}", &invalid),
+        (&admin, Method::PUT, &users, r#"{"token":null}"#, &invalid),
+    ] {
+        let answer = refused(client, method.clone(), path, body).await;
+        assert_eq!(&answer, expected, "{method} {path} {body:.40}");
+    }
+
+    // While the switch is off a token can only be removed.
+    put(&alice, &own, &json!({"token": "sk-1"})).await;
+    require_tokens(server, provider, false).await;
+    assert_eq!(get(&alice, "me/tokens").await, json!([]));
+    for (client, path) in [(&alice, &own), (&admin, &users)] {
+        for (method, path) in [
+            (Method::PUT, path),
+            (Method::POST, &format!("{path}/check")),
+        ] {
+            let answer = refused(client, method.clone(), path, good).await;
+            assert_eq!(answer, not_found, "{method} {path}");
+        }
+    }
+    delete(&alice, &own).await;
+    assert_eq!(server.audit(Kind::TokenChanged).await.len(), 2);
+    assert!(upstream.take_seen().is_empty());
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_user_who_was_shut_out_changes_no_token_before_the_connection_ends() {
+    let (gateway, upstream, alice) = token_gateway().await;
+    let server = &gateway.server;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+    let own = format!("me/tokens/{}", gateway.provider);
+    for client in [&alice, &bob] {
+        put(client, &own, &json!({"token": "sk-1"})).await;
+    }
+    // As if the change was just committed.
+    sql(
+        server,
+        "UPDATE user SET enabled = 0 WHERE username = 'alice';
+         DELETE FROM user_key WHERE user_id = (SELECT id FROM user WHERE username = 'bob')",
+    )
+    .await;
+    // Would be the answer to a check.
+    upstream.script_list(status(200).send(r#"{"data":[]}"#));
+    for (name, client) in [("alice", &alice), ("bob", &bob)] {
+        for (method, path) in [
+            (Method::PUT, &own),
+            (Method::DELETE, &own),
+            (Method::POST, &format!("{own}/check")),
+        ] {
+            let answer = refused(client, method.clone(), path, r#"{"token":"sk-2"}"#).await;
+            assert_eq!(answer, (404, "not_found".to_owned()), "{name} {method}");
+        }
+    }
+    assert!(upstream.take_seen().is_empty());
+    assert_eq!(server.audit(Kind::TokenChanged).await.len(), 2, "both set");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_user_makes_twenty_changes_a_minute_and_an_admin_any_number() {
+    let (gateway, _upstream, alice) = token_gateway().await;
+    let server = &gateway.server;
+    // The same user with another key and connection.
+    let admin = server.connect("alice", true).await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+    let own = format!("me/tokens/{}", gateway.provider);
+    let check = format!("{own}/check");
+    let token = r#"{"token":"sk-1"}"#;
+    for n in 0..20 {
+        let (method, path, expected) = match n % 4 {
+            0 => (Method::PUT, &own, 200),
+            1 => (Method::POST, &check, 200),
+            2 => (Method::DELETE, &own, 204),
+            // A refused change counts like any other.
+            _ => (Method::DELETE, &own, 404),
+        };
+        let (status, answer) = call(&alice, method, path, Some(token)).await;
+        assert_eq!(status, expected, "{n}: {answer}");
+    }
+    for client in [&alice, &admin] {
+        for (method, path) in [
+            (Method::PUT, &own),
+            (Method::DELETE, &own),
+            (Method::POST, &check),
+        ] {
+            let answer = refused(client, method.clone(), path, token).await;
+            assert_eq!(answer, (429, "too_many_changes".to_owned()), "{method}");
+        }
+        get(client, "me/tokens").await;
+    }
+    put(&bob, &own, &json!({"token": "sk-1"})).await;
+    let id = server.user("alice").await;
+    let users = format!("admin/users/{id}/tokens/{}", gateway.provider);
+    for _ in 0..21 {
+        put(&admin, &users, &json!({"token": "sk-1"})).await;
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_check_asks_the_enabled_endpoints_that_take_a_token() {
+    let (gateway, first, alice) = token_gateway().await;
+    let server = &gateway.server;
+    let admin = server.connect("root", true).await;
+    let (second, off, open) = tokio::join!(Upstream::start(), Upstream::start(), Upstream::start());
+    let x_api_key = |new: &mut EndpointUpdate<'_>| new.auth_style = AuthStyle::XApiKey;
+    let no_key = |new: &mut EndpointUpdate<'_>| {
+        new.auth_style = AuthStyle::None;
+        new.api_key = ApiKeyUpdate::Keep;
+    };
+    let gpu = get(&admin, "admin/providers").await[0]["endpoints"][0]["id"].clone();
+    let ids = [
+        gpu.as_i64().expect("an id"),
+        gateway.endpoint("b", second.address, x_api_key).await,
+        gateway
+            .endpoint("off", off.address, |new| new.enabled = false)
+            .await,
+        gateway.endpoint("open", open.address, no_key).await,
+    ];
+    gateway.model("n", &ids).await;
+    let own = format!("me/tokens/{}", gateway.provider);
+    put(&alice, &own, &json!({"token": "sk-alice"})).await;
+
+    let list = || status(200).send(r#"{"data":[{"id":"up/m"}]}"#);
+    let part = || status(200).send(r#"{"data":[],"has_more":true}"#);
+    let hang_up = || Reply::default().disconnect();
+    // No list, but the token in the text.
+    let echo = |code: u16| status(code).send("sk-alice");
+    // Neither may be asked, so these stay.
+    off.script_list(list());
+    open.script_list(list());
+    assert_eq!(fixture("token_check"), json!({"outcome": "accepted"}));
+    let of_alice = format!(
+        "admin/users/{}/tokens/{}",
+        server.user("alice").await,
+        gateway.provider
+    );
+    for (case, one, other, expected) in [
+        ("lists", list(), list(), "accepted"),
+        ("a list and a hang-up", hang_up(), list(), "accepted"),
+        ("a part of a list and a 403", part(), echo(403), "accepted"),
+        ("a 401 and a list", echo(401), list(), "refused"),
+        ("a list and a 401", list(), echo(401), "refused"),
+        ("a 401 and a hang-up", echo(401), hang_up(), "refused"),
+        ("a 403 and a hang-up", echo(403), hang_up(), "unknown"),
+        ("no list and a 500", echo(200), echo(500), "unknown"),
+    ] {
+        first.script_list(one);
+        second.script_list(other);
+        // An admin gets the same answer.
+        let (client, path) = if case == "lists" {
+            (&admin, &of_alice)
+        } else {
+            (&alice, &own)
+        };
+        let outcome = post(client, &format!("{path}/check"), &json!({})).await;
+        assert_eq!(outcome, json!({"outcome": expected}), "{case}");
+        // Once each, although the first serves two models.
+        for (upstream, name, value) in [
+            (&first, "authorization", "Bearer sk-alice"),
+            (&second, "x-api-key", "sk-alice"),
+        ] {
+            let seen = upstream.take_seen();
+            assert_eq!(seen.len(), 1, "{case}: {name}");
+            assert_eq!(seen[0].headers[name], value, "{case}");
+        }
+    }
+    assert!(off.take_seen().is_empty() && open.take_seen().is_empty());
+
+    // With no endpoint left to ask, nothing is known.
+    sql(
+        server,
+        "UPDATE endpoint SET enabled = 0 WHERE auth_style <> 'none'",
+    )
+    .await;
+    gateway.reload().await;
+    let outcome = post(&alice, &format!("{own}/check"), &json!({})).await;
+    assert_eq!(outcome, json!({"outcome": "unknown"}));
+    assert!(first.take_seen().is_empty() && open.take_seen().is_empty());
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn all_checks_together_ask_sixteen_endpoints_at_once() {
+    let (gateway, upstream, alice) = token_gateway().await;
+    // With the one of `token_gateway` eight, so three checks have 24 requests to make.
+    let mut endpoints = Vec::new();
+    for name in ["b", "c", "d", "e", "f", "g", "h"] {
+        endpoints.push(gateway.endpoint(name, upstream.address, |_| {}).await);
+    }
+    gateway.model("n", &endpoints).await;
+    let own = format!("me/tokens/{}", gateway.provider);
+    put(&alice, &own, &json!({"token": "sk-alice"})).await;
+    let gate = gate();
+    // More than the 24 requests of three checks: a list without a reply of its own is not seen.
+    for _ in 0..32 {
+        upstream.script_list(Reply::default().wait(&gate).head(200, &[]).send("{}"));
+    }
+    let path = format!("{own}/check");
+    let permits = &gateway.server.state().user_lists_at_once;
+    let leaving = [
+        send(&alice, "POST", &path, "").await,
+        send(&alice, "POST", &path, "").await,
+    ];
+    until("no permit left", async || {
+        (permits.available_permits() == 0).then_some(())
+    })
+    .await;
+    running(&upstream, 16).await;
+    // Their lists are still on the way, and parsed when they arrive.
+    for socket in leaving {
+        assert_eq!(leave(socket).await, "");
+    }
+    assert_eq!(permits.available_permits(), 0);
+
+    // One that stays gets its turn; one that leaves while it waits never asks.
+    let request = alice.request(Method::POST, &format!("/gatekeeper/api/{path}"));
+    let stays = spawn(request.header("x-gatekeeper-csrf", "1"));
+    let waits = send(&alice, "POST", &path, "").await;
+    // A change of the same user, so that the server has most likely got to the wait with the check.
+    put(&alice, &own, &json!({"token": "sk-2"})).await;
+    assert_eq!(leave(waits).await, "");
+    gate.add_permits(32);
+    let answer = stays.await.expect("the request ends");
+    assert_eq!(answer, (200, r#"{"outcome":"unknown"}"#.to_owned()));
+    until("every permit back", async || {
+        (permits.available_permits() == 16).then_some(())
+    })
+    .await;
+    assert_eq!(upstream.take_seen().len(), 24);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn providers_and_the_review_name_users_without_a_token() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    seed_accounts(&server).await;
+    seed_catalog(&server).await;
+    set_token(&server, 1, 1, "sk-alice").await;
+    sql(&server, "UPDATE user_token SET set_at = 1798455600000").await;
+    let tokens = fixture("provider_tokens");
+    assert_eq!(get(&admin, "admin/users/1/tokens").await, tokens);
+    assert_eq!(get(&admin, "me/tokens").await, tokens);
+    delete(&admin, "me/tokens/1").await;
+
+    // Group 1 is alice and bob. They get openai, and two models that need no token.
+    create_policies(&admin).await;
+    create_group_grant(&admin).await;
+    let alice = json!({"user_id": 1, "username": "alice"});
+    let bob = json!({"user_id": 2, "username": "bob"});
+    let missing = async || {
+        let providers = get(&admin, "admin/providers").await;
+        for other in &providers.as_array().expect("providers")[1..] {
+            assert_eq!(other["tokens_missing"], json!([]), "{other}");
+        }
+        providers[0]["tokens_missing"].clone()
+    };
+    // The providers of the review's rows of a user whose token is missing, and of the others.
+    let reviewed = async |user: usize| {
+        let review = get(&admin, "admin/access-review").await;
+        let models = review["users"][user]["models"].as_array().expect("models");
+        let (without, rest): (Vec<_>, Vec<_>) = models
+            .iter()
+            .map(|model| (model["token_missing"] == true, model["provider"].clone()))
+            .partition(|(is_missing, _)| *is_missing);
+        let names = |rows: Vec<(bool, Value)>| {
+            let mut names: Vec<_> = rows.iter().filter_map(|row| row.1.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            names.join(" ")
+        };
+        [names(without), names(rest)]
+    };
+    assert_eq!(missing().await, json!([alice, bob]));
+    set_token(&server, 1, 1, "sk-alice").await;
+    assert_eq!(missing().await, json!([bob]));
+    assert_eq!(reviewed(0).await, ["", "anthropic local openai"]);
+    assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);
+    let (_, csv) = call(&admin, Method::GET, "admin/access-review.csv", None).await;
+    let csv = csv.as_str().expect("text");
+    for line in csv.lines().filter(|line| line.contains(",model,")) {
+        let is_missing = line.starts_with("bob,") && line.contains(",openai,");
+        let end = if is_missing { ",yes" } else { ",no" };
+        assert!(line.ends_with(end), "{line}");
+    }
+
+    let mut switch = json!({"name": "openai", "per_user_token": false,
+                            "tokens_on_new_host": "delete"});
+    let off = put(&admin, "admin/providers/1", &switch).await;
+    assert_eq!(off["tokens_missing"], json!([]));
+    assert_eq!(reviewed(1).await, ["", "anthropic local openai"]);
+    switch["per_user_token"] = true.into();
+    let on = put(&admin, "admin/providers/1", &switch).await;
+    assert_eq!(on["tokens_missing"], json!([bob]));
+    // A disabled user needs none, but the review says what is missing.
+    let disable = json!({"display_name": "", "enabled": false, "group_ids": [1]});
+    put(&admin, "admin/users/2", &disable).await;
+    assert_eq!(missing().await, json!([]));
+    assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);
     server.stop().await;
 }

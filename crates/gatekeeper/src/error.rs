@@ -52,6 +52,8 @@ pub enum ApiError {
     InvalidInvite,
     #[error("Too many attempts to join. Try again in a minute.")]
     JoinRateLimited,
+    #[error("Too many changes. Try again in a minute.")]
+    TooManyChanges,
     #[error("This needs an admin key.")]
     AdminKeyRequired,
     #[error("Not found.")]
@@ -181,6 +183,7 @@ impl ApiError {
             }
             Self::InvalidInvite => (StatusCode::BAD_REQUEST, "invalid_invite"),
             Self::JoinRateLimited => (StatusCode::TOO_MANY_REQUESTS, "join_rate_limited"),
+            Self::TooManyChanges => (StatusCode::TOO_MANY_REQUESTS, "too_many_changes"),
             Self::AdminKeyRequired => (StatusCode::FORBIDDEN, "admin_key_required"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Self::NameTaken => (StatusCode::CONFLICT, "name_taken"),
@@ -200,7 +203,7 @@ impl ApiError {
             Self::Denied(Denial::Concurrency) => Some(gk_policy::CONCURRENCY_RETRY.as_secs()),
             Self::NoEndpoint => Some(10),
             Self::EndpointBusy => Some(5),
-            Self::JoinRateLimited => Some(60),
+            Self::JoinRateLimited | Self::TooManyChanges => Some(60),
             _ => None,
         }
     }
@@ -440,6 +443,10 @@ mod tests {
             (
                 E::JoinRateLimited,
                 "429 join_rate_limited rate_limit_error rate_limit_error 60",
+            ),
+            (
+                E::TooManyChanges,
+                "429 too_many_changes rate_limit_error rate_limit_error 60",
             ),
             (
                 E::AdminKeyRequired,

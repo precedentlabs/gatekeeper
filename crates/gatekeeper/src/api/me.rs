@@ -1,19 +1,23 @@
-//! `/me`: what a user may see of their own account, with any key.
+//! `/me`: what a user may see and change of their own account, with any key.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
-    extract::State,
+    extract::{Request, State},
+    middleware::{self, Next},
     response::{IntoResponse as _, Response},
     routing::get,
 };
 use gk_policy::{LimitUse, PathAccess, Qos};
+use http::Method;
 use jiff::Timestamp;
 use serde::Serialize;
+use tokio::time::Instant;
 
-use super::{QueryString, by_id, usage};
+use super::{QueryString, by_id, tokens, usage};
 use crate::{
+    attempts::Attempts,
     error::ApiError,
     ssh::Identity,
     state::AppState,
@@ -23,6 +27,9 @@ use crate::{
         users,
     },
 };
+
+/// Changes and checks of one user within a minute.
+const MAX_CHANGES: usize = 20;
 
 #[derive(Serialize)]
 struct Me {
@@ -54,11 +61,27 @@ struct PathLimits<'a> {
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
+    let changes = Arc::new(Attempts::new(MAX_CHANGES, Duration::from_mins(1)));
     Router::new()
         .route("/me", get(me))
         .route("/me/models", get(models))
         .route("/me/usage", get(my_usage))
         .route("/me/keys", get(my_keys))
+        .merge(tokens::own_routes())
+        .route_layer(middleware::from_fn_with_state(changes, limit_changes))
+}
+
+/// Lets each user make only so many requests that are not `GET`, whatever becomes of them.
+async fn limit_changes(
+    State(changes): State<Arc<Attempts<i64>>>,
+    Extension(identity): Extension<Identity>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if request.method() != Method::GET && !changes.allow(&identity.user_id, Instant::now()) {
+        return Err(ApiError::TooManyChanges);
+    }
+    Ok(next.run(request).await)
 }
 
 impl<'a> From<PathAccess<'a>> for PathLimits<'a> {
