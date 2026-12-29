@@ -19,7 +19,7 @@ mod users;
 use std::{future::ready, sync::Arc, time::Duration};
 
 use axum::{
-    Extension, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         FromRequest, FromRequestParts, NestedPath, Path, Query, Request, State,
@@ -36,7 +36,7 @@ use http::{
     request::Parts,
 };
 use jiff::Timestamp;
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, error::Category};
 use tokio::time::sleep;
@@ -185,6 +185,19 @@ impl Commit {
     ) -> Result<T, ApiError> {
         self.run_and_cut(move |t, now, actor| Ok((change(t, now, actor)?, Cut::Nothing)))
             .await
+    }
+
+    /// Runs `write`, which returns the id of what it wrote, and answers with that as stored.
+    async fn save<I: 'static, T: Send + 'static>(
+        self,
+        write: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<I, ApiError>
+        + Send
+        + 'static,
+        read: fn(&Connection, I) -> Result<T, ApiError>,
+    ) -> Result<Json<T>, ApiError> {
+        self.run(move |t, now, actor| read(t, write(t, now, actor)?))
+            .await
+            .map(Json)
     }
 
     async fn delete<I: Send + 'static>(

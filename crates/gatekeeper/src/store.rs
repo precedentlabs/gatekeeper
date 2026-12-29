@@ -19,7 +19,7 @@ pub mod usage_report;
 pub mod users;
 
 use jiff::Timestamp;
-use rusqlite::Transaction;
+use rusqlite::{Params, Transaction};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -114,7 +114,8 @@ const fn name_is_free(changed: usize) -> Result<(), ApiError> {
 /// Runs `change` and refuses it when it takes the last admin key that can log in.
 fn keep_an_admin(
     transaction: &Transaction<'_>,
-    change: impl FnOnce() -> rusqlite::Result<usize>,
+    change: &str,
+    params: impl Params,
 ) -> Result<(), ApiError> {
     let has_admin = || {
         transaction
@@ -125,7 +126,7 @@ fn keep_an_admin(
             .query_row([], |row| row.get::<_, bool>(0))
     };
     let had_admin = has_admin()?;
-    change()?;
+    transaction.prepare_cached(change)?.execute(params)?;
     if had_admin && !has_admin()? {
         return Err(ApiError::LastAdminKey);
     }

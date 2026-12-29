@@ -115,11 +115,11 @@ pub fn update(
         enabled,
     } = update;
     let display_name = name::display(display_name)?;
-    keep_an_admin(transaction, || {
-        transaction
-            .prepare_cached("UPDATE user SET display_name = ?2, enabled = ?3 WHERE id = ?1")?
-            .execute(params![id, display_name, enabled])
-    })?;
+    keep_an_admin(
+        transaction,
+        "UPDATE user SET display_name = ?2, enabled = ?3 WHERE id = ?1",
+        params![id, display_name, enabled],
+    )?;
     let old_fields = audited(&old.display_name, old.enabled);
     let new = audited(display_name, *enabled);
     Change::edited("user", &old.username, old_fields, new).append(transaction, now, actor)
@@ -134,13 +134,9 @@ pub fn delete(
     id: i64,
 ) -> Result<(), ApiError> {
     let old = get(transaction, id)?;
-    policies::raise_versions(transaction, Target::User { user_id: id })?;
-    keep_an_admin(transaction, || {
-        transaction
-            .prepare_cached("DELETE FROM user WHERE id = ?1")?
-            .execute([id])
-    })?;
     let old_fields = audited(&old.display_name, old.enabled);
+    policies::raise_versions(transaction, Target::User { user_id: id })?;
+    keep_an_admin(transaction, "DELETE FROM user WHERE id = ?1", [id])?;
     Change::deleted("user", &old.username, old_fields).append(transaction, now, actor)
 }
 

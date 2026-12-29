@@ -8,10 +8,13 @@ use axum::{
     routing::{get, post, put},
 };
 use http::StatusCode;
+use jiff::Timestamp;
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 
 use super::{Commit, Cut, Ids, JsonBody};
 use crate::{
+    audit::Actor,
     catalog::{ApiSet, AuthStyle, Kind},
     discovery,
     error::ApiError,
@@ -155,16 +158,23 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Provider>>,
     Ok(Json(shown.collect()))
 }
 
+async fn save(
+    commit: Commit,
+    write: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<i64, ApiError> + Send + 'static,
+) -> Result<Json<Provider>, ApiError> {
+    let state = Arc::clone(&commit.state);
+    let Json(provider) = commit.save(write, providers::get).await?;
+    Ok(Json(Provider::new(provider, &state.balancer)))
+}
+
 async fn create(
     commit: Commit,
     JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    let state = Arc::clone(&commit.state);
-    let provider = commit.run(move |t, now, actor| {
-        let id = providers::create(t, now, actor, &name)?;
-        providers::get(t, id)
-    });
-    Ok(Json(Provider::new(provider.await?, &state.balancer)))
+    save(commit, move |t, now, actor| {
+        providers::create(t, now, actor, &name)
+    })
+    .await
 }
 
 async fn update(
@@ -172,12 +182,10 @@ async fn update(
     Ids(id): Ids<i64>,
     JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    let state = Arc::clone(&commit.state);
-    let provider = commit.run(move |t, now, actor| {
-        providers::update(t, now, actor, id, &name)?;
-        providers::get(t, id)
-    });
-    Ok(Json(Provider::new(provider.await?, &state.balancer)))
+    save(commit, move |t, now, actor| {
+        providers::update(t, now, actor, id, &name).map(|()| id)
+    })
+    .await
 }
 
 async fn delete(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {
@@ -190,12 +198,12 @@ async fn create_endpoint(
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
     let cipher = Arc::clone(&state.cipher);
-    let endpoint = commit.run(move |t, now, actor| {
+    let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let update = new.endpoint.update(&cipher);
-        let id = providers::create_endpoint(t, now, actor, new.provider_id, &update)?;
-        providers::endpoint(t, id)
-    });
-    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+        providers::create_endpoint(t, now, actor, new.provider_id, &update)
+    };
+    let Json(endpoint) = commit.save(write, providers::endpoint).await?;
+    Ok(Json(Endpoint::new(endpoint, &state.balancer)))
 }
 
 async fn update_endpoint(
@@ -205,11 +213,11 @@ async fn update_endpoint(
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
     let cipher = Arc::clone(&state.cipher);
-    let endpoint = commit.run(move |t, now, actor| {
-        providers::update_endpoint(t, now, actor, id, &input.update(&cipher))?;
-        providers::endpoint(t, id)
-    });
-    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+    let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
+        providers::update_endpoint(t, now, actor, id, &input.update(&cipher)).map(|()| id)
+    };
+    let Json(endpoint) = commit.save(write, providers::endpoint).await?;
+    Ok(Json(Endpoint::new(endpoint, &state.balancer)))
 }
 
 async fn delete_endpoint(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {

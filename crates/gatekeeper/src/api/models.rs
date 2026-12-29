@@ -38,11 +38,12 @@ async fn create(
     commit: Commit,
     JsonBody(NewModel { provider_id, model }): JsonBody<NewModel>,
 ) -> Result<Json<Model>, ApiError> {
-    let model = commit.run(move |t, now, actor| {
-        let id = models::create(t, now, actor, provider_id, &model)?;
-        models::get(t, id)
-    });
-    model.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| models::create(t, now, actor, provider_id, &model),
+            models::get,
+        )
+        .await
 }
 
 async fn update(
@@ -50,11 +51,12 @@ async fn update(
     Ids(id): Ids<i64>,
     JsonBody(changed): JsonBody<ModelUpdate>,
 ) -> Result<Json<Model>, ApiError> {
-    let model = commit.run(move |t, now, actor| {
-        models::update(t, now, actor, id, &changed)?;
-        models::get(t, id)
-    });
-    model.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| models::update(t, now, actor, id, &changed).map(|()| id),
+            models::get,
+        )
+        .await
 }
 
 async fn delete(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {

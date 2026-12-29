@@ -36,25 +36,33 @@ pub fn create(
     policy.id = Uuid::new_v4();
     policy.version = 1;
     check(transaction, &mut policy)?;
-    name_is_free(
-        transaction
-            .prepare_cached(&format!(
-                "INSERT INTO policy ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT (name) DO NOTHING"
-            ))?
-            .execute(params![
-                policy.id.to_string(),
-                policy.name,
-                policy.timezone,
-                policy.enabled,
-                policy.sort,
-                policy.version
-            ])?,
-    )?;
-    write_graph(transaction, &policy)?;
-    let new = audited(transaction, &policy)?;
+    let insert = format!(
+        "INSERT INTO policy ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (name) DO NOTHING"
+    );
+    let new = write(transaction, &insert, &policy)?;
     Change::created("policy", &policy.name, new).append(transaction, now, actor)?;
     Ok(policy.id)
+}
+
+/// Runs `statement` for the policy's own row, which takes [`COLUMNS`], and stores the graph. Returns
+/// the fields for the audit log.
+fn write(
+    transaction: &Transaction<'_>,
+    statement: &str,
+    policy: &Policy,
+) -> Result<Value, ApiError> {
+    let changed = transaction.prepare_cached(statement)?.execute(params![
+        policy.id.to_string(),
+        policy.name,
+        policy.timezone,
+        policy.enabled,
+        policy.sort,
+        policy.version
+    ])?;
+    name_is_free(changed)?;
+    write_graph(transaction, policy)?;
+    audited(transaction, policy)
 }
 
 /// Replaces the policy with this id. `policy.version` is the version that was edited; the stored
@@ -69,24 +77,15 @@ pub fn update(
     if policy.version != old.version {
         return Err(ApiError::PolicyChanged);
     }
+    policy.version += 1;
     check(transaction, &mut policy)?;
-    name_is_free(
-        transaction
-            .prepare_cached(
-                "UPDATE OR IGNORE policy SET name = ?2, timezone = ?3, enabled = ?4, sort = ?5, \
-                 version = version + 1 WHERE id = ?1",
-            )?
-            .execute(params![
-                policy.id.to_string(),
-                policy.name,
-                policy.timezone,
-                policy.enabled,
-                policy.sort
-            ])?,
-    )?;
-    write_graph(transaction, &policy)?;
     let old_fields = audited(transaction, &old)?;
-    let new = audited(transaction, &policy)?;
+    let new = write(
+        transaction,
+        "UPDATE OR IGNORE policy SET name = ?2, timezone = ?3, enabled = ?4, sort = ?5, \
+         version = ?6 WHERE id = ?1",
+        &policy,
+    )?;
     Change::edited("policy", &old.name, old_fields, new).append(transaction, now, actor)
 }
 

@@ -199,11 +199,11 @@ pub fn update(
     let user = users::get(transaction, old.user_id)?;
     let is_admin = update.is_admin;
     let name = name::valid(&update.name)?;
-    keep_an_admin(transaction, || {
-        transaction
-            .prepare_cached("UPDATE user_key SET name = ?2, is_admin = ?3 WHERE id = ?1")?
-            .execute(params![id, name, is_admin])
-    })?;
+    keep_an_admin(
+        transaction,
+        "UPDATE user_key SET name = ?2, is_admin = ?3 WHERE id = ?1",
+        params![id, name, is_admin],
+    )?;
     let old_fields = audited(&old.name, old.is_admin);
     let new = audited(name, is_admin);
     Change::edited("key", &target(&user, &old.name), old_fields, new)
@@ -220,11 +220,7 @@ pub fn delete(
 ) -> Result<(), ApiError> {
     let old = get(transaction, id)?;
     let user = users::get(transaction, old.user_id)?;
-    keep_an_admin(transaction, || {
-        transaction
-            .prepare_cached("DELETE FROM user_key WHERE id = ?1")?
-            .execute([id])
-    })?;
+    keep_an_admin(transaction, "DELETE FROM user_key WHERE id = ?1", [id])?;
     let old_fields = audited(&old.name, old.is_admin);
     Change::deleted("key", &target(&user, &old.name), old_fields).append(transaction, now, actor)
 }

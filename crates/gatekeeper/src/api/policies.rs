@@ -55,11 +55,12 @@ async fn create(
     commit: Commit,
     JsonBody(new): JsonBody<NewPolicy>,
 ) -> Result<Json<Policy>, ApiError> {
-    let policy = commit.run(move |t, now, actor| {
-        let id = policies::create(t, now, actor, new.into())?;
-        policies::get(t, id)
-    });
-    policy.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| policies::create(t, now, actor, new.into()),
+            policies::get,
+        )
+        .await
 }
 
 /// The path names the policy; an id in the body is ignored.
@@ -69,11 +70,12 @@ async fn update(
     JsonBody(mut edited): JsonBody<Policy>,
 ) -> Result<Json<Policy>, ApiError> {
     edited.id = id;
-    let policy = commit.run(move |t, now, actor| {
-        policies::update(t, now, actor, edited)?;
-        policies::get(t, id)
-    });
-    policy.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| policies::update(t, now, actor, edited).map(|()| id),
+            policies::get,
+        )
+        .await
 }
 
 async fn delete(commit: Commit, Ids(id): Ids<Uuid>) -> Result<StatusCode, ApiError> {

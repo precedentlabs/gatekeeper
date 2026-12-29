@@ -30,11 +30,12 @@ async fn create(
     commit: Commit,
     JsonBody(new): JsonBody<GroupUpdate>,
 ) -> Result<Json<Group>, ApiError> {
-    let group = commit.run(move |t, now, actor| {
-        let id = groups::create(t, now, actor, &new)?;
-        groups::get(t, id)
-    });
-    group.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| groups::create(t, now, actor, &new),
+            groups::get,
+        )
+        .await
 }
 
 async fn update(
@@ -42,11 +43,12 @@ async fn update(
     Ids(id): Ids<i64>,
     JsonBody(changed): JsonBody<GroupUpdate>,
 ) -> Result<Json<Group>, ApiError> {
-    let group = commit.run(move |t, now, actor| {
-        groups::update(t, now, actor, id, &changed)?;
-        groups::get(t, id)
-    });
-    group.await.map(Json)
+    commit
+        .save(
+            move |t, now, actor| groups::update(t, now, actor, id, &changed).map(|()| id),
+            groups::get,
+        )
+        .await
 }
 
 async fn delete(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {
