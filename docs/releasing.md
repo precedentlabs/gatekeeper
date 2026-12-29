@@ -5,16 +5,18 @@ once, in `[workspace.package]` of the root `Cargo.toml`; `scripts/release.sh` ch
 
 ## Release steps
 
-You need push access and [git-cliff](https://git-cliff.org) (`cargo install --locked git-cliff`).
+You need push access. `CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
+the changes since the last release stand under `[Unreleased]` (rules in `AGENTS.md`).
 
 1. Check out `main`, clean and equal to `origin/main`, with CI green on GitHub. If dependencies
    changed since the last release, first regenerate `THIRD-PARTY-LICENSES.md` (its command is in
    `AGENTS.md`) and merge it: the release only checks that the file exists.
-2. Run `scripts/release.sh` (on Windows in Git Bash). It derives the version from the commits since
-   the last release: `fix:` makes a patch version, `feat:` a minor one, a breaking change (`!`) a
-   minor one before 1.0 and a major one after. `scripts/release.sh 0.2.0-rc.1` sets the version
-   itself; one with a suffix becomes a pre-release.
-3. Read the new section of `CHANGELOG.md`. To change its wording, edit it, then
+2. Choose the version: fixes only make a patch version, anything new a minor one, a breaking change a
+   minor one before 1.0 and a major one after. Run `scripts/release.sh X.Y.Z` (on Windows in Git
+   Bash). It turns `[Unreleased]` into the section of this version and opens a new, empty one. A
+   version with a suffix such as `0.2.0-rc.1` becomes a pre-release: `[Unreleased]` stays as it is and
+   serves as its notes.
+3. Read the section once more. To change its wording, edit it, then
    `git commit --amend --no-edit CHANGELOG.md` and `git tag -fa vX.Y.Z -m "GateKeeper X.Y.Z"`.
    To drop the release, `git tag -d vX.Y.Z && git reset --keep HEAD~1`.
 4. Push branch and tag together, with the command the script printed. If the push is refused because
@@ -24,8 +26,8 @@ You need push access and [git-cliff](https://git-cliff.org) (`cargo install --lo
 
 If a job fails for a reason that passes (a download, a runner, Apple's notary service), choose
 "Re-run failed jobs". If the tagged commit itself is wrong, fix it on `main` and release the next
-version: tags `v*` cannot be moved or deleted. A fix made of `ci:`, `docs:` or `chore:` commits only
-needs that version as an argument.
+version: tags `v*` cannot be moved or deleted. The script refuses an empty `[Unreleased]`, so say
+there what the new version corrects.
 
 **Trial run:** `gh workflow run release.yml` (or "Run workflow" on the Actions page) builds every
 file and publishes nothing. The files are artifacts of the run. A release, unlike a trial run, needs

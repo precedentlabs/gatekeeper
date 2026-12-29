@@ -38,7 +38,9 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             [ "$GITHUB_REF_NAME" = "v$version" ] || fail "the tag is not v$version, the version in Cargo.toml"
             git merge-base --is-ancestor HEAD origin/main || fail "the tag is not on main"
-            grep -qF "## [$version]" CHANGELOG.md || fail "CHANGELOG.md has no notes for $version"
+            section=$version
+            if [[ $version == *-* ]]; then section=Unreleased; fi
+            grep -qF "## [$section]" CHANGELOG.md || fail "CHANGELOG.md has no section [$section]"
             [ -f THIRD-PARTY-LICENSES.md ] || fail "THIRD-PARTY-LICENSES.md is missing"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -319,8 +321,11 @@ jobs:
           if [ "$SIGNED_WINDOWS" = true ]; then windows='code-signed'; fi
           macos='not notarised'
           if [ "$NOTARISED_MACOS" = true ]; then macos='signed and notarised'; fi
+          # A pre-release has no section of its own.
+          section=$VERSION
+          if [[ $VERSION == *-* ]]; then section=Unreleased; fi
           {
-            awk -v heading="## [$VERSION]" 'index($0, heading) == 1 { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md
+            awk -v heading="## [$section]" 'index($0, heading) == 1 { found = 1; next } /^## / { found = 0 } found' CHANGELOG.md
             if [[ $VERSION == 0.* ]]; then
               printf '\nBefore 1.0, a new minor version may change the configuration, the database or the tunnel protocol.\n'
             fi

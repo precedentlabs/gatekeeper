@@ -36,7 +36,7 @@ compiler; on Linux the desktop app also needs `pkg-config` and the libraries tha
 | Licences, bans, sources (gate) | `cargo deny check licenses bans sources` |
 | Third-party licences (after a dependency change) | `node scripts/third-party-licenses.mjs` (needs `cargo install --locked cargo-about --features cli` and the UI install) |
 | Duplicate check (gate) | `precedent index && precedent report` (must report nothing) |
-| Release (maintainer) | `scripts/release.sh [VERSION]`, then the push it prints: see `docs/releasing.md` |
+| Release (maintainer) | `scripts/release.sh VERSION`, then the push it prints: see `docs/releasing.md` |
 
 The CI workflow (`.github/workflows/ci.yml`) follows the gate rows of this table, with clippy on the
 nightly it pins. Not in it: the duplicate check (`precedent` runs locally). Only in it: a build with
@@ -153,6 +153,10 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 
 - Branches are always merged with `git merge --no-ff`, never fast-forwarded or squashed on merge, so the history shows each unit of work as its own branch. Rebase the branch onto `main` first; the merge commit's subject names the unit (`Merge S02: UI foundation`).
 - One focused commit per unit of work, conventional subject (`feat:`, `fix:`, `docs:`, …).
+
+## Changelog
+
+`CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Every user-facing change goes into `[Unreleased]` at the top, in the same commit, under `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed` or `### Security`. Write what a user or admin notices, not how it was built; start a breaking change with `**Breaking:**`. One line per entry: GitHub shows a line break in release notes as one. `scripts/release.sh` turns the section into the notes of the release.
 
 ## Tests
 
