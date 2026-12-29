@@ -1007,10 +1007,11 @@ type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: s
   - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `prices_missing` (publishing a global model without all four)
 - **Ledger not writable:** existing 503 `no_endpoint_available`; the reason is only logged.
 - **New audit kinds:** `admin.opened`, `limit.warning`, `limit.used_up`.
+- Detail of `limit.*`: `limit` (kind), `source`, `shared`, `amount` (the limit) and `used` in the units of `MonthlyLimit`, `month`; the target is the policy block's or provider's name, the actor the user whose request crossed it. `admin.opened` has no detail.
 - **New reasons:**
   - login: `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `access_ended`, `tenant_connections`
   - close: `tenant_suspended`, `tenant_ended`, `access_ended`
-  - invite: `unknown_tenant`, `tenant_suspended`, `full`, `closed`, `name_taken`, `quota`
+  - invite: `unknown_tenant`, `tenant_suspended`, `tenant_ended`, `full`, `closed`, `name_taken`, `quota`
   - access: `monthly_limit`
 
 ## Invite and join (`gk-proto`)
@@ -1030,7 +1031,7 @@ InviteError::Old   // "gk1_": "this invite is from an older version of GateKeepe
 //                                                      → {login, is_admin}       login: "acme/alice", "service/anna"
 ```
 
-Refusals: 400 `invalid_invite` (also for an unknown or suspended tenant), 409 `name_taken` or `quota_reached` (seat code only, no seat used), 429 `join_rate_limited`.
+Refusals: 400 `invalid_invite` (also for an unknown, suspended or ended tenant), 409 `name_taken` or `quota_reached` (seat code only, no seat used), 429 `join_rate_limited`.
 
 ## Client
 
