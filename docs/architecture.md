@@ -253,7 +253,7 @@ pub struct Pick { pub route: usize, pub was_pinned: bool, pub lease: Lease }   /
 #[derive(Default, Clone, Copy)]
 pub struct Usage { pub input_uncached: u64, pub cache_read: u64, pub cache_write: u64, pub output: u64 }
 impl Prices { pub fn cost_nusd(&self, u: &Usage) -> i64; }
-pub struct Completion { /* one field per `usage` column except id */ }
+pub struct Completion { /* what one `usage` row is written from */ }
 ```
 
 ```rust

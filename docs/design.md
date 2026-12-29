@@ -142,7 +142,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 **Upstream client:** connect timeout 10 s, read (idle) timeout 900 s, no redirects, no system proxy. TLS uses rustls defaults, which already prefer post-quantum exchange.
 
-**Responses API ownership.** All users share one upstream key, so stored responses must not leak between them. Keep `response_id -> (user_id, model_id, endpoint_id)` in memory (moka, 24 h, 100k entries). `previous_response_id` is accepted only if the entry belongs to the same user, and then forces that endpoint; otherwise 400 `previous_response_not_found`. Requests with `background: true` or `conversation` get 400 `unsupported_parameter`.
+**Responses API ownership.** All users share one upstream key, so stored responses must not leak between them. Keep `response_id -> (user_id, endpoint_id)` in memory (moka, 24 h, 100k entries). `previous_response_id` is accepted only if the entry belongs to the same user, and then forces that endpoint; otherwise 400 `previous_response_not_found`. Requests with `background: true` or `conversation` get 400 `unsupported_parameter`.
 
 **Endpoint kinds**
 
@@ -192,7 +192,7 @@ Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_
 - Connect error, a connection that breaks before any answer (an idle one the server had just closed), or 502/503/504: retry the same endpoint once after 250 ms. If it fails again, move to the next endpoint and move the pin. The session stays there and does not bounce back. At most 3 endpoints per request.
 - 429 or 529: a pinned session gets it passed through unchanged, because moving would discard its cache. An unpinned request tries another endpoint first.
 - Any other status passes through.
-- After 3 consecutive connect or 502/503/504 failures an endpoint is unhealthy for 30 s, then one trial request is allowed.
+- After 3 consecutive connect or 502/503/504 failures an endpoint is unhealthy for 30 s, then one trial request is allowed. When every endpoint failed the client gets GateKeeper's own 503, or a 429 or 529 that an endpoint sent before. An endpoint that gives no answer within the read timeout is not asked again.
 
 **Capacity and QoS queue.** An endpoint may have `max_running`, the number of requests it serves at once (`null` = unlimited); it suits vLLM, SGLang and llama.cpp servers. A full endpoint is not unhealthy:
 
@@ -248,7 +248,7 @@ Normalise usage to `{input_uncached, cache_read, cache_write, output}`:
 
 If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`, so reports do not miss aborted requests.
 
-On completion the writer stores one `usage` row.
+On completion the writer stores one `usage` row per admitted request, whatever ended it. `error_code` is GateKeeper's own code, `client_closed` (status 499), `upstream_error` (the endpoint answered 400 or above) or `upstream_disconnected` (it broke off after the head). A `count_tokens` call has a row too, with zero tokens and cost, so that it can be audited; reports leave it out. Of a JSON answer at most 1 MiB is kept for reading the usage, with large values such as embeddings left out.
 
 ### 7. Management API
 
