@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "gatekeeper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1798,7 +1798,7 @@ dependencies = [
 
 [[package]]
 name = "gatekeeper-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2017,7 +2017,7 @@ dependencies = [
 
 [[package]]
 name = "gk-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "gk-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "foldhash 0.2.0",
  "jiff",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "gk-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
