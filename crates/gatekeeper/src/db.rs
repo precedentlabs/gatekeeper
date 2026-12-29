@@ -1,4 +1,4 @@
-//! The SQLite database: one writer thread, pooled readers, migrations.
+//! The SQLite database: one writer thread, pooled readers, the schema.
 
 use std::{
     io,
@@ -15,9 +15,12 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, ffi};
 use tokio::{sync::oneshot, task::spawn_blocking};
 
-/// Entry `n` takes a database from `user_version` n to n + 1. `schema.sql` is the schema of v0.1.0
-/// and never changes.
-const MIGRATIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("migration_2.sql")];
+/// What every database starts with.
+const BASE_SCHEMA: &str = include_str!("schema/base.sql");
+/// What the service's has besides.
+const SERVICE_SCHEMA: &str = include_str!("schema/service.sql");
+/// The `user_version` of a database with these schemas. No release used it before tenants.
+const SCHEMA_VERSION: u32 = 3;
 
 /// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,6 +28,14 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IDLE_READERS: usize = 8;
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Which database a file holds.
+#[derive(Clone, Copy)]
+pub enum Schema {
+    /// The one of the whole installation: tenants and what is assigned to them.
+    Service,
+    Tenant,
+}
 
 /// Dropping it, like [`Db::close`], runs every queued write and then ends the writer thread.
 pub struct Db {
@@ -40,20 +51,22 @@ struct Readers {
 }
 
 impl Db {
-    /// Opens the database at `path`, creating and migrating it as needed.
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
+    /// Opens the database at `path`; a new one gets the tables of `schema`. Refuses one of another
+    /// version of `GateKeeper`.
+    pub fn open(path: &Path, schema: Schema) -> anyhow::Result<Self> {
         match private_file::create(path, &[]) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             created => created.with_context(|| format!("creating {}", path.display()))?,
         }
+        let context = || format!("opening the database {}", path.display());
         let mut conn = connect(path)
             .and_then(|conn| {
                 conn.pragma_update(None, "journal_mode", "WAL")?;
                 conn.pragma_update(None, "foreign_keys", true)?;
                 Ok(conn)
             })
-            .with_context(|| format!("opening the database {}", path.display()))?;
-        migrate(&mut conn)?;
+            .with_context(context)?;
+        set_up(&mut conn, schema).with_context(context)?;
 
         let (jobs, queue) = mpsc::channel::<Job>();
         let writer = thread::Builder::new()
@@ -201,21 +214,25 @@ fn transact<T, E: From<rusqlite::Error>>(
     Ok(value)
 }
 
-fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
+/// Writes the tables of `schema` into a new database.
+fn set_up(conn: &mut Connection, schema: Schema) -> anyhow::Result<()> {
     transact(conn, |transaction| -> anyhow::Result<()> {
-        let version: u32 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let pending = usize::try_from(version)
-            .ok()
-            .and_then(|done| MIGRATIONS.get(done..))
-            .context("it was written by a newer version of GateKeeper")?;
-        for (migration, version) in pending.iter().zip(version + 1..) {
-            transaction.execute_batch(migration)?;
-            transaction.pragma_update(None, "user_version", version)?;
+        match transaction.pragma_query_value(None, "user_version", |row| row.get(0))? {
+            0 => {
+                transaction.execute_batch(BASE_SCHEMA)?;
+                if matches!(schema, Schema::Service) {
+                    transaction.execute_batch(SERVICE_SCHEMA)?;
+                }
+                transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
+            SCHEMA_VERSION => {}
+            _ => anyhow::bail!(
+                "this database is from another version of GateKeeper; set up a new data folder \
+                 with `gatekeeper init`"
+            ),
         }
         Ok(())
     })
-    .context("migrating the database")
 }
 
 /// The runtime is shutting down and dropped the work.
@@ -258,7 +275,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_leaves_nothing_behind() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens");
         let failed: anyhow::Result<()> = db
             .write(|transaction| {
                 transaction.execute(ADD_GROUP, ["a"])?;
@@ -292,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_keys_are_enforced_and_ids_are_never_reused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens");
         db.write(|transaction| transaction.execute("INSERT INTO grp_member VALUES (1, 1)", []))
             .await
             .expect_err("neither the group nor the user exists");
@@ -320,7 +337,7 @@ mod tests {
     async fn close_runs_queued_writes_and_the_data_survives_reopening() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("db");
-        let db = Arc::new(Db::open(&path).expect("opens"));
+        let db = Arc::new(Db::open(&path, Schema::Tenant).expect("opens"));
         assert_eq!(groups(&db).await.len(), 0); // leaves an unused connection
         let (end_read, is_read_ended) = mpsc::channel::<()>();
         let (started, is_started) = mpsc::channel::<()>();
@@ -361,7 +378,7 @@ mod tests {
         let log = fs::read_to_string(log).expect("readable");
         assert!(log.contains("too late"), "lost without a trace: {log:?}");
 
-        let reopened = Db::open(&path).expect("opens again");
+        let reopened = Db::open(&path, Schema::Tenant).expect("opens again");
         assert_eq!(groups(&reopened).await.len(), 100);
         db.write(add_group(100))
             .await
@@ -376,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn a_read_sees_one_state_and_changes_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens");
         let (reading, is_reading) = oneshot::channel();
         let (written, is_written) = mpsc::channel();
         let read = db.read(move |conn| {
@@ -403,8 +420,8 @@ mod tests {
     async fn a_second_connection_waits_for_the_first_to_finish_writing() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("db");
-        let first = Db::open(&path).expect("opens");
-        let second = Db::open(&path).expect("opens beside the first");
+        let first = Db::open(&path, Schema::Tenant).expect("opens");
+        let second = Db::open(&path, Schema::Tenant).expect("opens beside the first");
         let (locked, is_locked) = oneshot::channel();
         let (_hold, held) = mpsc::channel::<()>();
         first.write_detached("test", move |transaction| {
@@ -429,39 +446,106 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_database_is_refused() {
+    fn a_database_of_another_version_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("db");
-        Db::open(&path).expect("opens").close();
-        connect(&path)
-            .and_then(|conn| conn.pragma_update(None, "user_version", 1000))
-            .expect("raises the version");
-        assert!(Db::open(&path).is_err());
+        for version in [1, 2, 4] {
+            let path = dir.path().join(version.to_string());
+            Connection::open(&path)
+                .and_then(|conn| conn.pragma_update(None, "user_version", version))
+                .expect("a database of that version");
+            let Err(error) = Db::open(&path, Schema::Tenant) else {
+                panic!("version {version} was opened");
+            };
+            assert_eq!(
+                error.root_cause().to_string(),
+                "this database is from another version of GateKeeper; set up a new data folder \
+                 with `gatekeeper init`",
+                "version {version}"
+            );
+        }
+    }
+
+    async fn tables(db: &Db) -> Vec<String> {
+        db.read(|conn| {
+            conn.prepare(
+                "SELECT name FROM sqlite_schema \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+        })
+        .await
+        .expect("a valid query")
     }
 
     #[tokio::test]
-    async fn a_database_of_version_1_is_migrated_with_its_data() {
+    async fn each_schema_has_exactly_its_tables() {
+        const BASE: &[&str] = &[
+            "audit_anchor",
+            "audit_event",
+            "discovered_model",
+            "endpoint",
+            "export_cursor",
+            "grp",
+            "grp_member",
+            "invite",
+            "model",
+            "model_endpoint",
+            "monthly_use",
+            "policy",
+            "policy_block",
+            "policy_edge",
+            "provider",
+            "seat",
+            "seat_invite",
+            "seat_invite_group",
+            "setting",
+            "usage",
+            "user",
+            "user_key",
+            "user_token",
+        ];
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("db");
-        let old = Connection::open(&path).expect("creates the file");
-        old.execute_batch(MIGRATIONS[0]).expect("the v0.1.0 schema");
-        old.pragma_update(None, "user_version", 1)
-            .expect("sets the version");
-        old.execute("INSERT INTO provider (name) VALUES ('local')", [])
-            .expect("a provider");
-        drop(old);
+        for (schema, name, besides) in [
+            (Schema::Tenant, "tenant", &[][..]),
+            (
+                Schema::Service,
+                "service",
+                &["assignment", "assignment_model", "ledger", "tenant"],
+            ),
+        ] {
+            let path = dir.path().join(name);
+            Db::open(&path, schema).expect("creates").close();
+            let db = Db::open(&path, schema).expect("opens what it created");
+            let mut expected = [BASE, besides].concat();
+            expected.sort_unstable();
+            assert_eq!(tables(&db).await, expected, "{name}");
+        }
+    }
 
-        let db = Db::open(&path).expect("migrates");
-        let migrated = db.read(|conn| {
-            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let provider = conn.query_row(
-                "SELECT name, per_user_token, tokens_on_new_host FROM provider",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            Ok::<(u32, (String, bool, Option<String>)), rusqlite::Error>((version, provider))
-        });
-        let expected = (2, ("local".to_owned(), false, None));
-        assert_eq!(migrated.await.expect("valid queries"), expected);
+    /// `add` inserts a row named `a` with the `service_id` it is given.
+    async fn only_own_rows_need_a_free_name(db: &Db, add: &'static str) {
+        for (service_id, is_accepted) in [
+            (None, true),
+            (Some(1), true),
+            (Some(2), true),
+            (None, false),
+            (Some(1), false),
+        ] {
+            let added = db.write(move |transaction| transaction.execute(add, [service_id]));
+            assert_eq!(added.await.is_ok(), is_accepted, "{add}: {service_id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_own_providers_and_models_need_a_free_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens");
+        let provider = "INSERT INTO provider (name, service_id) VALUES ('a', ?1)";
+        only_own_rows_need_a_free_name(&db, provider).await;
+        let model = "INSERT INTO model \
+                       (provider_id, public_name, display_name, description, published, service_id) \
+                     VALUES (1, 'a', '', '', 0, ?1)";
+        only_own_rows_need_a_free_name(&db, model).await;
     }
 }

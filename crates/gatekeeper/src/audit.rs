@@ -328,6 +328,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::db::Schema;
 
     const NOW: Timestamp = Timestamp::constant(1_800_000_000, 0);
 
@@ -367,7 +368,7 @@ mod tests {
 
     fn open(dir: &Path) -> (Arc<Db>, Connection) {
         let path = dir.join("db");
-        let db = Arc::new(Db::open(&path).expect("opens"));
+        let db = Arc::new(Db::open(&path, Schema::Tenant).expect("opens"));
         (db, Connection::open(path).expect("opens beside it"))
     }
 

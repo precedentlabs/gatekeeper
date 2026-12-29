@@ -82,7 +82,7 @@ None. The pinned seams below take its place.
 | `cli.rs`, `cli/{init,serve,invite,audit,join,connect}.rs` | Commands; the only stdout |
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
-| `db.rs`, `schema.sql` | Writer thread, readers, the whole v1 schema |
+| `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
 | `state.rs` | `AppState`, `reload` |
 | `snapshot.rs` | `Snapshot`: policies, models and user tokens of one state of the database |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
@@ -400,7 +400,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `gatekeeper/src/lib.rs` | The foundation card declares all modules except `web` |
 | `router.rs` | One `.merge(x::routes())` per card |
 | `error.rs`, `ui/shared/src/api.ts` | Written complete in the foundation card |
-| `schema.sql` | Never changes; a schema change is a new `migration_<n>.sql` |
+| `schema/base.sql`, `schema/service.sql` | Free to change until a release contains them; after that a schema change is a numbered migration run after them |
 | `state.rs` | Step-specific state sits in `ProxyState`, owned by the proxy card |
 | `store/*`, `api/*`, `cli/*` | One file per entity |
 
@@ -660,8 +660,7 @@ type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boo
 Decision text: `docs/design.md` steps 2 (Per-user tokens, New host), 3 (headers, discovery, `/v1/models`, errors), 7, 8, 12 and 13. Where this section differs from sections 1-7, this section applies.
 
 ```rust
-// gatekeeper/src/migration_2.sql: provider.per_user_token, provider.tokens_on_new_host, table user_token (AUTOINCREMENT)
-// gatekeeper/src/db.rs: MIGRATIONS = [schema.sql, migration_2.sql]; schema.sql stays the v0.1.0 schema
+// gatekeeper/src/schema/base.sql: provider.per_user_token, provider.tokens_on_new_host, table user_token (AUTOINCREMENT)
 
 // gatekeeper/src/seal.rs
 pub enum Owner { Endpoint(i64), UserToken { user_id: i64, provider_id: i64 } }
@@ -915,7 +914,7 @@ Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Re
 
 ## SQL
 
-`schema/base.sql` = today's two files merged with these changes. Both databases start with it. In `service.db` the group, policy, token and usage tables stay empty.
+`schema/base.sql` = the schema of v0.2.0 with these changes. Both databases start with it. In `service.db` the group, policy, token and usage tables stay empty.
 
 ```sql
 user:      + ends_at INTEGER                      -- NULL = no end

@@ -209,7 +209,8 @@ pub fn create(
     name_is_free(
         transaction
             .prepare_cached(
-                "INSERT INTO provider (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
+                "INSERT INTO provider (name) VALUES (?1) \
+                 ON CONFLICT (name) WHERE service_id IS NULL DO NOTHING",
             )?
             .execute([name])?,
     )?;

@@ -1,6 +1,6 @@
 -- Times are unix milliseconds, prices micro-USD per 1M tokens (NULL = not priced), money nano-USD.
--- AUTOINCREMENT where `usage`, a sealed API key or the export cursor refers to an id without a
--- foreign key, or an open editor holds it: a new row must never be taken for a deleted one.
+-- AUTOINCREMENT where `usage`, `ledger`, `monthly_use`, `service_id`, a sealed API key or the export
+-- cursor refers to an id without a foreign key, or an open editor holds it: a new row must never be taken for a deleted one.
 -- `audit_event` does without: its ids go on from the anchor.
 
 CREATE TABLE user (
@@ -8,7 +8,8 @@ CREATE TABLE user (
     username     TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     enabled      INTEGER NOT NULL,
-    created_at   INTEGER NOT NULL
+    created_at   INTEGER NOT NULL,
+    ends_at      INTEGER -- NULL = no end
 ) STRICT;
 
 CREATE TABLE user_key (
@@ -43,9 +44,16 @@ CREATE TABLE grp_member (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE provider (
-    id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    service_id     INTEGER UNIQUE, -- NULL = own, otherwise the mirror of a global provider
+    per_user_token INTEGER NOT NULL DEFAULT 0,
+    -- 'delete' or 'keep': what a new host of the provider does to its user tokens. NULL until the
+    -- switch is first turned on; it never changes after that.
+    tokens_on_new_host TEXT
 ) STRICT;
+
+CREATE UNIQUE INDEX provider_name ON provider (name) WHERE service_id IS NULL;
 
 CREATE TABLE endpoint (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -73,11 +81,14 @@ CREATE TABLE discovered_model (
 CREATE TABLE model (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     provider_id  INTEGER NOT NULL REFERENCES provider (id) ON DELETE CASCADE,
-    public_name  TEXT NOT NULL UNIQUE,
+    public_name  TEXT NOT NULL,
     display_name TEXT NOT NULL,
     description  TEXT NOT NULL,
-    published    INTEGER NOT NULL
+    published    INTEGER NOT NULL,
+    service_id   INTEGER UNIQUE -- NULL = own, otherwise the mirror of a global model
 ) STRICT;
+
+CREATE UNIQUE INDEX model_name ON model (public_name) WHERE service_id IS NULL;
 
 CREATE TABLE model_endpoint (
     model_id          INTEGER NOT NULL REFERENCES model (id) ON DELETE CASCADE,
@@ -191,3 +202,51 @@ CREATE TABLE setting (
     key   TEXT NOT NULL PRIMARY KEY,
     value TEXT NOT NULL -- JSON
 ) STRICT, WITHOUT ROWID;
+
+-- AUTOINCREMENT: a token is replaced by deleting its row and inserting a new one, so the id names
+-- the token's value in caches. A reused id would let one user's cached answers stand for another.
+CREATE TABLE user_token (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES user (id) ON DELETE CASCADE,
+    provider_id INTEGER NOT NULL REFERENCES provider (id) ON DELETE CASCADE,
+    token_enc   TEXT NOT NULL,
+    set_at      INTEGER NOT NULL,
+    UNIQUE (user_id, provider_id)
+) STRICT;
+
+-- No foreign key on the block: saving a policy re-inserts its blocks.
+CREATE TABLE monthly_use (
+    block_id   TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    scope_id   INTEGER NOT NULL,
+    month      TEXT NOT NULL,
+    cost_nusd  INTEGER NOT NULL,
+    tokens_in  INTEGER NOT NULL,
+    tokens_out INTEGER NOT NULL,
+    PRIMARY KEY (block_id, scope, scope_id, month)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE seat_invite (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    code_hash      BLOB NOT NULL UNIQUE,
+    seats          INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    access_ends_at INTEGER,
+    created_at     INTEGER NOT NULL,
+    created_by     TEXT,
+    closed_at      INTEGER
+) STRICT;
+
+CREATE TABLE seat_invite_group (
+    invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
+    group_id  INTEGER NOT NULL REFERENCES grp (id) ON DELETE CASCADE,
+    PRIMARY KEY (invite_id, group_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE seat (
+    id        INTEGER PRIMARY KEY,
+    invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
+    user_id   INTEGER REFERENCES user (id) ON DELETE SET NULL,
+    username  TEXT NOT NULL,
+    joined_at INTEGER NOT NULL
+) STRICT;

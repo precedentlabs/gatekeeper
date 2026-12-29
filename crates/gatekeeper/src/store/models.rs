@@ -165,7 +165,8 @@ pub fn create(
             .prepare_cached(
                 "INSERT INTO model \
                    (provider_id, public_name, display_name, description, published) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (public_name) DO NOTHING",
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (public_name) WHERE service_id IS NULL DO NOTHING",
             )?
             .execute(params![
                 provider_id,

@@ -43,7 +43,7 @@ mod tests {
 
     use clap::Parser as _;
 
-    use crate::{cli::Cli, db::Db, server, store::testing::add_entries};
+    use crate::{cli::Cli, db::{Db, Schema}, server, store::testing::add_entries};
 
     async fn verify(config: &Path) -> anyhow::Result<String> {
         let config = config.to_str().expect("a UTF-8 path");
@@ -60,7 +60,7 @@ mod tests {
         let path = dir.path().join("gatekeeper.toml");
         let config = server::testing::config(&dir);
         config.save(&path).expect("a new file");
-        let db = Db::open(&server::database_path(&config)).expect("opens");
+        let db = Db::open(&server::database_path(&config), Schema::Tenant).expect("opens");
         add_entries(&db, 0..5).await;
         let out = verify(&path).await.expect("intact");
         assert_eq!(out, "The audit log is intact: 5 entries checked.\n");

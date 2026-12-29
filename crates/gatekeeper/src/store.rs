@@ -174,7 +174,7 @@ pub mod testing {
     use crate::{
         catalog::{Api, AuthStyle, Kind},
         config::Config,
-        db::Db,
+        db::{Db, Schema},
         seal::Cipher,
     };
 
@@ -189,7 +189,7 @@ pub mod testing {
     };
 
     pub fn open(dir: &tempfile::TempDir) -> Db {
-        Db::open(&dir.path().join("db")).expect("opens")
+        Db::open(&dir.path().join("db"), Schema::Tenant).expect("opens")
     }
 
     /// A new public key.

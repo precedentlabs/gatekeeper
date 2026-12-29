@@ -71,7 +71,6 @@ pub enum Owner {
 }
 
 impl Owner {
-    /// An endpoint's is its id alone, as in v0.1.0: keys sealed then still open.
     fn aad(self) -> Aad<Vec<u8>> {
         Aad::from(match self {
             Self::Endpoint(id) => id.to_be_bytes().to_vec(),
@@ -143,20 +142,8 @@ mod tests {
             user_id: 7,
             provider_id: 8,
         };
-        for (owner, sealed, case) in [
-            (
-                ENDPOINT,
-                "v1:qHq3UygRaKENG1A7ZTvD5kcu2P5lXjRBK00sxoNIbmJOKa9TtS8V",
-                "sealed by v0.1.0",
-            ),
-            (
-                token,
-                "v1:vlJ4FhoekixkDybMKf5H1ruiI2Ac_ohynr0XRit3lvC92QMv2uwr",
-                "a user token",
-            ),
-        ] {
-            assert_eq!(cipher.open(owner, sealed).expect(case), API_KEY, "{case}");
-        }
+        let sealed = "v1:vlJ4FhoekixkDybMKf5H1ruiI2Ac_ohynr0XRit3lvC92QMv2uwr";
+        assert_eq!(cipher.open(token, sealed).expect("a user token"), API_KEY);
     }
 
     #[test]
