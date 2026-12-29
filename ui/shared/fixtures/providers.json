@@ -61,11 +61,11 @@
         "health": "healthy",
         "discovered": [
           {
-            "upstream_name": "claude-sonnet-4-5",
+            "upstream_name": "claude-haiku-4-5",
             "last_seen": 1798455600000
           },
           {
-            "upstream_name": "claude-haiku-4-5",
+            "upstream_name": "claude-sonnet-4-5",
             "last_seen": 1798455600000
           }
         ]

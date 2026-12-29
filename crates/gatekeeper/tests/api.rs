@@ -1,0 +1,1743 @@
+//! The management API through real tunnels: who may call it, what a change does, and that every
+//! answer has the shape of the golden fixtures in `ui/shared/fixtures`.
+
+use std::{sync::Arc, time::Duration};
+
+use api::{
+    ADMIN_ROUTES, busy, call, change_and_leave, check_my_models, create_group_grant,
+    create_policies, delete, fixture, get, insert, post, publish_and_rename_a_model, put, refused,
+    request, requests, seed_accounts, seed_catalog, send_and_leave, set_keys, shifted, sql,
+    test_and_discover,
+};
+use futures_util::future::join_all;
+use gatekeeper::{
+    audit::{Kind, to_json},
+    proxy::balance::Lease,
+    ssh::Timing,
+};
+use gk_client::tunnel::TunnelState;
+use gk_policy::Qos;
+use gk_proto::{crypto, invite::Invite};
+use harness::{Server, detail, new_key, until, upstream::Upstream};
+use http::Method;
+use jiff::{SignedDuration, Timestamp};
+use russh::keys::{Algorithm, PrivateKey};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
+
+/// Whether an audit event passes a filter.
+type Matches = Box<dyn Fn(&Value) -> bool>;
+
+#[cfg(test)]
+pub mod harness;
+
+#[cfg(test)]
+pub mod api {
+    use http::Method;
+    use jiff::{Timestamp, tz::TimeZone};
+    use rusqlite::{params_from_iter, types::Value as Sql};
+    use serde_json::{Map, Value, json};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+
+    use super::harness::{
+        Client, Server, in_time, until,
+        upstream::{Reply, Upstream},
+    };
+
+    /// Every admin route, with ids that exist in no database.
+    pub const ADMIN_ROUTES: [(Method, &str); 39] = [
+        (Method::GET, "users"),
+        (Method::POST, "users"),
+        (Method::PUT, "users/99"),
+        (Method::DELETE, "users/99"),
+        (Method::GET, "users/99/keys"),
+        (Method::POST, "users/99/keys"),
+        (Method::PUT, "users/99/keys/99"),
+        (Method::DELETE, "users/99/keys/99"),
+        (Method::POST, "users/99/invites"),
+        (Method::GET, "groups"),
+        (Method::POST, "groups"),
+        (Method::PUT, "groups/99"),
+        (Method::DELETE, "groups/99"),
+        (Method::GET, "providers"),
+        (Method::POST, "providers"),
+        (Method::PUT, "providers/99"),
+        (Method::DELETE, "providers/99"),
+        (Method::POST, "endpoints"),
+        (Method::PUT, "endpoints/99"),
+        (Method::DELETE, "endpoints/99"),
+        (Method::POST, "endpoints/99/test"),
+        (Method::POST, "endpoints/99/discover"),
+        (Method::GET, "models"),
+        (Method::POST, "models"),
+        (Method::PUT, "models/99"),
+        (Method::DELETE, "models/99"),
+        (Method::GET, "prices"),
+        (Method::PUT, "prices"),
+        (Method::GET, "policies"),
+        (Method::POST, "policies"),
+        (Method::PUT, "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000"),
+        (
+            Method::DELETE,
+            "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000",
+        ),
+        (Method::GET, "usage?from=0&to=1&bucket=day"),
+        (Method::GET, "audit"),
+        (Method::GET, "audit.jsonl"),
+        (Method::GET, "access-review"),
+        (Method::GET, "access-review.csv"),
+        (Method::GET, "settings"),
+        (Method::PUT, "settings"),
+    ];
+
+    /// The status and body; a body that is not JSON is a string.
+    pub async fn call(
+        client: &Client,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let path = format!("/gatekeeper/api/{path}");
+        let mut request = client
+            .request(method, &path)
+            .header("x-gatekeeper-csrf", "1");
+        if let Some(body) = body {
+            request = request
+                .header("content-type", "application/json")
+                .body(body.to_owned());
+        }
+        let response = in_time(&path, request.send()).await.expect("an answer");
+        let status = response.status().as_u16();
+        let body = response.bytes().await.expect("a complete body");
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
+        };
+        (status, body)
+    }
+
+    async fn ok(client: &Client, method: Method, path: &str, body: Option<&Value>) -> Value {
+        let what = format!("{method} {path}");
+        let body = body.map(Value::to_string);
+        let (status, answer) = call(client, method, path, body.as_deref()).await;
+        assert_eq!(status, 200, "{what}: {answer}");
+        answer
+    }
+
+    pub async fn get(client: &Client, path: &str) -> Value {
+        ok(client, Method::GET, path, None).await
+    }
+
+    pub async fn post(client: &Client, path: &str, body: &Value) -> Value {
+        ok(client, Method::POST, path, Some(body)).await
+    }
+
+    pub async fn put(client: &Client, path: &str, body: &Value) -> Value {
+        ok(client, Method::PUT, path, Some(body)).await
+    }
+
+    pub async fn delete(client: &Client, path: &str) {
+        let (status, answer) = call(client, Method::DELETE, path, None).await;
+        assert_eq!((status, &answer), (204, &Value::Null), "DELETE {path}");
+    }
+
+    /// The status and error code of a refused call.
+    pub async fn refused(client: &Client, method: Method, path: &str, body: &str) -> (u16, String) {
+        let (status, answer) = call(client, method, path, Some(body)).await;
+        let code = answer["error"]["code"].as_str().unwrap_or_default();
+        (status, code.to_owned())
+    }
+
+    /// Sends a request and goes away without waiting for the answer. Returns once the server has
+    /// given the request up, with what it answered before that.
+    pub async fn send_and_leave(client: &Client, method: &str, path: &str, body: &str) -> String {
+        let request = format!(
+            "{method} /gatekeeper/api/{path} HTTP/1.1\r\nHost: localhost\r\n\
+             x-gatekeeper-csrf: 1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let address = client.tunnel.local_addr().expect("bound");
+        let mut socket = TcpStream::connect(address).await.expect("connects");
+        socket.write_all(request.as_bytes()).await.expect("sent");
+        // A round trip through the same tunnel, without the database: the server has most likely
+        // begun the request.
+        get(client, "me/models").await;
+        socket.shutdown().await.expect("closes its side");
+        let mut answer = String::new();
+        in_time("the server's end", socket.read_to_string(&mut answer))
+            .await
+            .expect("readable");
+        answer
+    }
+
+    /// Makes a change whose sender goes away after it was begun and before it is committed.
+    /// `is_done` asks the database for it.
+    pub async fn change_and_leave(
+        server: &Server,
+        sender: &Client,
+        (method, path, body): (&str, &str, &str),
+        is_done: &'static str,
+    ) {
+        until("a change that was begun and then given up", async || {
+            // Until the request is given up, the change cannot commit.
+            let writer = holding(server);
+            let answer = send_and_leave(sender, method, path, body).await;
+            assert_eq!(answer, "", "{path}: given up before it was answered");
+            drop(writer);
+            // Runs behind the change, if it was begun at all.
+            let done = server
+                .write(move |t| Ok(t.query_row(is_done, [], |row| row.get::<_, bool>(0))?))
+                .await;
+            done.then_some(())
+        })
+        .await;
+    }
+
+    /// `ui/shared/fixtures/<name>.json`.
+    #[expect(clippy::disallowed_methods, reason = "a small file, in a test")]
+    pub fn fixture(name: &str) -> Value {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/shared/fixtures");
+        let json = std::fs::read(format!("{folder}/{name}.json")).expect(name);
+        serde_json::from_slice(&json).expect(name)
+    }
+
+    /// The objects of an array without the fields that are not columns of their table.
+    fn rows(objects: &Value, no_columns: &[&str]) -> Value {
+        let mut rows = objects.clone();
+        for row in rows.as_array_mut().expect("an array") {
+            let row = row.as_object_mut().expect("an object");
+            row.retain(|name, _| !no_columns.contains(&name.as_str()));
+        }
+        rows
+    }
+
+    /// Moves every time under these names by `by` milliseconds.
+    pub fn shifted(mut value: Value, names: &[&str], by: i64) -> Value {
+        match &mut value {
+            Value::Array(values) => {
+                for value in values {
+                    *value = shifted(value.take(), names, by);
+                }
+            }
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    *value = match value.as_i64() {
+                        Some(time) if names.contains(&name.as_str()) => (time + by).into(),
+                        _ => shifted(value.take(), names, by),
+                    };
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    fn column(value: Value) -> Sql {
+        match value {
+            Value::Null => Sql::Null,
+            Value::Bool(value) => Sql::Integer(value.into()),
+            Value::Number(number) => number.as_i64().map_or_else(
+                || Sql::Real(number.as_f64().expect("a number")),
+                Sql::Integer,
+            ),
+            Value::String(text) => Sql::Text(text),
+            json @ (Value::Array(_) | Value::Object(_)) => Sql::Text(json.to_string()),
+        }
+    }
+
+    /// Inserts each object of the array as a row, its fields being the columns.
+    pub async fn insert(server: &Server, table: &'static str, rows: Value) {
+        let Value::Array(rows) = rows else {
+            panic!("rows of {table}")
+        };
+        server
+            .write(move |t| {
+                for row in rows {
+                    let row: Map<String, Value> = serde_json::from_value(row).expect("an object");
+                    let (columns, values): (Vec<_>, Vec<_>) = row.into_iter().unzip();
+                    let marks = vec!["?"; columns.len()].join(",");
+                    let columns = columns.join(",");
+                    t.execute(
+                        &format!("INSERT INTO {table} ({columns}) VALUES ({marks})"),
+                        params_from_iter(values.into_iter().map(column)),
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    pub async fn sql(server: &Server, statements: &'static str) {
+        server
+            .write(move |t| Ok(t.execute_batch(statements)?))
+            .await;
+    }
+
+    /// The users and groups of `users.json` and `groups.json`. alice exists and is user 1.
+    pub async fn seed_accounts(server: &Server) {
+        let mut users = rows(&fixture("users"), &["group_ids"]);
+        let alice = users.as_array_mut().expect("users").remove(0);
+        server
+            .write(move |t| {
+                Ok(t.execute(
+                    "UPDATE user SET display_name = ?1, created_at = ?2 WHERE id = 1",
+                    [&alice["display_name"], &alice["created_at"]].map(|v| column(v.clone())),
+                )?)
+            })
+            .await;
+        insert(server, "user", users).await;
+        let groups = fixture("groups");
+        insert(server, "grp", rows(&groups, &["user_ids"])).await;
+        for group in groups.as_array().expect("groups") {
+            let users = group["user_ids"].as_array().expect("ids").iter();
+            let members = users.map(|id| json!({"group_id": group["id"], "user_id": id}));
+            insert(server, "grp_member", members.collect()).await;
+        }
+    }
+
+    /// The providers, endpoints, models and prices of the fixtures, in force.
+    pub async fn seed_catalog(server: &Server) {
+        let state = server.state();
+        let providers = fixture("providers");
+        insert(
+            server,
+            "provider",
+            rows(&providers, &["waiting", "endpoints"]),
+        )
+        .await;
+        let providers = providers.as_array().expect("providers").iter();
+        for endpoint in providers.flat_map(|p| p["endpoints"].as_array().expect("endpoints")) {
+            let shown = ["has_api_key", "running", "health", "discovered"];
+            let mut stored = rows(&json!([endpoint]), &shown);
+            if endpoint["has_api_key"] == true {
+                let id = endpoint["id"].as_i64().expect("an id");
+                let sealed = state.cipher.seal(id, "sk-stored").expect("seals");
+                stored[0]["api_key_enc"] = sealed.into();
+            }
+            insert(server, "endpoint", stored).await;
+            let mut discovered = endpoint["discovered"].clone();
+            for model in discovered.as_array_mut().expect("models") {
+                model["endpoint_id"] = endpoint["id"].clone();
+            }
+            insert(server, "discovered_model", discovered).await;
+        }
+        insert(server, "model", rows(&fixture("models"), &["endpoints"])).await;
+        let shown = [
+            "public_name",
+            "published",
+            "provider_id",
+            "provider",
+            "endpoint_name",
+            "unpriced",
+        ];
+        insert(server, "model_endpoint", rows(&fixture("prices"), &shown)).await;
+        state.reload().await.expect("reloads");
+    }
+
+    /// Creates the two policies of the fixtures through the API and returns `policies.json` with
+    /// the ids and versions that the server gave them.
+    pub async fn create_policies(admin: &Client) -> Value {
+        let mut policies = fixture("policies");
+        for policy in policies.as_array_mut().expect("policies") {
+            let mut new = policy.clone();
+            let fields = new.as_object_mut().expect("a policy");
+            fields.remove("id");
+            fields.remove("version");
+            let created = post(admin, "admin/policies", &new).await;
+            assert_eq!(created["version"], 1);
+            policy["id"] = created["id"].clone();
+            policy["version"] = created["version"].clone();
+            assert_eq!(&created, policy);
+        }
+        policies
+    }
+
+    /// Gives the user's keys, oldest first, the fields of these fixture keys, with all times moved
+    /// by `shift`. The fingerprints are not those of the keys: a connection stays up all the same.
+    pub async fn set_keys(server: &Server, user_id: i64, keys: &Value, shift: i64) {
+        let keys = keys.as_array().expect("keys").clone();
+        server
+            .write(move |t| {
+                for (n, key) in (0_i64..).zip(keys) {
+                    t.execute(
+                        "UPDATE user_key SET name = ?3, fingerprint = ?4, is_admin = ?5, \
+                         created_at = ?6, last_used_at = ?7 WHERE id = \
+                         (SELECT id FROM user_key WHERE user_id = ?1 ORDER BY id LIMIT 1 OFFSET ?2)",
+                        rusqlite::params![
+                            user_id,
+                            n,
+                            key["name"].as_str(),
+                            key["fingerprint"].as_str(),
+                            key["is_admin"].as_bool(),
+                            key["created_at"].as_i64().map(|at| at + shift),
+                            key["last_used_at"].as_i64().map(|at| at + shift),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    /// Occupies as many threads of the blocking pool until the returned senders are dropped.
+    pub async fn busy(threads: usize) -> Vec<std::sync::mpsc::Sender<()>> {
+        let mut releases = Vec::new();
+        for _ in 0..threads {
+            let (release, held) = std::sync::mpsc::channel();
+            let (start, started) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = start.send(());
+                // Fails when the sender is dropped.
+                let _ = held.recv();
+            });
+            in_time("a free thread", started).await.expect("it runs");
+            releases.push(release);
+        }
+        releases
+    }
+
+    /// Holds the database's writer until the returned sender is dropped.
+    fn holding(server: &Server) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        server.state().db.write_detached("a test", move |_| {
+            // Fails when the sender is dropped.
+            let _ = held.recv();
+            Ok(())
+        });
+        release
+    }
+
+    pub fn now() -> i64 {
+        Timestamp::now().as_millisecond()
+    }
+
+    /// The `usage` row of the `n`th request after `at`. alice is user 1.
+    pub fn request(user: i64, at: i64, n: i64) -> Value {
+        let name = if user == 1 { "alice" } else { "bob" };
+        json!({"ts": at + n, "user_id": user, "username": name, "key_id": 1,
+               "model_id": 1 + n % 2, "model_name": format!("model-{}", n % 2),
+               "provider_name": "p", "api": "chat", "status": 200, "duration_ms": 1,
+               "queued_ms": 0, "tok_in": 0, "tok_cache_read": 0, "tok_cache_write": 0,
+               "tok_out": 0, "cost_nusd": 0, "estimated": false, "conn_id": 1,
+               "ip": "192.0.2.1", "bytes_in": 1, "bytes_out": 1})
+    }
+
+    /// The rows of as many requests as a fixture bucket counts, whose sums are those of the
+    /// bucket: the first row holds all of them.
+    pub fn requests(user: i64, at: i64, bucket: &Value) -> Value {
+        let count = bucket["requests"].as_i64().expect("a count");
+        let mut rows: Vec<Value> = (0..count).map(|n| request(user, at, n)).collect();
+        for sum in [
+            "queued_ms",
+            "tok_in",
+            "tok_cache_read",
+            "tok_cache_write",
+            "tok_out",
+            "cost_nusd",
+        ] {
+            rows[0][sum] = bucket[sum].clone();
+        }
+        rows.into()
+    }
+
+    /// alice joins the batch group of the second of the fixtures' policies, whose window then
+    /// opens in two hours, and has used what `my_models.json` shows.
+    pub async fn check_my_models(server: &Server, admin: &Client, night: &Value) {
+        let state = server.state();
+        let group = json!({"name": "batch", "user_ids": [1, 2]});
+        put(admin, "admin/groups/2", &group).await;
+        let now = Timestamp::now();
+        let hour = (now.to_zoned_datetime(TimeZone::UTC).hour() + 2) % 24;
+        let opens_at = (now.as_second() / 3600 + 2) * 3_600_000;
+        let mut night = night.clone();
+        assert_eq!(
+            night["blocks"][0]["id"],
+            "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0001"
+        );
+        night["blocks"][0]["settings"]["windows"] = json!([{
+            "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            "from": format!("{hour:02}:00"),
+            "to": format!("{:02}:00", (hour + 1) % 24),
+        }]);
+        let path = format!("admin/policies/{}", night["id"].as_str().expect("an id"));
+        put(admin, &path, &night).await;
+
+        let live = state.live.load_full();
+        let claude = live
+            .catalog
+            .by_name("claude-sonnet-4-5")
+            .expect("published");
+        let admit = || {
+            live.policy
+                .admit(&state.counters, 1, claude.id, Timestamp::now())
+                .expect("allowed")
+        };
+        let _running = admit();
+        for _ in 0..11 {
+            drop(admit());
+        }
+        let mut expected = fixture("my_models");
+        expected[1]["paths"][1]["opens_at"] = opens_at.into();
+        assert_eq!(get(admin, "me/models").await, expected);
+    }
+
+    /// Endpoint 1, which `upstream` stands for, is tested and asked for its models. Returns the
+    /// endpoint as the discovery answers it.
+    pub async fn test_and_discover(admin: &Client, upstream: &Upstream, api_key: &str) -> Value {
+        upstream.script(Reply::default().head(401, &[]).send("upstream text"));
+        let test = post(admin, "admin/endpoints/1/test", &json!({})).await;
+        let seen = upstream.take_seen();
+        assert_eq!(
+            seen[0].headers["authorization"].to_str().expect("text"),
+            format!("Bearer {api_key}")
+        );
+        assert!(test["duration_ms"].is_u64(), "{test}");
+        let mut expected = fixture("endpoint_test");
+        expected["status"] = 401.into();
+        expected["duration_ms"] = test["duration_ms"].clone();
+        assert_eq!(test, expected);
+        upstream.script(
+            Reply::default()
+                .head(200, &[("content-type", "application/json")])
+                .send(r#"{"data":[{"id":"qwen"}]}"#),
+        );
+        let discovered = post(admin, "admin/endpoints/1/discover", &json!({})).await;
+        assert_eq!(discovered["discovered"][0]["upstream_name"], "qwen");
+        upstream.script(Reply::default().disconnect());
+        let test = post(admin, "admin/endpoints/1/test", &json!({})).await;
+        assert_eq!(
+            (&test["reachable"], &test["status"]),
+            (&json!(false), &Value::Null)
+        );
+        discovered
+    }
+
+    /// A model of endpoint 1 of provider 1.
+    pub async fn publish_and_rename_a_model(admin: &Client) {
+        let mut model = json!({
+            "public_name": "qwen", "display_name": " Qwen ", "description": " For code. ",
+            "published": true, "endpoints": [{"endpoint_id": 1, "upstream_name": "qwen"}],
+        });
+        let mut new = model.clone();
+        new["provider_id"] = 1.into();
+        let created = post(admin, "admin/models", &new).await;
+        assert_eq!(
+            (
+                &created["display_name"],
+                &created["description"],
+                &created["endpoints"][0]["unpriced"]
+            ),
+            (&json!("Qwen"), &json!("For code."), &json!(true))
+        );
+        let long = "\u{e9}".repeat(1001);
+        for (field, value) in [
+            ("display_name", "a\u{202e}b"),
+            ("description", "a\u{202e}b"),
+            ("description", "a\nb"),
+            ("description", &long),
+        ] {
+            for (method, path) in [
+                (Method::POST, "admin/models"),
+                (Method::PUT, "admin/models/1"),
+            ] {
+                let mut wrong = new.clone();
+                wrong["public_name"] = "other".into();
+                wrong[field] = value.into();
+                let answer = refused(admin, method.clone(), path, &wrong.to_string()).await;
+                let expected = (400, "invalid_request".to_owned());
+                assert_eq!(answer, expected, "{method} {field} {value:?}");
+            }
+        }
+        model["display_name"] = "Qwen 3".into();
+        let longest = "\u{e9}".repeat(1000);
+        model["description"] = format!(" {longest} ").into();
+        let changed = put(admin, "admin/models/1", &model).await;
+        assert_eq!(changed["display_name"], "Qwen 3");
+        assert_eq!(changed["description"], longest);
+    }
+
+    /// The group `team` of alice may use every model of openai, 7 times a minute.
+    pub async fn create_group_grant(admin: &Client) {
+        post(
+            admin,
+            "admin/groups",
+            &json!({"name": "team", "user_ids": [1]}),
+        )
+        .await;
+        let settings = |all_models: bool, rpm: Value| {
+            json!({"rpm": rpm, "concurrency": null, "windows": null, "qos": null,
+                   "all_models": all_models, "counting": "per_member"})
+        };
+        let policy = json!({
+            "name": "team", "timezone": "UTC", "enabled": true, "sort": 0,
+            "blocks": [
+                {"id": "00000000-0000-0000-0000-000000000001", "kind": "group", "group_id": 1,
+                 "settings": settings(false, json!(7)), "x": 0.0, "y": 0.0},
+                {"id": "00000000-0000-0000-0000-000000000002", "kind": "provider",
+                 "provider_id": 1, "settings": settings(true, Value::Null), "x": 0.0, "y": 0.0},
+            ],
+            "edges": [{"from": "00000000-0000-0000-0000-000000000001",
+                       "to": "00000000-0000-0000-0000-000000000002"}],
+        });
+        post(admin, "admin/policies", &policy).await;
+    }
+}
+
+#[tokio::test]
+async fn only_an_admin_key_reaches_the_admin_routes() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let bob = server.connect("bob", false).await;
+    let unknown = [(Method::GET, "nothing"), (Method::PATCH, "users")];
+    for (method, path) in ADMIN_ROUTES.into_iter().chain(unknown) {
+        let path = format!("admin/{path}");
+        let answer = refused(&bob, method.clone(), &path, "{}").await;
+        let expected = (403, "admin_key_required".to_owned());
+        assert_eq!(answer, expected, "{method} {path}");
+    }
+    let (status, answer) = call(&admin, Method::GET, "admin/nothing", None).await;
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (404, &json!("not_found"))
+    );
+    for path in ["me", "me/models", "me/usage?from=0&to=1&bucket=day"] {
+        get(&bob, path).await;
+    }
+    let keys = get(&bob, "me/keys").await;
+    assert_eq!(keys.as_array().map(Vec::len), Some(1), "only the own one");
+    assert_eq!(keys[0]["id"], get(&bob, "me").await["key_id"]);
+    let denied = &server.audited(Kind::AdminDenied, 1).await[0];
+    assert_eq!(denied.username.as_deref(), Some("bob"));
+    assert_eq!(
+        detail(denied),
+        json!({"method": "GET", "path": "/gatekeeper/api/admin/users"})
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn accounts_look_like_the_fixtures() {
+    let server = Server::start().await;
+    server.add_key("alice", &new_key(), false).await;
+    let admin = server.connect("alice", true).await;
+    server.audited(Kind::LoginAccepted, 1).await;
+    seed_accounts(&server).await;
+    let me = fixture("me");
+    assert_eq!(get(&admin, "me").await, me);
+    let users = fixture("users");
+    assert_eq!(get(&admin, "admin/users").await, users);
+    let groups = fixture("groups");
+    assert_eq!(get(&admin, "admin/groups").await, groups);
+
+    let keys = fixture("user_keys");
+    set_keys(&server, 1, &keys, 0).await;
+    assert_eq!(get(&admin, "me/keys").await, keys);
+    assert_eq!(get(&admin, "admin/users/1/keys").await, keys);
+
+    let before = Timestamp::now();
+    let created = post(&admin, "admin/users/2/invites", &json!({"is_admin": false})).await;
+    let invite = Invite::decode(created["invite"].as_str().expect("an invite")).expect("valid");
+    assert_eq!((invite.username.as_str(), invite.is_admin), ("bob", false));
+    let expires = created["expires_at"].as_i64().expect("a time");
+    let valid_for = SignedDuration::from_hours(72);
+    assert!(expires >= (before + valid_for).as_millisecond());
+    assert!(expires <= (Timestamp::now() + valid_for).as_millisecond());
+    let shape = fixture("invite_created");
+    let names = |value: &Value| {
+        let fields = value.as_object().expect("an object");
+        fields.keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(names(&created), names(&shape));
+    // Only the answer that created it has the invite.
+    let invite_text = created["invite"].as_str().expect("an invite");
+    for path in ["admin/users", "admin/audit", "admin/access-review"] {
+        let answer = get(&admin, path).await.to_string();
+        assert!(!answer.contains(invite_text), "{path}: {answer}");
+        assert!(!answer.contains("code"), "{path}: {answer}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn accounts_are_managed_and_their_rules_hold() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let team = post(
+        &admin,
+        "admin/groups",
+        &json!({"name": " team ", "user_ids": [1]}),
+    )
+    .await;
+    assert_eq!(team, json!({"id": 1, "name": "team", "user_ids": [1]}));
+    let new = json!({"username": "bob", "display_name": " Bob ", "group_ids": [1]});
+    let bob = post(&admin, "admin/users", &new).await;
+    assert_eq!(
+        (&bob["id"], &bob["display_name"], &bob["group_ids"]),
+        (&json!(2), &json!("Bob"), &json!([1]))
+    );
+
+    let (status, answer) = call(
+        &admin,
+        Method::POST,
+        "admin/users",
+        Some(r#"{"username":"=cmd","display_name":"","group_ids":[]}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("a-z, 0-9"), "{message}");
+    let long = "x".repeat(101);
+    for name in [long.as_str(), "a\u{202e}b", "a\nb"] {
+        let body = json!({"username": "eve", "display_name": name, "group_ids": []}).to_string();
+        let answer = refused(&admin, Method::POST, "admin/users", &body).await;
+        assert_eq!(answer, (400, "invalid_request".to_owned()), "{name:?}");
+        let body = json!({"display_name": name, "enabled": true, "group_ids": []}).to_string();
+        let answer = refused(&admin, Method::PUT, "admin/users/2", &body).await;
+        assert_eq!(answer.0, 400, "{name:?}");
+    }
+
+    let other = json!({"name": "other", "user_ids": []});
+    post(&admin, "admin/groups", &other).await;
+    let taken = refused(&admin, Method::POST, "admin/groups", &other.to_string()).await;
+    assert_eq!(taken, (409, "name_taken".to_owned()));
+    let renamed = put(
+        &admin,
+        "admin/groups/2",
+        &json!({"name": "rest", "user_ids": [2]}),
+    )
+    .await;
+    assert_eq!(renamed["user_ids"], json!([2]));
+    delete(&admin, "admin/groups/2").await;
+
+    let public = |key: &PrivateKey| key.public_key().to_openssh().expect("encodes");
+    let weak = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("supported");
+    for (public_key, code) in [
+        (public(&weak), "unsupported_key_type"),
+        ("ssh-rsa AAAA".to_owned(), "invalid_request"),
+        ("not a key".to_owned(), "invalid_request"),
+    ] {
+        let body = json!({"name": "x", "is_admin": false, "public_key": public_key}).to_string();
+        let answer = refused(&admin, Method::POST, "admin/users/2/keys", &body).await;
+        assert_eq!(answer, (400, code.to_owned()), "{public_key}");
+    }
+    let key = new_key();
+    let pasted = json!({"name": "desk", "is_admin": false, "public_key": public(&key)});
+    let added = post(&admin, "admin/users/2/keys", &pasted).await;
+    let fingerprint = crypto::fingerprint(key.public_key()).to_string();
+    assert_eq!(
+        (&added["name"], &added["fingerprint"]),
+        (&json!("desk"), &json!(fingerprint))
+    );
+    let desk = server.client("bob", key);
+    desk.connected().await;
+    let path = format!("admin/users/2/keys/{}", added["id"]);
+    // A key of someone else is not found under this user.
+    let elsewhere = format!("admin/users/1/keys/{}", added["id"]);
+    let change = r#"{"name":"desk","is_admin":true}"#;
+    for method in [Method::PUT, Method::DELETE] {
+        let answer = refused(&admin, method.clone(), &elsewhere, change).await;
+        assert_eq!(answer, (404, "not_found".to_owned()), "{method}");
+    }
+    let answer = refused(&admin, Method::DELETE, "admin/users/nobody", "").await;
+    assert_eq!(answer, (404, "not_found".to_owned()));
+    // A new name alone keeps the connection, admin rights do not.
+    put(&admin, &path, &json!({"name": "tower", "is_admin": false})).await;
+    put(&admin, &path, &json!({"name": "tower", "is_admin": true})).await;
+    let closed = server.audited(Kind::ConnectionClosed, 1).await;
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].username.as_deref(), Some("bob"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_last_admin_key_stays() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "admin/users/1",
+            r#"{"display_name":"","enabled":false,"group_ids":[]}"#,
+        ),
+        (Method::DELETE, "admin/users/1", ""),
+        (
+            Method::PUT,
+            "admin/users/1/keys/1",
+            r#"{"name":"laptop","is_admin":false}"#,
+        ),
+        (Method::DELETE, "admin/users/1/keys/1", ""),
+    ] {
+        let answer = refused(&admin, method.clone(), path, body).await;
+        assert_eq!(
+            answer,
+            (409, "last_admin_key".to_owned()),
+            "{method} {path}"
+        );
+    }
+    assert_eq!(get(&admin, "me").await["is_admin_key"], true);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn disabling_and_deleting_cut_the_tunnel_at_once() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let names = ["disabled", "deleted", "keyless"];
+    let _clients = join_all(names.map(|name| server.connect(name, false))).await;
+    let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+    for (n, name) in (1..).zip(names) {
+        let id = server.user(name).await;
+        let path = format!("admin/users/{id}");
+        match name {
+            "disabled" => drop(put(&admin, &path, &disable).await),
+            "deleted" => delete(&admin, &path).await,
+            _ => {
+                let key = get(&admin, &format!("{path}/keys")).await[0]["id"].clone();
+                delete(&admin, &format!("{path}/keys/{key}")).await;
+            }
+        }
+        let closed = server.audited(Kind::ConnectionClosed, n).await;
+        assert_eq!(closed.len(), n, "{name}");
+        assert_eq!(closed[n - 1].username.as_deref(), Some(name));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_takes_effect_when_its_sender_leaves_at_once() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let _bob = server.connect("bob", false).await;
+    let _carol = server.connect("carol", false).await;
+    let boss = server.connect("boss", true).await;
+    let ids = [
+        server.user("bob").await,
+        server.user("carol").await,
+        server.user("boss").await,
+    ];
+    let [bob, carol, own] = ids;
+    let key = async |user: i64| {
+        let path = format!("admin/users/{user}/keys");
+        let keys = get(&admin, &path).await;
+        format!("{path}/{}", keys[0]["id"])
+    };
+    let disable = json!({"display_name": "", "enabled": false, "group_ids": []}).to_string();
+    for (n, sender, method, path, body, is_done) in [
+        (
+            1,
+            &admin,
+            "PUT",
+            format!("admin/users/{bob}"),
+            disable.as_str(),
+            "SELECT NOT enabled FROM user WHERE username = 'bob'",
+        ),
+        (
+            2,
+            &admin,
+            "DELETE",
+            key(carol).await,
+            "",
+            "SELECT count(*) = 0 FROM user_key JOIN user ON user.id = user_id \
+             WHERE username = 'carol'",
+        ),
+        (
+            3,
+            &boss,
+            "PUT",
+            key(own).await,
+            r#"{"name":"laptop","is_admin":false}"#,
+            "SELECT NOT is_admin FROM user_key JOIN user ON user.id = user_id \
+             WHERE username = 'boss'",
+        ),
+    ] {
+        change_and_leave(&server, sender, (method, &path, body), is_done).await;
+        let closed = server.audited(Kind::ConnectionClosed, n).await;
+        assert_eq!(closed.len(), n, "{method} {path}");
+        assert_eq!(closed[n - 1].user_id, Some(ids[n - 1]), "{method} {path}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_has_left() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("log");
+    let file = tokio::fs::File::create(&path).await.expect("a new file");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(file.into_std().await)
+        .finish();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    // As if the block was damaged.
+    sql(
+        &server,
+        "INSERT INTO policy VALUES ('00000000-0000-0000-0000-000000000001', 'p', 'UTC', 1, 0, 1);
+         INSERT INTO policy_block (id, policy_id, kind, user_id, settings, x, y)
+         VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001',
+                 'user', 1, '{', 0, 0)",
+    )
+    .await;
+    let change = ("POST", "admin/providers", r#"{"name":"p"}"#);
+    let is_done = "SELECT EXISTS (SELECT 1 FROM provider)";
+    change_and_leave(&server, &admin, change, is_done).await;
+    until("a line in the log", async || {
+        let log = tokio::fs::read_to_string(&path).await.expect("readable");
+        log.contains("a change is stored but not in force")
+            .then_some(())
+    })
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn admins_who_end_their_own_connection_get_the_answer_first() {
+    let server = Server::start().await;
+    let _root = server.connect("root", true).await;
+    for name in ["demoted", "keyless", "disabled", "deleted"] {
+        let key = new_key();
+        let key_id = server.add_key(name, &key, true).await;
+        let own = server.client(name, Arc::clone(&key));
+        let other = server.client(name, key);
+        own.connected().await;
+        other.connected().await;
+        let user = format!("admin/users/{}", server.user(name).await);
+        let key = format!("{user}/keys/{key_id}");
+        // Each of these fails without a complete answer.
+        match name {
+            "demoted" => {
+                let change = json!({"name": "laptop", "is_admin": false});
+                assert_eq!(put(&own, &key, &change).await["is_admin"], false);
+            }
+            "keyless" => delete(&own, &key).await,
+            "disabled" => {
+                let change = json!({"display_name": "", "enabled": false, "group_ids": []});
+                assert_eq!(put(&own, &user, &change).await["enabled"], false);
+            }
+            _ => delete(&own, &user).await,
+        }
+        // Both tunnels of this user. A demoted key logs in again, so only the first two count.
+        let conns = async |kind| {
+            let entries = server.audit(kind).await.into_iter();
+            let own = entries.filter(|entry| entry.username.as_deref() == Some(name));
+            let mut ids: Vec<_> = own.take(2).map(|entry| entry.conn_id).collect();
+            ids.sort_unstable();
+            (ids.len() == 2).then_some(ids)
+        };
+        let closed = until(name, async || conns(Kind::ConnectionClosed).await);
+        assert_eq!(
+            Some(closed.await),
+            conns(Kind::LoginAccepted).await,
+            "{name}"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_admin_who_lost_the_rights_changes_nothing_before_the_connection_ends() {
+    let server = Server::start().await;
+    // As if the change that takes the rights away was just committed.
+    for (n, name, revoke) in [
+        (
+            1,
+            "demoted",
+            "UPDATE user_key SET is_admin = 0 \
+             WHERE user_id = (SELECT id FROM user WHERE username = 'demoted')",
+        ),
+        (
+            2,
+            "keyless",
+            "DELETE FROM user_key \
+             WHERE user_id = (SELECT id FROM user WHERE username = 'keyless')",
+        ),
+        (
+            3,
+            "disabled",
+            "UPDATE user SET enabled = 0 WHERE username = 'disabled'",
+        ),
+    ] {
+        let admin = server.connect(name, true).await;
+        let path = format!("admin/users/{}/keys", server.user(name).await);
+        sql(&server, revoke).await;
+        let public_key = new_key().public_key().to_openssh().expect("encodes");
+        let backdoor = json!({"name": "backdoor", "is_admin": true, "public_key": public_key});
+        let answer = refused(&admin, Method::POST, &path, &backdoor.to_string()).await;
+        assert_eq!(answer, (403, "admin_key_required".to_owned()), "{name}");
+        let is_added = "SELECT EXISTS (SELECT 1 FROM user_key WHERE name = 'backdoor')";
+        let is_added = server
+            .write(move |t| Ok(t.query_row(is_added, [], |row| row.get::<_, bool>(0))?))
+            .await;
+        assert!(!is_added, "{name}");
+        let denied = server.audited(Kind::AdminDenied, n).await;
+        assert_eq!(denied.len(), n, "{name}");
+        assert_eq!(denied[n - 1].username.as_deref(), Some(name));
+        let expected = json!({"method": "POST", "path": format!("/gatekeeper/api/{path}")});
+        assert_eq!(detail(&denied[n - 1]), expected, "{name}");
+    }
+
+    // The attempt is recorded although its connection ends before it is refused.
+    let admin = server.connect("gone", true).await;
+    sql(&server, "UPDATE user_key SET is_admin = 0").await;
+    let change = ("POST", "admin/groups", r#"{"name":"x","user_ids":[]}"#);
+    let is_denied = "SELECT EXISTS (SELECT 1 FROM audit_event \
+                     WHERE kind = 'admin.denied' AND username = 'gone')";
+    change_and_leave(&server, &admin, change, is_denied).await;
+    server.stop().await;
+}
+
+/// On a runtime with so few threads for the database that a test can occupy them all.
+#[test]
+fn reports_cannot_keep_a_disabled_user_connected() {
+    const THREADS: usize = 2;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(THREADS)
+        .enable_all()
+        .build();
+    runtime.expect("a runtime").block_on(async {
+        let server = Server::start().await;
+        let admin = server.connect("alice", true).await;
+        let bob = server.connect("bob", false).await;
+        let path = format!("admin/users/{}", server.user("bob").await);
+        let reports = &server.state().reports;
+        let most = reports.available_permits();
+        let threads = busy(THREADS).await;
+
+        // A report whose client has left still waits for a thread, so it still counts.
+        until("as many reports as allowed", async || {
+            let report = "me/usage?from=0&to=1&bucket=day";
+            let answer = send_and_leave(&bob, "GET", report, "").await;
+            assert_eq!(answer, "");
+            (reports.available_permits() == 0).then_some(())
+        })
+        .await;
+
+        let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+        let cut = async {
+            bob.reached("cut off", |state| *state != TunnelState::Connected)
+                .await;
+            // Only now can the policies be read again, so the cut did not wait for them.
+            drop(threads);
+        };
+        let (saved, ()) = tokio::join!(put(&admin, &path, &disable), cut);
+        assert_eq!(saved["enabled"], false);
+        until("the end of the reports", async || {
+            (reports.available_permits() == most).then_some(())
+        })
+        .await;
+        let report = get(&admin, "me/usage?from=0&to=1&bucket=day").await;
+        assert_eq!(report, json!([]));
+        server.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    seed_catalog(&server).await;
+    let state = server.state();
+
+    // As many requests as `providers.json` shows running and waiting.
+    let mut leases: Vec<Lease> = Vec::new();
+    let live = state.live.load_full();
+    let want = |name: &str, api| gatekeeper::proxy::balance::Want {
+        user: 1,
+        model: live.catalog.by_name(name).expect("published"),
+        api,
+        session: None,
+        forced: None,
+        tried: &[],
+        arrived: Instant::now(),
+    };
+    for (model, api, running) in [
+        ("gpt-5", gatekeeper::catalog::Api::Chat, 3),
+        ("claude-sonnet-4-5", gatekeeper::catalog::Api::Messages, 1),
+        ("qwen3-coder", gatekeeper::catalog::Api::Chat, 8),
+    ] {
+        for _ in 0..running {
+            let pick = state.balancer.try_pick(&want(model, api), true);
+            leases.push(pick.expect("a free slot").lease);
+        }
+    }
+    let _waiting: Vec<_> = (0..3)
+        .map(|_| {
+            let state = Arc::clone(state);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let live = state.live.load_full();
+                let want = gatekeeper::proxy::balance::Want {
+                    user: 1,
+                    model: live.catalog.by_name("qwen3-coder").expect("published"),
+                    api: gatekeeper::catalog::Api::Chat,
+                    session: None,
+                    forced: None,
+                    tried: &[],
+                    arrived: Instant::now(),
+                };
+                let deadline = Instant::now() + Duration::from_mins(5);
+                state
+                    .balancer
+                    .acquire(&want, Qos::Normal, deadline)
+                    .await
+                    .is_ok()
+            }))
+        })
+        .collect();
+    until("a queue", async || {
+        (state.balancer.waiting(3) == 3).then_some(())
+    })
+    .await;
+    for _ in 0..3 {
+        state.balancer.report(4, false, Instant::now());
+    }
+
+    let providers = fixture("providers");
+    assert_eq!(get(&admin, "admin/providers").await, providers);
+    let models = fixture("models");
+    assert_eq!(get(&admin, "admin/models").await, models);
+    let prices = fixture("prices");
+    assert_eq!(get(&admin, "admin/prices").await, prices);
+    drop(leases);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn providers_endpoints_and_models_are_managed_without_showing_a_key() {
+    const KEY: &str = "sk-never-shown";
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let upstream = Upstream::start().await;
+    let provider = post(&admin, "admin/providers", &json!({"name": "p"})).await;
+    assert_eq!(
+        provider,
+        json!({"id": 1, "name": "p", "waiting": 0, "endpoints": []})
+    );
+    let renamed = put(&admin, "admin/providers/1", &json!({"name": "pool"})).await;
+    assert_eq!(renamed["name"], "pool");
+
+    let base_url = format!("http://{}/v1", upstream.address);
+    let mut endpoint = json!({
+        "name": "gpu", "kind": "vllm", "base_url": base_url, "auth_style": "bearer",
+        "apis": ["chat"], "priority": 0, "weight": 1, "max_running": null, "enabled": true,
+    });
+    let mut new = endpoint.clone();
+    new["provider_id"] = 1.into();
+    new["api_key"] = KEY.into();
+    let mut shown = vec![post(&admin, "admin/endpoints", &new).await];
+    assert_eq!(shown[0]["has_api_key"], true);
+    let with_password = base_url.replace("//", "//user:secret@");
+    for (name, value) in [
+        ("base_url", json!(with_password)),
+        ("weight", json!(0)),
+        ("kind", json!("other")),
+    ] {
+        let mut wrong = endpoint.clone();
+        wrong[name] = value;
+        let answer = refused(&admin, Method::PUT, "admin/endpoints/1", &wrong.to_string()).await;
+        assert_eq!(answer, (400, "invalid_request".to_owned()), "{name}");
+    }
+    let mut unlimited = endpoint.clone();
+    unlimited
+        .as_object_mut()
+        .expect("fields")
+        .remove("max_running");
+    let answer = refused(
+        &admin,
+        Method::PUT,
+        "admin/endpoints/1",
+        &unlimited.to_string(),
+    )
+    .await;
+    assert_eq!(answer.0, 400, "a missing limit must not mean none");
+    let broken = format!(r#"{{"api_key":"{KEY}","#);
+    let (status, answer) = call(&admin, Method::PUT, "admin/endpoints/1", Some(&broken)).await;
+    assert_eq!(status, 400);
+    shown.push(answer);
+    let huge = format!(r#"{{"name":"{}"}}"#, "x".repeat(3 << 20));
+    let answer = refused(&admin, Method::POST, "admin/providers", &huge).await;
+    assert_eq!(answer, (413, "request_too_large".to_owned()));
+
+    // Left out, the key stays.
+    shown.push(put(&admin, "admin/endpoints/1", &endpoint).await);
+    assert_eq!(shown.last().expect("one")["has_api_key"], true);
+
+    shown.push(test_and_discover(&admin, &upstream, KEY).await);
+    publish_and_rename_a_model(&admin).await;
+
+    // `null` clears the key.
+    endpoint["api_key"] = Value::Null;
+    endpoint["auth_style"] = "none".into();
+    shown.push(put(&admin, "admin/endpoints/1", &endpoint).await);
+    assert_eq!(shown.last().expect("one")["has_api_key"], false);
+    shown.push(get(&admin, "admin/providers").await);
+    shown.push(get(&admin, "admin/audit.jsonl?kind=admin.changed").await);
+    shown.push(get(&admin, "admin/audit?limit=3").await);
+    for answer in &shown {
+        let answer = answer.to_string();
+        assert!(!answer.contains(KEY), "{answer}");
+        assert!(!answer.contains("upstream text"), "{answer}");
+    }
+
+    delete(&admin, "admin/models/1").await;
+    delete(&admin, "admin/endpoints/1").await;
+    delete(&admin, "admin/providers/1").await;
+    assert_eq!(get(&admin, "admin/providers").await, json!([]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_price_table_is_stored_whole_or_not_at_all() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    seed_catalog(&server).await;
+    let row = |model: i64, endpoint: i64, price: Value| {
+        json!({"model_id": model, "endpoint_id": endpoint, "price_in": price,
+               "price_cache_read": null, "price_cache_write": null, "price_out": 2})
+    };
+    let good = row(1, 1, json!(7));
+    let before = get(&admin, "admin/prices").await;
+    let mut missing = row(2, 2, json!(1));
+    missing.as_object_mut().expect("fields").remove("price_out");
+    for (case, bad, code, named) in [
+        ("fraction", row(2, 2, json!(1.5)), "invalid_price", (2, 2)),
+        ("negative", row(2, 2, json!(-1)), "invalid_price", (2, 2)),
+        (
+            "too large",
+            row(2, 2, json!(u64::MAX)),
+            "invalid_price",
+            (2, 2),
+        ),
+        ("unknown pair", row(2, 1, json!(1)), "invalid_price", (2, 1)),
+        ("repeated", row(1, 1, json!(7)), "invalid_price", (1, 1)),
+        ("text", row(2, 2, json!("1")), "invalid_request", (0, 0)),
+        ("missing key", missing, "invalid_request", (0, 0)),
+    ] {
+        let body = json!([good, bad]).to_string();
+        let (status, answer) = call(&admin, Method::PUT, "admin/prices", Some(&body)).await;
+        let error = &answer["error"];
+        assert_eq!((status, &error["code"]), (400, &json!(code)), "{case}");
+        if named != (0, 0) {
+            assert_eq!(
+                (error["model_id"].as_i64(), error["endpoint_id"].as_i64()),
+                (Some(named.0), Some(named.1)),
+                "{case}"
+            );
+        }
+        assert_eq!(get(&admin, "admin/prices").await, before, "{case}");
+    }
+    let saved = put(&admin, "admin/prices", &json!([good])).await;
+    assert_eq!(
+        (&saved[0]["price_in"], &saved[0]["price_cache_read"]),
+        (&json!(7), &Value::Null)
+    );
+    // In force without a restart.
+    let live = server.state().live.load_full();
+    let model = live.catalog.by_name("gpt-5").expect("published");
+    assert_eq!(model.routes[0].prices.input, Some(7));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn policies_access_and_the_review_look_like_the_fixtures() {
+    let server = Server::start().await;
+    server.add_key("alice", &new_key(), false).await;
+    let admin = server.connect("alice", true).await;
+    server.audited(Kind::LoginAccepted, 1).await;
+    seed_accounts(&server).await;
+    seed_catalog(&server).await;
+    let state = server.state();
+
+    assert_eq!(get(&admin, "me/models").await, json!([]));
+    let policies = create_policies(&admin).await;
+    assert_eq!(get(&admin, "admin/policies").await, policies);
+
+    // The review, with all of its times moved to the present.
+    let review = fixture("access_review");
+    let generated = review["generated_at"].as_i64().expect("a time");
+    let shift = api::now() - generated;
+    for _ in 0..2 {
+        server.add_key("bob", &new_key(), false).await;
+    }
+    for (id, user) in [(1, &review["users"][0]), (2, &review["users"][1])] {
+        set_keys(&server, id, &user["keys"], shift).await;
+    }
+    sql(&server, "DELETE FROM audit_event").await;
+    let login = |id: i64, user: i64, at: i64| {
+        json!({"id": id, "ts": at + shift, "severity": "info", "kind": "login.accepted",
+               "user_id": user, "detail": "{}", "count": 1, "hash": ""})
+    };
+    let logins = json!([
+        login(1, 1, 1_798_494_480_000),
+        login(2, 2, 1_798_486_000_000)
+    ]);
+    insert(&server, "audit_event", logins).await;
+    let before = api::now();
+    let mut answer = get(&admin, "admin/access-review").await;
+    let at = answer["generated_at"].as_i64().expect("a time");
+    assert!((before..=api::now()).contains(&at), "{at}");
+    answer["generated_at"] = (generated + shift).into();
+    let times = ["generated_at", "created_at", "last_used_at", "last_login"];
+    assert_eq!(shifted(answer, &times, -shift), review);
+
+    // It says who may use what `/v1/models` would list.
+    let live = state.live.load_full();
+    let published: Vec<_> = live.catalog.models().collect();
+    for user in review["users"].as_array().expect("users") {
+        let id = user["user_id"].as_i64().expect("an id");
+        let mut listed: Vec<&str> = user["models"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .map(|model| model["public_name"].as_str().expect("a name"))
+            .collect();
+        listed.dedup();
+        let allowed: Vec<&str> = live
+            .policy
+            .models(id)
+            .map(|id| {
+                let model = published.iter().find(|model| model.id == id);
+                &*model.expect("published").public_name
+            })
+            .collect();
+        assert_eq!(listed, allowed, "user {id}");
+    }
+
+    // The log may know of a later login than the keys, and may have forgotten an earlier one.
+    insert(
+        &server,
+        "audit_event",
+        json!([login(3, 2, 1_798_490_000_000)]),
+    )
+    .await;
+    sql(&server, "DELETE FROM audit_event WHERE id < 3").await;
+    let later = get(&admin, "admin/access-review").await;
+    assert_eq!(
+        later["users"][0]["last_login"],
+        json!(1_798_494_480_000 + shift)
+    );
+    assert_eq!(
+        later["users"][1]["last_login"],
+        json!(1_798_490_000_000 + shift)
+    );
+    assert_eq!(later["users"][2]["last_login"], Value::Null);
+
+    check_my_models(&server, &admin, &policies[1]).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_policy_is_saved_over_the_version_that_was_edited() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    seed_catalog(&server).await;
+    let bob = server.user("bob").await;
+    let block = |id: u8, target: Value| {
+        let mut block = json!({
+            "id": format!("00000000-0000-0000-0000-{id:012}"),
+            "settings": {"rpm": null, "concurrency": null, "windows": null, "qos": null,
+                         "all_models": false, "counting": "per_member"},
+            "x": 0.5, "y": 0.5,
+        });
+        let fields = block.as_object_mut().expect("fields");
+        fields.extend(target.as_object().expect("a target").clone());
+        block
+    };
+    let link = |from: u8, to: u8| {
+        json!({"from": format!("00000000-0000-0000-0000-{from:012}"),
+               "to": format!("00000000-0000-0000-0000-{to:012}")})
+    };
+    let new = json!({
+        "name": "own", "timezone": "UTC", "enabled": true, "sort": 0,
+        "blocks": [
+            block(1, json!({"kind": "user", "user_id": 1})),
+            block(2, json!({"kind": "provider", "provider_id": 1})),
+            block(3, json!({"kind": "model", "model_id": 1})),
+            block(4, json!({"kind": "user", "user_id": bob})),
+        ],
+        "edges": [link(1, 2), link(2, 3)],
+    });
+    let created = post(&admin, "admin/policies", &new).await;
+    // In force for the next request.
+    assert_eq!(get(&admin, "me/models").await[0]["public_name"], "gpt-5");
+    let changes = server.audit(Kind::AdminChanged).await;
+    let change = changes.last().expect("an entry");
+    assert_eq!(
+        (change.username.as_deref(), change.target.as_deref()),
+        (Some("alice"), Some("own"))
+    );
+    assert_eq!(detail(change)["object"], "policy");
+
+    let path = format!("admin/policies/{}", created["id"].as_str().expect("an id"));
+    let mut off = created.clone();
+    off["enabled"] = false.into();
+    let saved = put(&admin, &path, &off).await;
+    assert_eq!(saved["version"], 2);
+    assert_eq!(get(&admin, "me/models").await, json!([]));
+    let stale = refused(&admin, Method::PUT, &path, &created.to_string()).await;
+    assert_eq!(stale, (409, "policy_changed".to_owned()));
+    // Deleting a user that the policy names changes it too.
+    delete(&admin, &format!("admin/users/{bob}")).await;
+    let stale = refused(&admin, Method::PUT, &path, &saved.to_string()).await;
+    assert_eq!(stale, (409, "policy_changed".to_owned()));
+
+    // `error.json`: the model twice under one provider block.
+    let mut twice = new.clone();
+    twice["name"] = "twice".into();
+    twice["blocks"] = json!([
+        block(12, json!({"kind": "provider", "provider_id": 1})),
+        block(13, json!({"kind": "model", "model_id": 1})),
+        block(14, json!({"kind": "model", "model_id": 1})),
+    ]);
+    twice["edges"] = json!([link(12, 13), link(12, 14)]);
+    let (status, mut answer) = call(
+        &admin,
+        Method::POST,
+        "admin/policies",
+        Some(&twice.to_string()),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let mut expected = fixture("error");
+    expected["error"]["block_id"] = "00000000-0000-0000-0000-000000000014".into();
+    expected["error"]["message"] = answer["error"]["message"].take();
+    answer["error"]["message"] = expected["error"]["message"].clone();
+    assert_eq!(answer, expected);
+    delete(&admin, &path).await;
+    assert_eq!(get(&admin, "admin/policies").await, json!([]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_review_as_csv_starts_no_formula() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    // The login has set the last use of the key by then.
+    server.audited(Kind::LoginAccepted, 1).await;
+    seed_catalog(&server).await;
+    create_group_grant(&admin).await;
+    // No route lets such a username in; a cell must be safe whatever is stored.
+    sql(
+        &server,
+        "UPDATE user SET username = '=cmd()', display_name = '+1,\"x\"' WHERE id = 1;
+         UPDATE grp SET name = '@team';
+         UPDATE user_key SET created_at = 1796120000000, last_used_at = 1796206400000;
+         INSERT INTO user (id, username, display_name, enabled, created_at)
+         VALUES (2, 'zoe', '', 0, 0)",
+    )
+    .await;
+    let response = admin
+        .request(Method::GET, "/gatekeeper/api/admin/access-review.csv")
+        .send()
+        .await
+        .expect("an answer");
+    let header = |name: &str| response.headers()[name].to_str().expect("text").to_owned();
+    assert_eq!(header("content-type"), "text/csv; charset=utf-8");
+    assert!(header("content-disposition").contains("access-review.csv"));
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    assert_eq!(header("cache-control"), "no-store");
+    let csv = response.text().await.expect("text");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 4, "a header, a key, a model and zoe: {csv}");
+    assert!(lines[0].starts_with("username,display_name,enabled,groups,"));
+    for line in &lines[1..3] {
+        assert!(
+            line.starts_with(r#"'=cmd(),"'+1,""x""",yes,'@team,"#),
+            "{line}"
+        );
+        assert_eq!(line.matches(',').count() - 1, 19, "{line}");
+    }
+    assert!(lines[1].contains(",key,laptop,SHA512:"), "{}", lines[1]);
+    assert!(
+        lines[1].contains(",yes,2026-12-01T10:13:20Z,2026-12-02T10:13:20Z,"),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(14)));
+    assert!(
+        lines[2].ends_with(
+            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,always,normal"
+        ),
+        "{}",
+        lines[2]
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn usage_reports_look_like_the_fixtures_and_add_up() {
+    // Its days start nine hours before those of UTC, the whole year.
+    let server = Server::start_with(Timing::default(), |config| {
+        "Asia/Tokyo".clone_into(&mut config.timezone);
+    })
+    .await;
+    let admin = server.connect("alice", true).await;
+    let bob = server.connect("bob", false).await;
+    let own = fixture("my_usage");
+    for bucket in own.as_array().expect("buckets") {
+        let at = bucket["ts"].as_i64().expect("a time");
+        insert(&server, "usage", requests(1, at, bucket)).await;
+        insert(&server, "usage", requests(2, at, bucket)).await;
+    }
+    let from = own[0]["ts"].as_i64().expect("a time");
+    let mut counted_tokens = request(1, from, 1);
+    counted_tokens["api"] = "count_tokens".into();
+    insert(&server, "usage", json!([counted_tokens])).await;
+    let hours = format!("from={from}&to={}&bucket=hour", from + 2 * 3_600_000);
+    assert_eq!(get(&admin, &format!("me/usage?{hours}")).await, own);
+    assert_eq!(get(&bob, &format!("me/usage?{hours}")).await, own);
+
+    // Every grouping adds up to the rows in the range, and only those.
+    let range = format!("from={}&to={}&bucket=day", from + 1, from + 3_600_000);
+    for group in [
+        "",
+        "&group_by=user",
+        "&group_by=model",
+        "&group_by=provider",
+    ] {
+        let buckets = get(&admin, &format!("admin/usage?{range}{group}")).await;
+        let buckets = buckets.as_array().expect("buckets");
+        let sum = |field: &str| {
+            let values = buckets.iter().map(|b| b[field].as_i64().expect("a number"));
+            values.sum::<i64>()
+        };
+        let first = &own[0];
+        // The first request of each user, at exactly `from`, is left out and held all the tokens.
+        assert_eq!(
+            (sum("requests"), sum("tok_in")),
+            (2 * (first["requests"].as_i64().expect("a count") - 1), 0),
+            "{group}"
+        );
+        let keys: Vec<&Value> = buckets.iter().map(|b| &b["key"]).collect();
+        let expected: &[Value] = match group {
+            "" => &[Value::Null],
+            "&group_by=user" => &[json!("alice"), json!("bob")],
+            "&group_by=model" => &[json!("model-0"), json!("model-1")],
+            _ => &[json!("p")],
+        };
+        assert_eq!(keys, expected.iter().collect::<Vec<_>>(), "{group}");
+    }
+
+    sql(&server, "DELETE FROM usage").await;
+    let grouped = shifted(fixture("admin_usage"), &["ts"], -9 * 3_600_000);
+    let day = grouped[0]["ts"].as_i64().expect("a time");
+    for (user, bucket) in (1..).zip(grouped.as_array().expect("buckets")) {
+        insert(&server, "usage", requests(user, day + 5, bucket)).await;
+    }
+    let days = format!(
+        "admin/usage?from={day}&to={}&bucket=day&group_by=user",
+        day + 86_400_000
+    );
+    assert_eq!(get(&admin, &days).await, grouped);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn hostile_queries_are_refused() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    for path in [
+        "me/usage",
+        "me/usage?from=0&to=1",
+        "me/usage?from=0&to=1&bucket=week",
+        "me/usage?from=a&to=1&bucket=hour",
+        "me/usage?from=1&to=1&bucket=hour",
+        "me/usage?from=0&to=99999999999999&bucket=hour",
+        "admin/usage?from=0&to=9223372036854775807&bucket=day",
+        "admin/usage?from=0&to=1&bucket=day&group_by=key",
+        "admin/audit?limit=-1",
+        "admin/audit?before=x",
+        "admin/audit?from=x",
+        "admin/audit.jsonl?user_id=x",
+        "admin/settings?audit_retention_days=30",
+        "admin/settings?audit_retention_days=29&usage_retention_days=30",
+        "admin/settings?audit_retention_days=30&usage_retention_days=3651",
+        "admin/settings?audit_retention_days=1.5&usage_retention_days=30",
+    ] {
+        let answer = refused(&admin, Method::GET, path, "").await;
+        assert_eq!(answer, (400, "invalid_request".to_owned()), "{path}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_audit_log_is_read_in_pages_and_as_a_download() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    server.audited(Kind::LoginAccepted, 1).await;
+    let page = fixture("audit_page");
+    let events = page["events"].as_array().expect("events");
+    let rows: Vec<Value> = events
+        .iter()
+        .rev()
+        .map(|event| {
+            let mut row = event.clone();
+            row["detail"] = to_json(&row["detail"]).expect("JSON").into();
+            row
+        })
+        .collect();
+    sql(&server, "DELETE FROM audit_event").await;
+    insert(&server, "audit_event", rows.into()).await;
+    assert_eq!(get(&admin, "admin/audit").await, page);
+
+    let ts = |event: &Value| event["ts"].as_i64().expect("a time");
+    let (from, to) = (ts(&events[20]), ts(&events[3]));
+    let filters: [(String, Matches); 6] = [
+        (String::new(), Box::new(|_| true)),
+        (
+            "kind=admin.changed".to_owned(),
+            Box::new(|e| e["kind"] == "admin.changed"),
+        ),
+        (
+            "severity=warning".to_owned(),
+            Box::new(|e| e["severity"] == "warning"),
+        ),
+        ("user_id=2".to_owned(), Box::new(|e| e["user_id"] == 2)),
+        (
+            "ip=203.0.113.77".to_owned(),
+            Box::new(|e| e["ip"] == "203.0.113.77"),
+        ),
+        (
+            format!("from={from}&to={to}"),
+            Box::new(move |e| (from..to).contains(&ts(e))),
+        ),
+    ];
+    for (query, matches) in filters {
+        let expected: Vec<&Value> = events.iter().filter(|event| matches(event)).collect();
+        assert!(!expected.is_empty(), "{query}");
+        let mut paged = Vec::new();
+        let mut before = String::new();
+        // Page by page, until there is no older one.
+        for _ in 0..=events.len() {
+            let answer = get(&admin, &format!("admin/audit?limit=3&{query}{before}")).await;
+            paged.extend(answer["events"].as_array().expect("events").clone());
+            match answer["next_before"].as_i64() {
+                Some(id) => before = format!("&before={id}"),
+                None => break,
+            }
+        }
+        assert_eq!(paged.iter().collect::<Vec<_>>(), expected, "{query}");
+
+        let response = admin
+            .request(
+                Method::GET,
+                &format!("/gatekeeper/api/admin/audit.jsonl?{query}"),
+            )
+            .send()
+            .await
+            .expect("an answer");
+        assert!(
+            response.headers()["content-disposition"]
+                .to_str()
+                .expect("text")
+                .contains("audit.jsonl")
+        );
+        let lines = response.text().await.expect("text");
+        let lines = lines.lines().map(serde_json::from_str);
+        let lines: Vec<Value> = lines.collect::<Result<_, _>>().expect("JSON lines");
+        let oldest_first: Vec<Value> = expected
+            .iter()
+            .rev()
+            .map(|&event| {
+                let mut line = event.clone();
+                line["stream"] = "audit".into();
+                line
+            })
+            .collect();
+        assert_eq!(lines, oldest_first, "{query}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn settings_change_only_what_they_are_sent() {
+    let server = Server::start_with(Timing::default(), |config| {
+        config.public_address = "10.20.0.5:2222".parse().expect("valid");
+    })
+    .await;
+    let admin = server.connect("alice", true).await;
+    // The purge of the start must be over, or it takes the old entries of this test.
+    until("the first purge", async || {
+        let done = server.write(|t| {
+            let query = "SELECT EXISTS (SELECT 1 FROM setting WHERE key = 'last_purge')";
+            Ok(t.query_row(query, [], |row| row.get::<_, bool>(0))?)
+        });
+        done.await.then_some(())
+    })
+    .await;
+    let address = json!({"public_address": "gate.example.com:2222"});
+    put(&admin, "admin/settings", &address).await;
+    let invite = async || {
+        let created = post(&admin, "admin/users/1/invites", &json!({"is_admin": false})).await;
+        let invite = Invite::decode(created["invite"].as_str().expect("text")).expect("valid");
+        (invite.host, invite.port)
+    };
+    assert_eq!(invite().await, ("gate.example.com".to_owned(), 2222));
+
+    let old = api::now() - 400 * 86_400_000;
+    sql(&server, "DELETE FROM audit_event").await;
+    let entries: Vec<Value> = (1..=37)
+        .map(|id| {
+            json!({"id": id, "ts": old, "severity": "info", "kind": "login.accepted",
+                   "detail": "{}", "count": 1, "hash": ""})
+        })
+        .collect();
+    insert(&server, "audit_event", entries.into()).await;
+    insert(
+        &server,
+        "usage",
+        (0..214).map(|n| request(1, old, n)).collect(),
+    )
+    .await;
+    let settings = fixture("settings");
+    assert_eq!(get(&admin, "admin/settings").await, settings);
+
+    let preview = "admin/settings?audit_retention_days=3650&usage_retention_days=30";
+    let mut expected = settings.clone();
+    expected["audit_retention_days"] = 3650.into();
+    expected["usage_retention_days"] = 30.into();
+    expected["audit_next_purge"] = 0.into();
+    assert_eq!(get(&admin, preview).await, expected);
+    for body in [
+        r#"{"audit_retention_days":29}"#,
+        r#"{"usage_retention_days":3651}"#,
+        r#"{"usage_retention_days":null}"#,
+        r#"{"usage_retention_days":30.5}"#,
+        r#"{"public_address":"no port"}"#,
+        r#"{"retention":30}"#,
+    ] {
+        let answer = refused(&admin, Method::PUT, "admin/settings", body).await;
+        assert_eq!(answer, (400, "invalid_request".to_owned()), "{body}");
+    }
+    assert_eq!(get(&admin, "admin/settings").await, settings);
+
+    let shorter = put(
+        &admin,
+        "admin/settings",
+        &json!({"audit_retention_days": 100}),
+    )
+    .await;
+    let mut expected = settings.clone();
+    expected["audit_retention_days"] = 100.into();
+    assert_eq!(shorter, expected, "what was not sent stays");
+    let changes = server.audit(Kind::AdminChanged).await;
+    let change = changes.last().expect("an entry");
+    assert_eq!(change.severity, "warning");
+    assert_eq!(
+        detail(change),
+        json!({"object": "setting", "old": {"audit_retention_days": 365},
+               "new": {"audit_retention_days": 100}})
+    );
+    let cleared = put(&admin, "admin/settings", &json!({"public_address": null})).await;
+    assert_eq!(cleared["public_address"], Value::Null);
+    assert_eq!(cleared["audit_retention_days"], 100);
+    assert_eq!(invite().await, ("10.20.0.5".to_owned(), 2222));
+    server.stop().await;
+}

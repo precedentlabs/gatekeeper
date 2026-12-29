@@ -698,9 +698,9 @@ async fn a_revoked_user_or_key_is_cut_off_for_good() {
         let conns = &server.state().conns;
         if reason == "disabled" {
             disable(&server, user_id).await;
-            conns.close_user(user_id);
+            conns.close_user(user_id, None);
         } else {
-            conns.close_key(delete_key(&server, user_id).await);
+            conns.close_key(delete_key(&server, user_id).await, None);
         }
         let lost = client.reached(reason, |state| *state != TunnelState::Connected);
         within(SECOND, reason, lost).await;
@@ -748,7 +748,7 @@ async fn a_client_that_does_not_hang_up_is_cut_off_too() {
 
     disable(&server, bob).await;
     freeze.cancel();
-    server.state().conns.close_user(bob);
+    server.state().conns.close_user(bob, None);
     let closed = server.audited(Kind::ConnectionClosed, 1);
     // The server's grace takes half of the design's second, and a loaded machine may take the
     // rest. This still tells a wait without end apart, or a grace of several seconds.
@@ -804,7 +804,7 @@ async fn a_request_that_runs_ends_with_its_connection() {
     let requests = || Arc::strong_count(&running) - 1;
     until("the request", async || (requests() == 1).then_some(())).await;
 
-    state.conns.close_user(bob);
+    state.conns.close_user(bob, None);
     let dropped = until("the end of the request", async || {
         (requests() == 0).then_some(())
     });

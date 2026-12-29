@@ -36,7 +36,9 @@ function initialDraft({ provider, target, models, prices }: Omit<ModelDialogProp
     id: model?.id ?? null,
     published: model?.published ?? false,
     public_name: model?.public_name ?? defaultPublicName(upstream, provider.name, models),
-    display_name: model?.display_name ?? upstream,
+    // The server takes up to 100 characters here and 200 as a model name; spread, as it counts
+    // code points.
+    display_name: model?.display_name ?? [...upstream].slice(0, 100).join(""),
     description: model?.description ?? "",
     rows: provider.endpoints.map((endpoint) => {
       const served = model?.endpoints.find((e) => e.endpoint_id === endpoint.id);

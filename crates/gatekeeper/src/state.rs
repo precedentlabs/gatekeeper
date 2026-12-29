@@ -8,6 +8,7 @@ use gk_policy::{Compiled, Counters, Engine, PolicySet};
 use jiff::Timestamp;
 use rusqlite::Connection;
 use russh::keys::ssh_key::Fingerprint;
+use tokio::sync::Semaphore;
 
 use crate::{
     audit::Audit,
@@ -21,6 +22,9 @@ use crate::{
     store::{groups, models, policies, providers},
 };
 
+/// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
+const MAX_REPORTS: usize = 4;
+
 #[expect(clippy::disallowed_types, reason = "held while the database is read")]
 type ReloadLock = tokio::sync::Mutex<()>;
 
@@ -29,6 +33,9 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub audit: Audit,
     pub conns: Arc<Conns>,
+    /// A usage report holds a permit until it has left the blocking pool, which logins and
+    /// [`Self::reload`] need too.
+    pub reports: Arc<Semaphore>,
     pub cipher: Arc<Cipher>,
     /// Of the SSH host key; every invite carries it.
     pub host_fingerprint: Fingerprint,
@@ -63,6 +70,7 @@ impl AppState {
             audit: Audit::new(Arc::clone(&db)),
             db,
             conns: Arc::new(Conns::new(Timestamp::now())),
+            reports: Arc::new(Semaphore::new(MAX_REPORTS)),
             cipher: Arc::new(cipher),
             host_fingerprint,
             counters: Counters::default(),

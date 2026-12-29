@@ -4,11 +4,13 @@ use foldhash::HashSet;
 use gk_policy::Target;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Change, name, name_is_free, policies, users};
 use crate::{audit::Actor, error::ApiError};
 
+#[derive(Serialize)]
 pub struct Group {
     pub id: i64,
     pub name: String,
@@ -17,6 +19,7 @@ pub struct Group {
 }
 
 /// Everything about a group that can change.
+#[derive(Deserialize)]
 pub struct GroupUpdate {
     pub name: String,
     pub user_ids: Vec<i64>,

@@ -1,0 +1,241 @@
+//! `/admin/providers` and `/admin/endpoints`, with the live state of each endpoint.
+
+use std::{num::NonZeroU32, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, post, put},
+};
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+
+use super::{Commit, Cut, Ids, JsonBody};
+use crate::{
+    catalog::{ApiSet, AuthStyle, Kind},
+    discovery,
+    error::ApiError,
+    proxy::balance::Balancer,
+    seal::Cipher,
+    state::AppState,
+    store::providers::{self, ApiKeyUpdate, EndpointUpdate},
+};
+
+#[derive(Serialize)]
+struct Provider {
+    id: i64,
+    name: String,
+    /// Requests that wait because every endpoint they could use is full.
+    waiting: usize,
+    endpoints: Vec<Endpoint>,
+}
+
+#[derive(Serialize)]
+struct Endpoint {
+    #[serde(flatten)]
+    stored: providers::Endpoint,
+    running: u32,
+    health: &'static str,
+}
+
+#[derive(Deserialize)]
+struct ProviderInput {
+    name: String,
+}
+
+/// Holds a secret, so it has no `Debug`.
+#[derive(Deserialize)]
+struct EndpointInput {
+    name: String,
+    kind: Kind,
+    base_url: String,
+    auth_style: AuthStyle,
+    apis: ApiSet,
+    priority: u32,
+    weight: NonZeroU32,
+    #[serde(deserialize_with = "Option::deserialize")] // a plain `Option` may be missing
+    max_running: Option<NonZeroU32>,
+    enabled: bool,
+    #[serde(default)]
+    api_key: KeyChange,
+}
+
+#[derive(Deserialize)]
+struct NewEndpoint {
+    provider_id: i64,
+    #[serde(flatten)]
+    endpoint: EndpointInput,
+}
+
+/// As JSON: absent, `null` or the new key.
+#[derive(Default, Deserialize)]
+#[serde(from = "Option<String>")]
+enum KeyChange {
+    #[default]
+    Keep,
+    Remove,
+    Set(String),
+}
+
+#[derive(Serialize)]
+struct EndpointTest {
+    reachable: bool,
+    status: Option<u16>,
+    duration_ms: u64,
+}
+
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/providers", get(list).post(create))
+        .route("/providers/{id}", put(update).delete(delete))
+        .route("/endpoints", post(create_endpoint))
+        .route(
+            "/endpoints/{id}",
+            put(update_endpoint).delete(delete_endpoint),
+        )
+        .route("/endpoints/{id}/test", post(test))
+        .route("/endpoints/{id}/discover", post(discover))
+}
+
+impl From<Option<String>> for KeyChange {
+    fn from(api_key: Option<String>) -> Self {
+        api_key.map_or(Self::Remove, Self::Set)
+    }
+}
+
+impl EndpointInput {
+    fn update<'a>(&'a self, cipher: &'a Cipher) -> EndpointUpdate<'a> {
+        EndpointUpdate {
+            name: &self.name,
+            kind: self.kind,
+            base_url: &self.base_url,
+            api_key: match &self.api_key {
+                KeyChange::Keep => ApiKeyUpdate::Keep,
+                KeyChange::Remove => ApiKeyUpdate::Remove,
+                KeyChange::Set(api_key) => ApiKeyUpdate::Set { api_key, cipher },
+            },
+            auth_style: self.auth_style,
+            apis: self.apis,
+            priority: self.priority,
+            weight: self.weight,
+            max_running: self.max_running,
+            enabled: self.enabled,
+        }
+    }
+}
+
+impl Provider {
+    fn new(provider: providers::Provider, balancer: &Balancer) -> Self {
+        let endpoints = provider.endpoints.into_iter();
+        Self {
+            id: provider.id,
+            name: provider.name,
+            waiting: balancer.waiting(provider.id),
+            endpoints: endpoints
+                .map(|endpoint| Endpoint::new(endpoint, balancer))
+                .collect(),
+        }
+    }
+}
+
+impl Endpoint {
+    fn new(stored: providers::Endpoint, balancer: &Balancer) -> Self {
+        let load = balancer.load(stored.id);
+        Self {
+            stored,
+            running: load.running,
+            health: if load.healthy { "healthy" } else { "unhealthy" },
+        }
+    }
+}
+
+async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Provider>>, ApiError> {
+    let providers = state.db.read(providers::list).await?.into_iter();
+    let shown = providers.map(|provider| Provider::new(provider, &state.balancer));
+    Ok(Json(shown.collect()))
+}
+
+async fn create(
+    commit: Commit,
+    JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
+) -> Result<Json<Provider>, ApiError> {
+    let state = Arc::clone(&commit.state);
+    let provider = commit.run(move |t, now, actor| {
+        let id = providers::create(t, now, actor, &name)?;
+        providers::get(t, id)
+    });
+    Ok(Json(Provider::new(provider.await?, &state.balancer)))
+}
+
+async fn update(
+    commit: Commit,
+    Ids(id): Ids<i64>,
+    JsonBody(ProviderInput { name }): JsonBody<ProviderInput>,
+) -> Result<Json<Provider>, ApiError> {
+    let state = Arc::clone(&commit.state);
+    let provider = commit.run(move |t, now, actor| {
+        providers::update(t, now, actor, id, &name)?;
+        providers::get(t, id)
+    });
+    Ok(Json(Provider::new(provider.await?, &state.balancer)))
+}
+
+async fn delete(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {
+    commit.delete(id, Cut::Nothing, providers::delete).await
+}
+
+async fn create_endpoint(
+    commit: Commit,
+    JsonBody(new): JsonBody<NewEndpoint>,
+) -> Result<Json<Endpoint>, ApiError> {
+    let state = Arc::clone(&commit.state);
+    let cipher = Arc::clone(&state.cipher);
+    let endpoint = commit.run(move |t, now, actor| {
+        let update = new.endpoint.update(&cipher);
+        let id = providers::create_endpoint(t, now, actor, new.provider_id, &update)?;
+        providers::endpoint(t, id)
+    });
+    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+}
+
+async fn update_endpoint(
+    commit: Commit,
+    Ids(id): Ids<i64>,
+    JsonBody(input): JsonBody<EndpointInput>,
+) -> Result<Json<Endpoint>, ApiError> {
+    let state = Arc::clone(&commit.state);
+    let cipher = Arc::clone(&state.cipher);
+    let endpoint = commit.run(move |t, now, actor| {
+        providers::update_endpoint(t, now, actor, id, &input.update(&cipher))?;
+        providers::endpoint(t, id)
+    });
+    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+}
+
+async fn delete_endpoint(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {
+    commit
+        .delete(id, Cut::Nothing, providers::delete_endpoint)
+        .await
+}
+
+/// Says nothing of what the endpoint answered: it may quote the API key.
+async fn test(
+    State(state): State<Arc<AppState>>,
+    Ids(id): Ids<i64>,
+) -> Result<Json<EndpointTest>, ApiError> {
+    let test = discovery::test(&state, id).await?;
+    Ok(Json(EndpointTest {
+        reachable: test.status.is_some(),
+        status: test.status.map(|status| status.as_u16()),
+        duration_ms: u64::try_from(test.duration.as_millis()).unwrap_or(u64::MAX),
+    }))
+}
+
+async fn discover(
+    State(state): State<Arc<AppState>>,
+    Ids(id): Ids<i64>,
+) -> Result<Json<Endpoint>, ApiError> {
+    discovery::discover(&state, id).await?;
+    let endpoint = state.db.read(move |conn| providers::endpoint(conn, id));
+    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+}

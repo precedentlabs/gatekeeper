@@ -6,6 +6,7 @@ use foldhash::{HashMap, HashSet};
 use gk_policy::Target;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Change, name, name_is_free, policies, prices, providers};
@@ -15,6 +16,7 @@ use crate::{
     error::ApiError,
 };
 
+#[derive(Serialize)]
 pub struct Model {
     pub id: i64,
     pub provider_id: i64,
@@ -27,6 +29,7 @@ pub struct Model {
 }
 
 /// An endpoint that serves a model.
+#[derive(Serialize)]
 pub struct ModelEndpoint {
     pub endpoint_id: i64,
     pub upstream_name: String,
@@ -35,6 +38,7 @@ pub struct ModelEndpoint {
 }
 
 /// Everything about a model that can change, except its prices.
+#[derive(Deserialize)]
 pub struct ModelUpdate {
     pub public_name: String,
     pub display_name: String,
@@ -44,6 +48,7 @@ pub struct ModelUpdate {
 }
 
 /// An endpoint and the name of the model there.
+#[derive(Deserialize)]
 pub struct ServedBy {
     pub endpoint_id: i64,
     pub upstream_name: String,
@@ -152,6 +157,8 @@ pub fn create(
 ) -> Result<i64, ApiError> {
     providers::provider_name(transaction, provider_id)?;
     let public_name = name::valid_model(&model.public_name)?;
+    let display_name = name::display(&model.display_name)?;
+    let description = name::description(&model.description)?;
     name_is_free(
         transaction
             .prepare_cached(
@@ -162,8 +169,8 @@ pub fn create(
             .execute(params![
                 provider_id,
                 public_name,
-                model.display_name,
-                model.description,
+                display_name,
+                description,
                 model.published
             ])?,
     )?;
@@ -193,8 +200,8 @@ pub fn update(
             .execute(params![
                 id,
                 name::valid_model(&update.public_name)?,
-                update.display_name,
-                update.description,
+                name::display(&update.display_name)?,
+                name::description(&update.description)?,
                 update.published
             ])?,
     )?;

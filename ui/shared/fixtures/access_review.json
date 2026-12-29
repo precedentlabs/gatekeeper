@@ -97,6 +97,17 @@
           "public_name": "qwen3-coder",
           "provider": "local",
           "via": "group",
+          "policy": "Engineering",
+          "block_id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0004",
+          "rpm": null,
+          "concurrency": null,
+          "windows": "always",
+          "qos": "normal"
+        },
+        {
+          "public_name": "qwen3-coder",
+          "provider": "local",
+          "via": "group",
           "policy": "Night batch",
           "block_id": "7e2d1c34-8b6a-4c1d-8f2e-6a9b0c5d0003",
           "rpm": null,

@@ -5,6 +5,7 @@
 use std::{ops::RangeInclusive, sync::Arc};
 
 use bytes::Bytes;
+use foldhash::HashMap;
 use futures_util::{Stream as Lines, stream::try_unfold};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Rows, ToSql, Transaction, params};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    audit::{self, Broken, Expired, Record, to_json},
+    audit::{self, Broken, Expired, Kind, Record, to_json},
     db::Db,
 };
 
@@ -152,6 +153,18 @@ pub fn page(
         page.events.push(Entry::from_row(row)?);
     }
     Ok(page)
+}
+
+/// When each user last logged in, as far as the log goes back.
+pub fn last_logins(conn: &Connection) -> rusqlite::Result<HashMap<i64, i64>> {
+    conn.prepare_cached(
+        "SELECT user_id, max(ts) FROM audit_event \
+         WHERE kind = ?1 AND user_id IS NOT NULL GROUP BY user_id",
+    )?
+    .query_map([Kind::LoginAccepted.as_str()], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?
+    .collect()
 }
 
 /// The matching entries that exist now, oldest first, as the lines that the export writes. Holds
