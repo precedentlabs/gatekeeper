@@ -5,15 +5,14 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use foldhash::HashMap;
-use gk_policy::{Compiled, Counters, Engine, PolicySet};
+use gk_policy::{Counters, Engine, PolicySet};
 use jiff::Timestamp;
-use rusqlite::Connection;
 use russh::keys::ssh_key::Fingerprint;
 use tokio::sync::Semaphore;
 
 use crate::{
     audit::Audit,
-    catalog::{Catalog, Model, UserToken},
+    catalog::Catalog,
     config::Config,
     conns::Conns,
     db::Db,
@@ -21,8 +20,9 @@ use crate::{
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
     seal::Cipher,
-    store::{groups, models, policies, providers, user_tokens},
 };
+
+pub use crate::snapshot::Snapshot;
 
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
@@ -59,14 +59,6 @@ pub struct AppState {
     pub live: ArcSwap<Snapshot>,
     /// Keeps an older read of the database from replacing a newer one.
     reload: ReloadLock,
-}
-
-/// Policies, models and user tokens of one state of the database.
-pub struct Snapshot {
-    pub policy: Compiled,
-    pub catalog: Catalog,
-    /// By user and provider; only of providers that require them.
-    pub tokens: HashMap<(i64, i64), Arc<UserToken>>,
 }
 
 impl AppState {
@@ -118,49 +110,6 @@ impl AppState {
     }
 }
 
-impl Snapshot {
-    fn read(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Self> {
-        let catalog = models::catalog(conn, providers::served(conn, cipher)?)?;
-        let groups = groups::list(conn)?.into_iter();
-        let policies = PolicySet {
-            policies: policies::list(conn)?,
-            group_members: groups.map(|group| (group.id, group.user_ids)).collect(),
-            published: catalog
-                .models()
-                .map(|model| (model.id, model.provider_id))
-                .collect(),
-        };
-        Ok(Self {
-            policy: Engine::compile(&policies),
-            catalog,
-            tokens: user_tokens::all(conn, cipher)?,
-        })
-    }
-
-    /// Whether a policy lets the user reach a published model of the provider.
-    pub fn has_access(&self, user: i64, provider_id: i64) -> bool {
-        let mut models = self.catalog.models();
-        models.any(|model| model.provider_id == provider_id && self.policy.can_use(user, model.id))
-    }
-
-    /// The user's token for the provider of `model`: `None` when it requires none, an error when it
-    /// is missing. The one place that decides this; whether the user may use the model at all has
-    /// to be known before.
-    pub fn user_token(
-        &self,
-        user: i64,
-        model: &Model,
-    ) -> Result<Option<&Arc<UserToken>>, ApiError> {
-        if !model.per_user_token {
-            return Ok(None);
-        }
-        let token = self.tokens.get(&(user, model.provider_id));
-        token.map(Some).ok_or_else(|| ApiError::UserTokenRequired {
-            provider: model.provider.clone(),
-        })
-    }
-}
-
 fn upstream_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -183,6 +132,7 @@ mod tests {
         proxy::balance::Want,
         server::testing::state,
         store::{
+            models,
             prices::{self, PriceRow},
             providers::OnNewHost,
             testing::{

@@ -1,0 +1,191 @@
+//! Changes: each one is committed in a transaction of its own and then put into force. The
+//! connections that a change ends are closed.
+
+use std::{marker::PhantomData, sync::Arc, time::Duration};
+
+use axum::{Json, extract::FromRequestParts, response::Response};
+use http::{StatusCode, request::Parts};
+use jiff::Timestamp;
+use rusqlite::{Connection, Transaction};
+use tokio::time::sleep;
+
+use super::extract::Caller;
+use crate::{
+    audit::Actor,
+    conns::Conns,
+    error::ApiError,
+    ssh::Identity,
+    state::AppState,
+    store::{self, keys::UserKey},
+};
+
+/// How long the connection that a change came through stays open when the change ends it. The
+/// answer must reach the client first, and nothing tells when it has.
+const LAST_ANSWER: Duration = Duration::from_millis(500);
+
+/// The connections that a change ends.
+#[derive(PartialEq, Eq)]
+pub(super) enum Cut {
+    Nothing,
+    User(i64),
+    Key(i64),
+}
+
+/// What the key that asks for a change must still be allowed when it is made. The [`Identity`] is
+/// from the login, and a change that took the right away may have been committed since.
+pub(super) trait Right: Send + 'static {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError>;
+}
+
+/// To change everything: an admin key.
+pub(super) struct Admin;
+
+/// To change what belongs to the user of the [`Identity`]: any key.
+pub(super) struct Own;
+
+/// What a changing request needs: the state and who asks. Only an admin may make the change unless
+/// the handler names another right.
+pub(super) struct Commit<R: Right = Admin> {
+    pub(super) state: Arc<AppState>,
+    pub(super) caller: Caller,
+    right: PhantomData<R>,
+}
+
+impl<R: Right> FromRequestParts<Arc<AppState>> for Commit<R> {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Response> {
+        Ok(Self {
+            state: Arc::clone(state),
+            caller: Caller::from_request_parts(parts, state).await?,
+            right: PhantomData,
+        })
+    }
+}
+
+impl<R: Right> Commit<R> {
+    /// [`Self::run_and_cut`] for a change that ends no connection.
+    pub(super) async fn run<T: Send + 'static>(
+        self,
+        change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<T, ApiError>
+        + Send
+        + 'static,
+    ) -> Result<T, ApiError> {
+        self.run_and_cut(move |t, now, actor| Ok((change(t, now, actor)?, Cut::Nothing)))
+            .await
+    }
+
+    /// Runs `write`, which returns the id of what it wrote, and answers with that as stored.
+    pub(super) async fn save<I: 'static, T: Send + 'static>(
+        self,
+        write: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<I, ApiError>
+        + Send
+        + 'static,
+        read: fn(&Connection, I) -> Result<T, ApiError>,
+    ) -> Result<Json<T>, ApiError> {
+        self.run(move |t, now, actor| read(t, write(t, now, actor)?))
+            .await
+            .map(Json)
+    }
+
+    pub(super) async fn delete<I: Send + 'static>(
+        self,
+        id: I,
+        cut: Cut,
+        delete: fn(&Transaction<'_>, Timestamp, Actor<'_>, I) -> Result<(), ApiError>,
+    ) -> Result<StatusCode, ApiError> {
+        self.run_and_cut(move |t, now, actor| {
+            delete(t, now, actor, id)?;
+            Ok((StatusCode::NO_CONTENT, cut))
+        })
+        .await
+    }
+
+    /// Commits `change`, closes the connections it ends and puts it into force, then returns its
+    /// answer. All of it runs in a task of its own: the request is dropped when its client goes
+    /// away, and what is committed must take effect nevertheless.
+    pub(super) async fn run_and_cut<T: Send + 'static>(
+        self,
+        change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<(T, Cut), ApiError>
+        + Send
+        + 'static,
+    ) -> Result<T, ApiError> {
+        let Self { state, caller, .. } = self;
+        let caller = Arc::new(caller);
+        // Detached when the request goes away; it ends by itself.
+        let task = tokio::spawn(async move {
+            let asking = Arc::clone(&caller);
+            let write = move |transaction: &Transaction<'_>| {
+                R::check(transaction, &asking.identity)?;
+                change(transaction, Timestamp::now(), (&asking.identity).into())
+            };
+            let written = state.db.write(write).await;
+            let (answer, cut) = written.inspect_err(|error| match error {
+                // Here, because the connection is being closed, and the request goes with it.
+                ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
+                _ => log("a change failed", error),
+            })?;
+            let Identity {
+                conn_id,
+                user_id,
+                key_id,
+                ..
+            } = caller.identity;
+            // Before the reload, which waits for a thread and may fail: a login asks the database.
+            match cut {
+                Cut::Nothing => {}
+                Cut::User(id) => state.conns.close_user(id, Some(conn_id)),
+                Cut::Key(id) => state.conns.close_key(id, Some(conn_id)),
+            }
+            if cut == Cut::User(user_id) || cut == Cut::Key(key_id) {
+                // Detached: it ends by itself, whether or not anyone still waits for the answer.
+                tokio::spawn(close_later(Arc::clone(&state.conns), conn_id));
+            }
+            let reloaded = state.reload().await;
+            reloaded.inspect_err(|error| log("a change is stored but not in force", error))?;
+            Ok(answer)
+        });
+        task.await.map_err(anyhow::Error::from)?
+    }
+}
+
+async fn close_later(conns: Arc<Conns>, conn_id: u64) {
+    sleep(LAST_ANSWER).await;
+    conns.close_conn(conn_id);
+}
+
+impl Right for Admin {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
+        match usable_key(transaction, identity) {
+            Ok(key) if key.is_admin => Ok(()),
+            Ok(_) | Err(ApiError::NotFound) => Err(ApiError::AdminKeyRequired),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Right for Own {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
+        usable_key(transaction, identity).map(drop)
+    }
+}
+
+/// The key of the connection as stored now; `NotFound` once it is deleted or its user disabled.
+fn usable_key(transaction: &Transaction<'_>, identity: &Identity) -> Result<UserKey, ApiError> {
+    let key = store::keys::get(transaction, identity.key_id)?;
+    if store::users::get(transaction, key.user_id)?.enabled {
+        Ok(key)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+/// For a task whose request may be gone, and with it the answer that would log the error.
+fn log(what: &'static str, error: &ApiError) {
+    if let ApiError::Internal(error) = error {
+        tracing::error!(error = format!("{error:#}"), "{what}");
+    }
+}

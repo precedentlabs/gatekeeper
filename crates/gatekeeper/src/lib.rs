@@ -23,6 +23,7 @@ pub mod router;
 pub mod seal;
 pub mod server;
 pub mod skill;
+pub mod snapshot;
 pub mod ssh;
 pub mod state;
 pub mod store;

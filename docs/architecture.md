@@ -11,7 +11,7 @@ Everything below comes from reading sources. Nothing was compiled, built or run.
 | Crypto profile, invite encoding, username rule, tunnel target names | `gk-proto` |
 | Policy document types, graph rules, limits, counters | `gk-policy` |
 | Profiles, private keys, tunnel state | `gk-client` |
-| Identity | `gatekeeper/src/ssh.rs` |
+| Identity | `gatekeeper/src/ssh/identity.rs` |
 | SQL, HTTP, upstream traffic, usage | `gatekeeper` |
 
 ## Delete
@@ -80,15 +80,19 @@ None. The pinned seams below take its place.
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
 | `db.rs`, `schema.sql` | Writer thread, readers, the whole v1 schema |
-| `state.rs` | `AppState`, `Snapshot`, `reload` |
-| `ssh.rs` | Handler, `Identity`, channel accept |
+| `state.rs` | `AppState`, `reload` |
+| `snapshot.rs` | `Snapshot`: policies, models and user tokens of one state of the database |
+| `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
+| `ssh/identity.rs` | `Identity`, `JoinPeer`, `actor`: who sends a request |
+| `ssh/login.rs` | Login: key check, refused logins, bursts of them |
 | `conns.rs` | Live-connection registry |
 | `router.rs` | Merges routers, applies the guard |
 | `guard.rs` | Host, Origin, CSRF |
 | `join.rs` | Join router |
 | `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts, changes under `/me`; `network`, the source all per-IP limits count by (IPv6: per /64) |
-| `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
+| `server.rs` | `start`, `Running`: builds both routers, owns every task and the shutdown order |
+| `server/files.rs` | `create`, `host_key`, `database`, the paths of the data folder |
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `catalog.rs` | In-memory models, endpoints, prices |
@@ -110,7 +114,7 @@ None. The pinned seams below take its place.
 | `proxy/uploads.rs` | Memory budget for request bodies, per user |
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
-| `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens}.rs` | Management routes and their JSON types |
+| `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens}.rs` | Management routes, the changes that commit, their extractors and JSON types |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
@@ -695,7 +699,7 @@ pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint, token: Option<&UserT
 // Shared → the endpoint's key; PerUser + token → the token; PerUser without token, None → no credential
 // proxy::find_model returns (model, token); relay keeps the Arc<UserToken>, because it drops the snapshot before sending; upstream::Outgoing borrows it.
 
-// gatekeeper/src/api.rs
+// gatekeeper/src/api/commit.rs
 pub trait Right { fn check(t: &Transaction<'_>, id: &Identity) -> Result<(), ApiError>; }
 pub struct Admin; pub struct Own;          // Admin: the key exists, is an admin key and its user is enabled, else AdminKeyRequired; Own: key exists, user enabled, else NotFound
 pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin; only /me handlers say Commit<Own>

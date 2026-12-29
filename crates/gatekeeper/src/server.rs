@@ -1,16 +1,19 @@
-//! Starting and stopping the server, and the files in its data folder.
+//! Starting and stopping the server.
 
-use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+mod files;
+
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
-use gk_proto::{crypto, private_file};
-use russh::keys::{PrivateKey, ssh_key::LineEnding};
+use gk_proto::crypto;
+use russh::keys::PrivateKey;
 use tokio::{net::TcpListener, task::spawn_blocking, time::interval};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use self::files::master_key_path;
+pub use self::files::{create, database, database_path, host_key};
 use crate::{
     config::Config,
-    db::Db,
     discovery, export, join,
     proxy::records,
     retention, router,
@@ -21,50 +24,6 @@ use crate::{
 
 /// How often counts of repeated refusals are written.
 const AUDIT_INTERVAL: Duration = Duration::from_secs(5);
-
-pub fn database_path(config: &Config) -> PathBuf {
-    config.data_dir.join("gatekeeper.db")
-}
-
-fn host_key_path(config: &Config) -> PathBuf {
-    config.data_dir.join("host.key")
-}
-
-fn master_key_path(config: &Config) -> PathBuf {
-    config.data_dir.join("master.key")
-}
-
-/// Creates the data folder with new keys and an empty database. Never replaces a key.
-pub fn create(config: &Config) -> anyhow::Result<()> {
-    let folder = &config.data_dir;
-    fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
-    Cipher::create_key(&master_key_path(config))?;
-    let host_key = crypto::generate_key()
-        .and_then(|key| key.to_openssh(LineEnding::LF))
-        .context("generating the host key")?;
-    let path = host_key_path(config);
-    private_file::create(&path, host_key.as_bytes())
-        .with_context(|| format!("creating the host key {}", path.display()))?;
-    Db::open(&database_path(config)).map(drop)
-}
-
-pub fn host_key(config: &Config) -> anyhow::Result<PrivateKey> {
-    let path = host_key_path(config);
-    let context = || format!("loading the host key {}", path.display());
-    let key = private_file::read(&path).with_context(context)?;
-    PrivateKey::from_openssh(key).with_context(context)
-}
-
-/// Opens the database that [`create`] made.
-pub fn database(config: &Config) -> anyhow::Result<Db> {
-    let path = database_path(config);
-    anyhow::ensure!(
-        path.is_file(),
-        "there is no database at {}, run `gatekeeper init` first",
-        path.display()
-    );
-    Db::open(&path)
-}
 
 /// A server that accepts connections. Dropping it leaves the server running.
 pub struct Running {
@@ -182,7 +141,7 @@ pub mod testing {
     reason = "a test lists its folder on its own runtime"
 )]
 mod tests {
-    use std::{io, net::Ipv4Addr};
+    use std::{fs, io, net::Ipv4Addr};
 
     use jiff::Timestamp;
     use tokio::{

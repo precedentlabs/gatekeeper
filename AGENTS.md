@@ -75,7 +75,7 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 
 - **`gk_proto::crypto::preferred()` is the whole crypto requirement.** Client and server both use
   it; nothing weakens it, and there is no setting, feature or fallback that does.
-- **Identity is created in `crates/gatekeeper/src/ssh.rs` and nowhere else.** No header, query or
+- **Identity is created in `crates/gatekeeper/src/ssh/login.rs` and nowhere else.** No header, query or
   body value is ever trusted as identity.
 - Code that works for a tenant holds only that tenant's database; nothing takes a tenant id beside it.
 - The server never opens a TCP connection on a client's behalf.

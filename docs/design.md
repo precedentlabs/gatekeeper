@@ -383,7 +383,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 ## Critical files & anchors
 
 - `crates/gk-proto/src/crypto.rs`, `preferred()`: the whole crypto requirement in one place.
-- `crates/gatekeeper/src/ssh.rs`: the trust boundary. Identity is created here and nowhere else.
+- `crates/gatekeeper/src/ssh.rs`: the trust boundary. Identity is created in its `ssh/login.rs` and nowhere else.
 - `crates/gatekeeper/src/proxy/body.rs`: top-level re-serialisation prevents access-check bypass and keeps nested bytes intact.
 - `crates/gk-policy/src/compile.rs`, `Link::path`: nearest-wins limits; `admit.rs`: path choice.
 - russh reference: `examples/client_open_direct_tcpip.rs` for the client channel; `server::run_stream` and `ChannelOpenHandle::{accept, reject}` for the server.
