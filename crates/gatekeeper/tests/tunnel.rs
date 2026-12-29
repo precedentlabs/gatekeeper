@@ -1004,6 +1004,12 @@ async fn the_command_line_leads_from_init_to_a_request() {
     };
     // The next command names the folder, which is absolute.
     let next = |name: &str| {
+        // On macOS the temporary folder is behind a link, and a process sees the target.
+        let folder = if cfg!(unix) {
+            &folder.canonicalize().expect("it exists")
+        } else {
+            folder
+        };
         let dir = folder.join("client");
         let dir = dir.display();
         format!("gatekeeper connect --profile \"{name}\" --dir \"{dir}\"")
