@@ -8,13 +8,17 @@ pub mod profile;
 pub mod session;
 pub mod tunnel;
 
-use std::{io, path::PathBuf};
+use std::{io, net::SocketAddr, path::PathBuf};
 
 /// Messages are written for the user of the CLI or the desktop app.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("{}: {error}", path.display())]
     File { path: PathBuf, error: io::Error },
+    #[error("Port {0} is already in use")]
+    PortInUse(u16),
+    #[error("Cannot listen on {addr}: {error}")]
+    Listen { addr: SocketAddr, error: io::Error },
     #[error("a passphrase is required")]
     PassphraseRequired,
     #[error("the passphrase is wrong or the key file is damaged")]

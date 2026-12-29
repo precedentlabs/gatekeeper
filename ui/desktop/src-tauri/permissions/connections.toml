@@ -1,0 +1,15 @@
+[[permission]]
+identifier = "allow-connections"
+description = "The commands of this app; one that is missing here is refused."
+commands.allow = [
+    "list_profiles",
+    "preview_invite",
+    "join",
+    "save_profile",
+    "delete_profile",
+    "passphrase_storage",
+    "connect",
+    "disconnect",
+    "copy_url",
+    "open_dashboard",
+]

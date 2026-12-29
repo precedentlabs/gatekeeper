@@ -282,7 +282,8 @@ pub struct Profiles; impl Profiles { pub fn open(dir: &Path) -> Result<Self, Cli
     pub fn delete(&mut self, id: &str) -> Result<(), ClientError>; }
 #[derive(Clone, Serialize)] #[serde(tag = "state", rename_all = "snake_case")]
 pub enum TunnelState { Disconnected, Connecting, Connected,
-    Reconnecting { attempt: u32, next_in_ms: u64 }, Failed { reason: String } }
+    Reconnecting { attempt: u32, next_in_ms: u64 }, Failed { cause: Failure, reason: String } }
+pub enum Failure { HostKeyChanged, LoginRejected, WrongServer, PortInUse, Other }   // snake_case; what the user acts on differently
 pub struct Algorithms { pub kex: String, pub host_key: String, pub cipher: String }
 pub fn load_key(p: &Profile, passphrase: Option<&str>) -> Result<Arc<PrivateKey>, ClientError>; // blocking
 impl Tunnel {

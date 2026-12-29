@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import type { ApiErrorBody, Block, Policy, PolicyCreate } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
+import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
@@ -46,17 +47,6 @@ beforeEach(() => {
   // As on plain HTTP under a name that is not a loopback one: without `randomUUID`.
   const { crypto } = globalThis;
   vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
-  // jsdom has no layout: nothing is measured, and Radix scrolls and captures the pointer.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  Element.prototype.scrollIntoView = () => {};
-  Element.prototype.hasPointerCapture = () => false;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     const path = url.replace("/gatekeeper/api/admin/", "");
     if (init.method === "DELETE") {

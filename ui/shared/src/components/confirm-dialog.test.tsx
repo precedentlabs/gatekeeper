@@ -12,11 +12,10 @@ afterEach(cleanup);
 
 type Run = () => Promise<unknown>;
 
-test.each<[string, string, unknown, (run: Run, close: () => void) => ReactNode]>([
+test.each<[string, string, (run: Run, close: () => void) => ReactNode]>([
   [
     "ConfirmDialog",
     "alertdialog",
-    new Error("This is the last admin key"),
     (run, close) => (
       <ConfirmDialog
         open
@@ -31,15 +30,13 @@ test.each<[string, string, unknown, (run: Run, close: () => void) => ReactNode]>
   [
     "FormDialog",
     "dialog",
-    // Tauri commands reject with plain text.
-    "This is the last admin key",
     (run, close) => (
       <FormDialog title="Delete key" action="Delete" onSubmit={run} onClose={close}>
         {null}
       </FormDialog>
     ),
   ],
-])("%s stays open while running and after a failure", async (name, role, reason, dialog) => {
+])("%s stays open while running and after a failure", async (name, role, dialog) => {
   const first = Promise.withResolvers<void>();
   const run = vi.fn<Run>().mockReturnValueOnce(first.promise).mockResolvedValueOnce(undefined);
   function Host() {
@@ -56,7 +53,7 @@ test.each<[string, string, unknown, (run: Run, close: () => void) => ReactNode]>
   expect(run, name).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole(role), name).not.toBeNull();
 
-  first.reject(reason);
+  first.reject(new Error("This is the last admin key"));
   expect((await screen.findByRole("alert")).textContent, name).toBe("This is the last admin key");
   expect(screen.queryByRole(role), name).not.toBeNull();
 
