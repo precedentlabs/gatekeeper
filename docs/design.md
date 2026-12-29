@@ -248,7 +248,7 @@ Normalise usage to `{input_uncached, cache_read, cache_write, output}`:
 
 If the stream ends without usage (client disconnect, server without usage support), estimate tokens as request bytes / 4 and emitted text bytes / 4, and set `estimated = 1`, so reports do not miss aborted requests.
 
-On completion one `usage` row is stored per admitted request, whatever ended it. Its place in a bounded queue is reserved before the request is admitted, and a writer stores many rows in one transaction, so that a flood of requests waits instead of delaying the changes of an admin. `error_code` is GateKeeper's own code, `client_closed` (status 499), `upstream_error` (the endpoint answered 400 or above) or `upstream_disconnected` (it broke off after the head). A `count_tokens` call has a row too, with zero tokens and cost, so that it can be audited; reports leave it out. Of a JSON answer at most 1 MiB is kept for reading the usage, with large values such as embeddings left out.
+On completion one `usage` row is stored per admitted request, whatever ended it. Its place in a bounded queue (65,536, which is also the most requests that can run at once) is reserved before the request is admitted, and a writer stores many rows in one transaction, so that a flood of requests waits instead of delaying the changes of an admin. `error_code` is GateKeeper's own code, `client_closed` (status 499), `upstream_error` (the endpoint answered 400 or above) or `upstream_disconnected` (it broke off after the head). A `count_tokens` call has a row too, with zero tokens and cost, so that it can be audited; reports leave it out. Of a JSON answer at most 1 MiB is kept for reading the usage, with large values such as embeddings left out.
 
 ### 7. Management API
 

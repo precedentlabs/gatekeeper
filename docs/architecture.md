@@ -105,6 +105,8 @@ None. The pinned seams below take its place.
 | `proxy/upstream.rs` | reqwest client, retry/failover |
 | `proxy/sse.rs`, `proxy/usage.rs` | Framing; per-API usage parsing, cost |
 | `proxy/meter.rs` | Completion guard and response body |
+| `proxy/records.rs` | Bounded queue of usage rows and their writer |
+| `proxy/uploads.rs` | Memory budget for request bodies, per user |
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings}.rs` | Management routes and their JSON types |
@@ -367,7 +369,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `Permit` | `Meter` | Frees the concurrency slot |
 | `Lease` | `Meter` | `in_flight -= 1` |
 | Upstream response | `MeteredBody` | Closes the upstream request |
-| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → `db.write_detached` (usage row) |
+| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → a place in the usage queue (`proxy/records.rs`) |
 | `ConnGuard` | Connection task | Removes the registry entry |
 
 `Meter::drop` is the only completion path. Normal end, client abort, upstream error and handler cancellation all go through it.
