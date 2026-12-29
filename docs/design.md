@@ -155,7 +155,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 `base_url` always includes `/v1`. A stored API key belongs to the scheme, host and port it was entered for: an update that changes one of them must send the key again (or `null`), else 400 `invalid_request`. Otherwise an admin session could send a write-only key to any address. For `anthropic`, add `anthropic-version: 2023-06-01` to discovery calls and to requests that lack it.
 
-**Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` (with `?limit=1000` for `anthropic`, whose default page has 20 entries) per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. The publish form proposes the upstream name as `public_name`, or `<provider>/<name>` if that is taken.
+**Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` (with `?limit=1000` for `anthropic`, whose default page has 20 entries) per enabled endpoint, upserting `discovered_model`. Discovery and the test of an endpoint whose stored key cannot be opened (another `master.key`) answer 400 and ask for the key; the endpoint is out of use until then. A discovered model is never usable until an admin publishes it as a `model`. The publish form proposes the upstream name as `public_name`, or `<provider>/<name>` if that is taken.
 
 `GET /v1/models` lists published models the user has any policy path to, regardless of the current time window: `{object:"list", data:[{id, object:"model", created, owned_by: provider, display_name, description}]}`. This satisfies both OpenAI clients and Claude Code discovery.
 
