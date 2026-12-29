@@ -65,14 +65,14 @@ function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
           <TableBody>
             {users.map((user) => (
               <TableRow key={user.id}>
-                <TableCell>
+                <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
                   <p className="font-medium">{user.display_name || user.username}</p>
                   <p className="text-label text-muted">{user.username}</p>
                 </TableCell>
                 <TableCell className="whitespace-normal">
                   <div className="flex flex-wrap gap-1">
                     {user.group_ids.map((id) => (
-                      <Badge key={id}>{groupName.get(id)}</Badge>
+                      <Badge key={id} className="wrap-anywhere whitespace-normal">{groupName.get(id)}</Badge>
                     ))}
                   </div>
                 </TableCell>

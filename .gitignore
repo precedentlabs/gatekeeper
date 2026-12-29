@@ -3,5 +3,4 @@ node_modules/
 dist/
 .precedent/
 ui/e2e/test-results/
-ui/e2e/playwright-report/
 ui/desktop/src-tauri/gen/

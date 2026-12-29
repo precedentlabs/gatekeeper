@@ -15,7 +15,7 @@ import { Switch } from "@gatekeeper/shared/components/switch";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { ArrowLeft, WandSparkles } from "lucide-react";
-import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useBeforeUnload, useBlocker } from "react-router";
 
 import { ApiError } from "../api/client";
@@ -86,6 +86,13 @@ function EditorPage({ policy, catalog }: EditorProps) {
   const open = selected.length === 1 ? selected[0] : undefined;
   const refusal = failure?.content === content ? failure : undefined;
   const isNamed = draft.name.trim() !== "";
+
+  // For blocks that were loaded, also over an empty canvas. The first one that is dropped there
+  // stays under the pointer instead.
+  const isEmpty = draft.nodes.length === 0;
+  useEffect(() => {
+    if (!isEmpty && !dirty) void fitView(FIT_VIEW);
+  }, [isEmpty]);
 
   const blocker = useBlocker(dirty);
   useBeforeUnload(

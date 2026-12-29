@@ -40,7 +40,7 @@ export function BlockFrame({ block, selected, tone, children }: BlockFrameProps)
           <p title={name} className="truncate font-semibold text-text">
             {name}
           </p>
-          <p className="truncate text-micro text-muted">{detail}</p>
+          <p className="truncate text-micro text-text/75">{detail}</p>
         </div>
       </header>
       <div className="flex border-t border-hairline-faint py-1.5">{children}</div>

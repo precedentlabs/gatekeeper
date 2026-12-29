@@ -18,6 +18,16 @@ export const QOS_NAMES: Record<Qos, string> = { high: "High", normal: "Normal", 
 
 export const shortDay = (day: Weekday) => DAY_NAMES[day].slice(0, 3);
 
+/** The settings of a new block. */
+export const INHERIT_ALL: BlockSettings = {
+  rpm: null,
+  concurrency: null,
+  windows: null,
+  qos: null,
+  all_models: false,
+  counting: "per_member",
+};
+
 /** "Mon–Fri", "Sat, Sun", "Daily" */
 function describeDays(days: readonly Weekday[]): string {
   if (DAYS.every((day) => days.includes(day))) return "Daily";
@@ -41,19 +51,39 @@ const describeWindow = ({ days, from, to }: TimeWindow) =>
 const describeLimit = (limit: Limit | null) =>
   limit === null ? null : limit === "unlimited" ? "unlimited" : formatCount(limit);
 
-function describeWindows(windows: BlockSettings["windows"]): string | null {
+function describeWindows(windows: BlockSettings["windows"], inFull: boolean): string | null {
   if (windows === null) return null;
   if (windows === "any") return "any time";
+  if (inFull && windows.length > 1) return windows.map(describeWindow).join(" and ");
   const [first, ...others] = windows;
   if (!first) return "never";
   const more = others.length > 0 ? ` +${others.length} more` : "";
   return describeWindow(first) + more;
 }
 
-/** One row per setting; a `null` value is inherited. */
-export const describeSettings = (settings: BlockSettings): [label: string, value: string | null][] => [
+type Row = [label: string, value: string | null];
+
+/** One row per setting; a `null` value is inherited. Without `inFull` only one window is named. */
+export const describeSettings = (settings: BlockSettings, inFull = false): Row[] => [
   ["Requests/min", describeLimit(settings.rpm)],
   ["Running at once", describeLimit(settings.concurrency)],
-  ["Time", describeWindows(settings.windows)],
+  ["Time", describeWindows(settings.windows, inFull)],
   ["QoS class", settings.qos && QOS_NAMES[settings.qos]],
 ];
+
+/** With what a block shows at its connection points instead of in a row. */
+const allRows = (settings: BlockSettings): Row[] => [
+  ...describeSettings(settings, true),
+  ["All models", settings.all_models ? "yes" : "no"],
+  ["Count limits", settings.counting === "shared" ? "shared" : "per member"],
+];
+
+/** What differs, such as "Requests/min 10 → 20"; without `before`, what a new block sets. */
+export function describeChanges(before: BlockSettings | undefined, after: BlockSettings): string[] {
+  const old = allRows(before ?? INHERIT_ALL);
+  return allRows(after).flatMap(([label, value], i) => {
+    const was = old[i]![1];
+    if (value === was) return [];
+    return [`${label} ${before ? `${was ?? "inherits"} → ` : ""}${value ?? "inherits"}`];
+  });
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Admin key required · GateKeeper</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font: 13px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: light-dark(#f4f5f8, #111318);
+        color: light-dark(#1a1d24, #e6e8ec);
+      }
+      main {
+        max-width: 60ch;
+        margin: 15vh auto;
+        padding: 0 16px;
+      }
+      h1 {
+        font-size: 20px;
+        line-height: 1.2;
+      }
+      a {
+        color: light-dark(#1d5fc9, #6aa3ff);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>This page needs an admin key</h1>
+      <p>
+        You are connected with an everyday key. Admin rights belong to a key, not to a user, so
+        administration has a connection of its own.
+      </p>
+      <p>
+        If you have an admin connection, start it in the desktop app or with
+        <code>gatekeeper connect</code> and open its address, by default
+        <a href="http://127.0.0.1:8081/gatekeeper/">http://127.0.0.1:8081/gatekeeper/</a>. If you
+        have none, ask an admin for an admin invite.
+      </p>
+      <p><a href="/gatekeeper/">Back to your account</a></p>
+    </main>
+  </body>
+</html>

@@ -1,21 +1,29 @@
 import "@gatekeeper/shared/theme.css";
 
+import { Button } from "@gatekeeper/shared/components/button";
 import { Page } from "@gatekeeper/shared/components/page";
 import { Toaster } from "@gatekeeper/shared/components/toast";
-import { TooltipProvider } from "@gatekeeper/shared/components/tooltip";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createBrowserRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
 
+import { Placeholder } from "./api/Loaded";
 import { queryClient } from "./api/query";
 import { routes } from "./routes";
 import { Shell } from "./Shell";
 
-const crashed = (
-  <Page title="Something went wrong">
-    <p className="text-muted">This page could not be shown. Reload to try again.</p>
+/** Mostly a page whose code could not be loaded: its file is gone after an update of the server. */
+const failed = (
+  <Page title="This page could not be loaded">
+    <p className="max-w-[72ch] text-muted">
+      GateKeeper was probably updated while this tab was open, or the tunnel is not connected.
+      Reloading gets the current version.
+    </p>
+    <Button variant="primary" className="self-start" onClick={() => window.location.reload()}>
+      Reload
+    </Button>
   </Page>
 );
 
@@ -30,7 +38,11 @@ const router = createBrowserRouter(
     {
       element: <Shell />,
       children: [
-        { errorElement: crashed, children: [...routes, { path: "*", element: notFound }] },
+        {
+          errorElement: failed,
+          hydrateFallbackElement: <Placeholder />,
+          children: [...routes, { path: "*", element: notFound }],
+        },
       ],
     },
   ],
@@ -40,10 +52,8 @@ const router = createBrowserRouter(
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <TooltipProvider delayDuration={300}>
-        <RouterProvider router={router} />
-        <Toaster />
-      </TooltipProvider>
+      <RouterProvider router={router} />
+      <Toaster />
     </QueryClientProvider>
   </StrictMode>,
 );

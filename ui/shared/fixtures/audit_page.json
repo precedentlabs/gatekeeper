@@ -75,10 +75,28 @@
       "detail": {
         "object": "policy",
         "old": {
-          "rpm": 10
+          "block 0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001": {
+            "rpm": 10,
+            "concurrency": 4,
+            "windows": null,
+            "qos": "normal",
+            "all_models": false,
+            "counting": "per_member",
+            "kind": "group",
+            "name": "Engineering"
+          }
         },
         "new": {
-          "rpm": 20
+          "block 0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001": {
+            "rpm": 20,
+            "concurrency": 4,
+            "windows": null,
+            "qos": "normal",
+            "all_models": false,
+            "counting": "per_member",
+            "kind": "group",
+            "name": "Engineering"
+          }
         }
       },
       "count": 1,

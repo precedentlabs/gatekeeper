@@ -4,7 +4,9 @@
   "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "scripts": {
-    "e2e": "playwright test"
+    "pree2e": "npm run build --prefix ../web && cargo build -p gatekeeper --bin gatekeeper --example demo",
+    "e2e": "playwright test",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@playwright/test": "1.66.1",

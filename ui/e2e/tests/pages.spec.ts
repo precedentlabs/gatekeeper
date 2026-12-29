@@ -1,0 +1,192 @@
+import type { Locator } from "@playwright/test";
+
+import { api, expect, opened, test } from "../fixtures";
+
+const USER_PAGES = [
+  ["", "Overview"],
+  ["models", "Models"],
+  ["connect", "Connect"],
+  ["keys", "Keys"],
+] as const;
+
+const ADMIN_PAGES = [
+  ["admin/security", "Security"],
+  ["admin/access-review", "Access review"],
+  ["admin/dashboard", "Dashboard"],
+  ["admin/users", "Users"],
+  ["admin/groups", "Groups"],
+  ["admin/providers", "Providers"],
+  ["admin/prices", "Prices"],
+  ["admin/policies", "Policies"],
+  ["admin/usage", "Usage"],
+  ["admin/settings", "Settings"],
+] as const;
+
+/** Every control has a name that a screen reader can say. */
+async function expectNames(part: Locator) {
+  const roles = "button|checkbox|combobox|dialog|group|link|option|searchbox|spinbutton|switch|textbox";
+  const nameless = new RegExp(`^\\s*- (${roles})(:| \\[|$)`);
+  const tree = await part.ariaSnapshot();
+  expect(tree.split("\n").filter((line) => nameless.test(line))).toEqual([]);
+}
+
+for (const [tunnel, pages] of [
+  ["EVERYDAY", USER_PAGES],
+  ["ADMIN", ADMIN_PAGES],
+] as const) {
+  test.describe(`with the ${tunnel.toLowerCase()} key`, () => {
+    test.use({ tunnel });
+
+    for (const [path, title] of pages) {
+      test(`${title} opens in light and dark and says what everything on it is`, async ({ page }) => {
+        const grounds = [];
+        for (const [colorScheme, width] of [["light", 1440], ["dark", 1024]] as const) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.emulateMedia({ colorScheme });
+          await page.goto(`/gatekeeper/${path}`);
+          await opened(page, title);
+          await expect(page).toHaveTitle(`${title} · GateKeeper`);
+          await expect(page.getByRole("alert")).toHaveCount(0);
+          const current = page.getByRole("navigation", { name: "Pages" }).locator("[aria-current]");
+          await expect(current).toHaveText(title);
+          await expect(page.getByRole("main")).toHaveCount(1);
+          await expectNames(page.locator("body"));
+          grounds.push(await page.evaluate(() => getComputedStyle(document.body).backgroundColor));
+        }
+        expect(grounds[0]).not.toBe(grounds[1]);
+      });
+    }
+  });
+}
+
+test("the policy editor says what everything on it is", async ({ page }) => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.goto("/gatekeeper/admin/policies");
+    await page.getByRole("link", { name: "Product development" }).click();
+    await opened(page, "Product development");
+    const canvas = page.getByRole("application", { name: "Policy canvas" });
+    await canvas.getByRole("group", { name: "Engineering Group · 8 members", exact: true }).click();
+    await expect(page.getByRole("complementary", { name: "Settings of Engineering" })).toBeVisible();
+    await expectNames(page.locator("body"));
+  }
+});
+
+test("a small laptop shows the last column of the widest tables", async ({ page, request }) => {
+  const timezone = "America/Argentina/Buenos_Aires";
+  const policy = { name: "Night shift", timezone, enabled: false, sort: 8, blocks: [], edges: [] };
+  await api(request, "POST", "policies", policy);
+  const group = "Platform engineering and site reliability, Berlin office";
+  const { id } = await api<{ id: number }>(request, "POST", "groups", { name: group, user_ids: [] });
+  await api(request, "POST", "users", {
+    username: "maximiliane.von.hohenstein-berg1",
+    display_name: "Maximiliane Friederike von Hohenstein-Bergmann",
+    group_ids: [id],
+  });
+  // 1024 px without the scroll bar, which this browser hides.
+  await page.setViewportSize({ width: 1009, height: 900 });
+  for (const [path, button] of [
+    ["prices", "Save"],
+    ["policies", "Delete Night shift"],
+    ["providers", "Delete endpoint anthropic"],
+    ["users", "Keys and invites of maximiliane.von.hohenstein-berg1"],
+    ["groups", `Delete ${group}`],
+    ["access-review", "Keys and models of maximiliane.von.hohenstein-berg1"],
+  ]) {
+    await page.goto(`/gatekeeper/admin/${path}`);
+    await expect(page.getByRole("button", { name: button, exact: true })).toBeVisible();
+    const tooWide = await page
+      .getByRole("table")
+      .evaluateAll((tables) =>
+        tables.filter((table) => table.scrollWidth > table.parentElement!.clientWidth).length,
+      );
+    expect(tooWide, path).toBe(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), path).toBe(1009);
+  }
+});
+
+test("while the code of a page loads, the page before stays and the navigation works", async ({
+  page,
+}) => {
+  await page.goto("/gatekeeper/admin/settings");
+  await opened(page, "Settings");
+  const main = page.getByRole("main");
+  await expect(main).toHaveAttribute("aria-busy", "false");
+  await page.route(/\/assets\/Usage-/, () => {}); // never answered
+  const address = page.getByLabel("New address");
+  const before = await address.inputValue();
+  await address.focus();
+  // Without the mouse, which would move the focus by itself.
+  await page.getByRole("link", { name: "Usage", exact: true }).dispatchEvent("click");
+  await expect(main).toHaveAttribute("aria-busy", "true");
+  await page.keyboard.type("lost");
+  await expect(address).toHaveValue(before);
+  await expect(main.getByRole("status").first()).toHaveText("Loading");
+  await expect(main.locator("> div")).toHaveCSS("opacity", "0.45");
+  await expect(page.locator("h1")).toHaveText("Settings");
+  await page.getByRole("link", { name: "Groups" }).click();
+  await opened(page, "Groups");
+  await expect(main).toHaveAttribute("aria-busy", "false");
+
+  // The first page has none before it.
+  await page.goto("/gatekeeper/admin/usage", { waitUntil: "commit" });
+  await expect(page.getByText("maya.lindqvist")).toBeVisible(); // only the code is missing now
+  await expect(main.getByRole("status")).toHaveText("Loading");
+  expect((await main.getByRole("status").boundingBox())!.height).toBeGreaterThan(50);
+});
+
+test.describe("when the code of a page is gone", () => {
+  test.use({ expectedErrors: /status of 404|dynamically imported module/ });
+
+  test("the page says why and reloads", async ({ page }) => {
+    await page.goto("/gatekeeper/admin/settings");
+    await opened(page, "Settings");
+    await page.route(/\/assets\/Groups-/, (route) => route.fulfill({ status: 404 }));
+    await page.getByRole("link", { name: "Groups" }).click();
+    await opened(page, "This page could not be loaded");
+    await expect(page.getByRole("main")).toContainText("GateKeeper was probably updated");
+    await page.unroute(/\/assets\/Groups-/);
+    await page.getByRole("button", { name: "Reload" }).click();
+    await opened(page, "Groups");
+  });
+});
+
+for (const [path, opener, title] of [
+  ["users", "New user", "New user"],
+  ["users", "Keys and invites of lars.jensen", "Lars Jensen"],
+  ["groups", "Edit Research", "Edit group"],
+  ["groups", "Delete Marketing", "Delete group"],
+  ["providers", "New provider", "New provider"],
+  ["providers", "Edit gpu-02", "Edit gpu-02"],
+  ["providers", "Publish gpt-5-nano", "Publish model"],
+  ["policies", "New policy", "New policy"],
+] as const) {
+  test(`the dialog of "${opener}" takes the focus and gives it back`, async ({ page }) => {
+    await page.goto(`/gatekeeper/admin/${path}`);
+    const button = page.getByRole("button", { name: opener, exact: true });
+    await button.press("Enter");
+    const dialog = page.getByRole(/^Delete/.test(opener) ? "alertdialog" : "dialog", { name: title });
+    await expect(dialog.locator(":focus")).toHaveCount(1);
+    await expectNames(dialog);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(button).toBeFocused();
+  });
+}
+
+test.describe("with the everyday key", () => {
+  test.use({ tunnel: "EVERYDAY", expectedErrors: /status of 403/ });
+
+  test("the address alone leads to the app, and an admin page to an explanation", async ({ page }) => {
+    await page.goto("/");
+    await opened(page, "Overview");
+    await expect(page).toHaveURL(/\/gatekeeper\/$/);
+    await expect(page.getByRole("link", { name: "Security" })).toHaveCount(0);
+
+    const answer = await page.goto("/gatekeeper/admin/users");
+    expect(answer?.status()).toBe(403);
+    await expect(page.getByRole("heading")).toHaveText("This page needs an admin key");
+    await page.getByRole("link", { name: "Back to your account" }).click();
+    await opened(page, "Overview");
+  });
+});
