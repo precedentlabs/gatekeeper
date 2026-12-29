@@ -6,7 +6,7 @@ import type {
   BlockSettings,
 } from "@gatekeeper/shared/api";
 import { formatCount, formatDate } from "@gatekeeper/shared/format";
-import { formatMicroUsd } from "@gatekeeper/shared/money";
+import { formatUsd } from "@gatekeeper/shared/money";
 
 import { describeChanges } from "../../../policy/describe";
 
@@ -242,7 +242,7 @@ function field(key: string, value: unknown): string {
   if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
   return key.startsWith("price_") && typeof value === "number"
-    ? `$${formatMicroUsd(value)}`
+    ? formatUsd(value)
     : show(value, Infinity);
 }
 
@@ -417,7 +417,7 @@ export function sentence(event: AuditEvent): string {
     case "limit.warning":
     case "limit.used_up": {
       const isBudget = detail.limit === "budget";
-      const format = isBudget ? (n: number) => `$${formatMicroUsd(n)}` : formatCount;
+      const format = isBudget ? formatUsd : formatCount;
       const used = number(detail.used, format);
       const amount = number(detail.amount, format);
       const state = kind === "limit.used_up" ? "is used up" : "has reached its warning level";

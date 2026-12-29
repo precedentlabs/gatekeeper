@@ -140,7 +140,7 @@ test("tidy puts every kind in its own column without overlap, linked or not", ()
 });
 
 test.each<[string, BlockTarget, number[], { x: number; y: number }]>([
-  ["below its column", { kind: "user", user_id: 1 }, [0, 1, 2, 3, 4], { x: 0.5, y: 536.5 }],
+  ["below its column", { kind: "user", user_id: 1 }, [0, 1, 2, 3, 4], { x: 0.5, y: 546.5 }],
   ["right of the subjects", QWEN, [0], { x: 640.5, y: 80.5 }],
   ["left of the models", { kind: "user", user_id: 1 }, [2], { x: 0.5, y: 0.5 }],
   ["on an empty canvas", QWEN, [], { x: 0, y: 0 }],

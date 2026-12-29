@@ -3,7 +3,7 @@ import { golden } from "@gatekeeper/shared/fixtures";
 import { expect, test } from "vitest";
 
 import { toCatalog } from "./catalog";
-import { type Graph, addError, autoLink, grantsNothing, linkError } from "./graph";
+import { type Graph, addError, autoLink, grantsNothing, idleBudgets, linkError } from "./graph";
 
 const provider = (id: number): Provider => ({
   id,
@@ -166,4 +166,119 @@ test.each<[string, Graph, string[]]>([
   ],
 ])("grants nothing: %s", (_, policy, inert) => {
   expect([...grantsNothing(policy, catalog).keys()]).toEqual(inert);
+});
+
+const NO_PRICES = {
+  price_in: null,
+  price_cache_read: null,
+  price_cache_write: null,
+  price_out: null,
+};
+const ZERO_PRICES = { price_in: 0, price_cache_read: null, price_cache_write: null, price_out: 0 };
+
+/** Provider 10 has a model of every kind of price; provider 20 one without prices. */
+const priced = toCatalog(
+  golden.users,
+  golden.groups,
+  [provider(10), provider(20)],
+  [
+    { ...model(100, 10), ...NO_PRICES, unpriced: true },
+    { ...model(101, 10), ...ZERO_PRICES, unpriced: false },
+    { ...model(102, 10), unpriced: false },
+    { ...model(103, 10), ...ZERO_PRICES, price_out: 5, unpriced: false },
+    { ...model(104, 10), ...NO_PRICES, price_in: 5, unpriced: true },
+    { ...model(106, 10), ...NO_PRICES, price_cache_read: 5, unpriced: true },
+    { ...model(107, 10), ...NO_PRICES, price_cache_write: 5, unpriced: true },
+    { ...model(105, 10, false), ...NO_PRICES, unpriced: true },
+    { ...model(200, 20), ...NO_PRICES, unpriced: true },
+  ],
+);
+const gpt = (id: number): BlockTarget => ({ kind: "model", model_id: id });
+
+type Monthly = Partial<Pick<Block["settings"], "budget" | "tokens_in" | "tokens_out">>;
+
+const limited = (policy: Graph, limits: Monthly[]): Graph => ({
+  ...policy,
+  blocks: policy.blocks.map((b, i) => ({ ...b, settings: { ...b.settings, ...limits[i] } })),
+});
+
+const SPEND: Monthly = { budget: 1 };
+
+/** Alice (0), a provider block (1) and a model block (2), each with its monthly limits. */
+test.each<[string, Monthly, Monthly, Monthly, string | null]>([
+  ["no budget", {}, {}, {}, null],
+  ["budget on the user", SPEND, {}, {}, "0"],
+  ["budget on the provider", {}, SPEND, {}, "1"],
+  ["budget on the model", {}, {}, SPEND, "2"],
+  ["the nearest of two budgets", SPEND, SPEND, {}, "1"],
+  ["unlimited budget nearer", SPEND, { budget: "unlimited" }, {}, null],
+  ["input limit nearer the model", {}, SPEND, { tokens_in: 5 }, null],
+  ["output limit farther from the model", { tokens_out: 5 }, {}, SPEND, null],
+  ["token limit beside the budget", {}, { budget: 1, tokens_out: 5 }, {}, null],
+  ["unlimited tokens nearer than a limit", { tokens_in: 5 }, SPEND, { tokens_in: "unlimited" }, "1"],
+  [
+    "unlimited input tokens, limited output tokens",
+    { tokens_out: 5 },
+    SPEND,
+    { tokens_in: "unlimited" },
+    null,
+  ],
+])("idle budget: %s", (_, subject, parent, own, at) => {
+  const policy = limited(graph([ALICE, OPENAI, gpt(100)], [[0, 1], [1, 2]]), [subject, parent, own]);
+  expect(idleBudgets(policy, priced)).toEqual(new Map(at ? [[at, new Set(["m100"])]] : []));
+});
+
+test.each<[string, number, boolean]>([
+  ["no prices", 100, true],
+  ["priced 0", 101, true],
+  ["priced", 102, false],
+  ["free input, priced output", 103, false],
+  // Unpriced, but its input costs money and so counts toward the budget.
+  ["an input price only", 104, false],
+  ["a cache read price only", 106, false],
+  ["a cache write price only", 107, false],
+  ["unpublished, so nothing uses it", 105, false],
+])("idle budget for a model with %s", (_, id, idle) => {
+  const policy = limited(graph([ALICE, OPENAI, gpt(id)], [[0, 1], [1, 2]]), [SPEND]);
+  expect(idleBudgets(policy, priced).has("0")).toBe(idle);
+});
+
+test.each<[string, Graph, [string, string[]][]]>([
+  [
+    "a model is not used without a link or all models",
+    limited(graph([ALICE, OPENAI, gpt(100)], [[0, 1]]), [SPEND]),
+    [],
+  ],
+  [
+    "all models, without the one whose block limits tokens",
+    limited(
+      {
+        blocks: [block(ALICE, 0), block(OPENAI, 1, true), block(gpt(101), 2)],
+        edges: [edge([0, 1]), edge([1, 2])],
+      },
+      [{}, SPEND, { tokens_in: 5 }],
+    ),
+    [["1", ["m100"]]],
+  ],
+  ["no subject", limited(graph([OPENAI, gpt(100)], [[0, 1]]), [SPEND]), []],
+  [
+    "deleted user",
+    limited(graph([GONE_USER, OPENAI, gpt(100)], [[0, 1], [1, 2]]), [{}, SPEND]),
+    [],
+  ],
+  [
+    "one budget over the models of two providers",
+    limited(
+      graph(
+        [ALICE, OPENAI, gpt(100), VLLM, gpt(200), BOB],
+        [[0, 1], [1, 2], [0, 3], [3, 4], [5, 3]],
+      ),
+      [SPEND],
+    ),
+    [["0", ["m100", "m200"]]],
+  ],
+])("idle budgets: %s", (_, policy, idle) => {
+  expect(idleBudgets(policy, priced)).toEqual(
+    new Map(idle.map(([id, names]) => [id, new Set(names)])),
+  );
 });

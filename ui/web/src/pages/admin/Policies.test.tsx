@@ -205,6 +205,65 @@ test("the timezone and the settings of groups and providers are saved", async ()
   });
 });
 
+test("the monthly limits are entered, shown in the block, cleared and saved", async () => {
+  const { user } = open();
+  await openBlock(user, GROUP);
+  const settings = panel("engineering");
+  const limits = [
+    ["Budget per month (USD)", "textbox", "500"],
+    ["Input tokens per month", "spinbutton", "10000000"],
+    ["Output tokens per month", "spinbutton", "2000000"],
+  ] as const;
+  for (const [name, role, text] of limits) {
+    await choose(user, settings.getByRole("combobox", { name }), "Value");
+    const value = settings.getByRole(role, { name: `${name}, value` });
+    await user.clear(value);
+    await user.type(value, text);
+  }
+  expect(block(GROUP).textContent).toContain("Per month$500, 10M in, 2M out");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  expect(puts[0]!.blocks[0]!.settings).toMatchObject({
+    budget: 500_000_000,
+    tokens_in: 10_000_000,
+    tokens_out: 2_000_000,
+  });
+  await waitFor(() => expect(screen.queryByText("unsaved changes")).toBeNull());
+
+  for (const [name] of limits) {
+    await choose(user, settings.getByRole("combobox", { name }), "Inherit");
+  }
+  expect(block(GROUP).textContent).toContain("Per monthinherits");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(2));
+  expect(puts[1]!.blocks).toEqual(engineering.blocks);
+});
+
+test("a budget that limits nothing names the model and opens the token limits", async () => {
+  const { user } = open();
+  // The group may use every model of `local`, whose only one has no price.
+  await openBlock(user, GROUP);
+  const budget = panel("engineering").getByRole("combobox", { name: "Budget per month (USD)" });
+  const hint = "The budget does not limit qwen3-coder. Set token limits.";
+  expect(within(block(GROUP)).queryByLabelText(hint)).toBeNull();
+  await choose(user, budget, "Value");
+  expect(within(block(GROUP)).getByLabelText(hint).title).toBe(hint);
+
+  // Also from the settings of another block, and with none open.
+  for (const close of [false, true]) {
+    await openBlock(user, ANTHROPIC);
+    if (close) await user.click(button("Close settings"));
+    // By label: jsdom measures no block, so React Flow keeps them hidden, without roles.
+    await user.click(within(block(GROUP)).getByLabelText(hint));
+    const input = panel("engineering").getByRole("combobox", { name: "Input tokens per month" });
+    expect(document.activeElement, `closed: ${close}`).toBe(input);
+  }
+
+  const input = panel("engineering").getByRole("combobox", { name: "Input tokens per month" });
+  await choose(user, input, "Value");
+  expect(block(GROUP).textContent).not.toContain("does not limit");
+});
+
 test.each(["2.5", "5000000000"])("the refused limit %s leaves the one before it", async (text) => {
   const { user } = open();
   await rename(user, "Mine");

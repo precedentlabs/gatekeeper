@@ -120,7 +120,7 @@ export const select = (draft: Draft, id: string | null): Draft => ({
 const COLUMN = 320;
 const GAP = 32;
 /** Used until a block has been measured. */
-export const BLOCK_SIZE = { width: 240, height: 184 };
+export const BLOCK_SIZE = { width: 240, height: 194 };
 
 export const sizeOf = ({ measured }: BlockNode) => ({
   width: measured?.width ?? BLOCK_SIZE.width,

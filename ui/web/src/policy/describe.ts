@@ -1,6 +1,7 @@
 /** Block settings as the short texts of a block's rows. */
 import type { BlockSettings, Limit, Qos, TimeWindow, Weekday } from "@gatekeeper/shared/api";
-import { formatCount } from "@gatekeeper/shared/format";
+import { formatCount, formatTokens } from "@gatekeeper/shared/format";
+import { formatUsd } from "@gatekeeper/shared/money";
 
 import { DAYS } from "./week";
 
@@ -51,8 +52,18 @@ function describeDays(days: readonly Weekday[]): string {
 const describeWindow = ({ days, from, to }: TimeWindow) =>
   `${describeDays(days)} ${from === "00:00" && to === "00:00" ? "all day" : `${from}–${to}`}`;
 
-const describeLimit = (limit: Limit | null) =>
-  limit === null ? null : limit === "unlimited" ? "unlimited" : formatCount(limit);
+const describeLimit = (limit: Limit | null, format = formatCount) =>
+  limit === null ? null : limit === "unlimited" ? "unlimited" : format(limit);
+
+/** The monthly limits of a block's one row for them, such as "$500, 10M in, 2M out". */
+function describeMonth({ budget, tokens_in, tokens_out }: BlockSettings): string | null {
+  const parts = [
+    budget === "unlimited" ? "unlimited budget" : describeLimit(budget, formatUsd),
+    tokens_in && `${describeLimit(tokens_in, formatTokens)} in`,
+    tokens_out && `${describeLimit(tokens_out, formatTokens)} out`,
+  ];
+  return parts.filter(Boolean).join(", ") || null;
+}
 
 function describeWindows(windows: BlockSettings["windows"], inFull: boolean): string | null {
   if (windows === null) return null;
@@ -66,13 +77,26 @@ function describeWindows(windows: BlockSettings["windows"], inFull: boolean): st
 
 type Row = [label: string, value: string | null];
 
-/** One row per setting; a `null` value is inherited. Without `inFull` only one window is named. */
-export const describeSettings = (settings: BlockSettings, inFull = false): Row[] => [
-  ["Requests/min", describeLimit(settings.rpm)],
-  ["Running at once", describeLimit(settings.concurrency)],
-  ["Time", describeWindows(settings.windows, inFull)],
-  ["QoS class", settings.qos && QOS_NAMES[settings.qos]],
-];
+/**
+ * One row per setting; a `null` value is inherited. Without `inFull` only one window is named and
+ * the monthly limits share a row, with rounded token counts.
+ */
+export const describeSettings = (settings: BlockSettings, inFull = false): Row[] => {
+  const monthly: Row[] = inFull
+    ? [
+        ["Budget per month", describeLimit(settings.budget, formatUsd)],
+        ["Input tokens per month", describeLimit(settings.tokens_in)],
+        ["Output tokens per month", describeLimit(settings.tokens_out)],
+      ]
+    : [["Per month", describeMonth(settings)]];
+  return [
+    ["Requests/min", describeLimit(settings.rpm)],
+    ["Running at once", describeLimit(settings.concurrency)],
+    ...monthly,
+    ["Time", describeWindows(settings.windows, inFull)],
+    ["QoS class", settings.qos && QOS_NAMES[settings.qos]],
+  ];
+};
 
 /** With what a block shows at its connection points instead of in a row. */
 const allRows = (settings: BlockSettings): Row[] => [

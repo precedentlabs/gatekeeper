@@ -15,7 +15,16 @@ import { Switch } from "@gatekeeper/shared/components/switch";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { ArrowLeft, WandSparkles } from "lucide-react";
-import { type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { Link, useBeforeUnload, useBlocker } from "react-router";
 
 import { ApiError } from "../api/client";
@@ -23,7 +32,7 @@ import { usePolicies, useSavePolicy } from "../api/policies";
 import { ScopeContext } from "../api/scope";
 import { Canvas, FIT_VIEW } from "./Canvas";
 import type { Catalog } from "./catalog";
-import { grantsNothing } from "./graph";
+import { grantsNothing, idleBudgets } from "./graph";
 import { Palette } from "./Palette";
 import { SidePanel } from "./SidePanel";
 import {
@@ -84,6 +93,14 @@ function EditorPage({ policy, catalog }: EditorProps) {
 
   const graph = useGraph(draft);
   const inert = useMemo(() => grantsNothing(graph, catalog), [graph, catalog]);
+  const idle = useMemo(() => idleBudgets(graph, catalog), [graph, catalog]);
+  /** The token limit fields of the open side panel. */
+  const tokenLimits = useRef<HTMLDivElement>(null);
+  const openTokenLimits = useCallback((id: string) => {
+    // The panel has to be there before its field can take the focus.
+    flushSync(() => edit((d) => select(d, id)));
+    tokenLimits.current!.querySelector("button")!.focus();
+  }, []);
   const selected = draft.nodes.filter((node) => node.selected);
   const open = selected.length === 1 ? selected[0] : undefined;
   const refusal = failure?.content === content ? failure : undefined;
@@ -236,6 +253,8 @@ function EditorPage({ policy, catalog }: EditorProps) {
             graph={graph}
             catalog={catalog}
             inert={inert}
+            idle={idle}
+            onTokenLimits={openTokenLimits}
             refused={refusal?.block}
             open={open}
             edit={edit}
@@ -248,6 +267,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
               catalog={catalog}
               timezone={draft.timezone}
               missing={inert.get(open.id)}
+              tokenLimits={tokenLimits}
               onSettings={(settings) => edit((d) => changeSettings(d, open.id, settings))}
               onLink={(link) => edit((d) => addLink(d, link))}
               onUnlink={(link) => edit((d) => removeLink(d, link))}

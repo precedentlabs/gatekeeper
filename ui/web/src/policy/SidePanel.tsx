@@ -16,6 +16,7 @@ import {
 } from "@gatekeeper/shared/components/select";
 import { Switch } from "@gatekeeper/shared/components/switch";
 import { Plus, Trash2, TriangleAlert, X } from "lucide-react";
+import type { RefObject } from "react";
 
 import { LimitField } from "../limits/LimitField";
 import { BlockIcon } from "./blocks/BlockIcon";
@@ -46,6 +47,8 @@ type SidePanelProps = {
   timezone: string;
   /** What is missing for the block to grant anything. */
   missing: string | undefined;
+  /** Set to the element around the fields of the token limits. */
+  tokenLimits: RefObject<HTMLDivElement | null>;
   onSettings: (settings: Partial<BlockSettings>) => void;
   onLink: (link: Edge) => void;
   onUnlink: (link: Edge) => void;
@@ -60,6 +63,7 @@ export function SidePanel({
   catalog,
   timezone,
   missing,
+  tokenLimits,
   onSettings,
   onLink,
   onUnlink,
@@ -164,6 +168,33 @@ export function SidePanel({
         initial={4}
         onChange={(concurrency) => onSettings({ concurrency })}
       />
+      <LimitField
+        label="Budget per month (USD)"
+        unit="usd"
+        inherit
+        value={settings.budget}
+        initial={100_000_000}
+        onChange={(budget) => onSettings({ budget })}
+      />
+      <div ref={tokenLimits} className="flex flex-col gap-4">
+        <LimitField
+          label="Input tokens per month"
+          unit="tokens"
+          inherit
+          value={settings.tokens_in}
+          initial={10_000_000}
+          onChange={(tokens_in) => onSettings({ tokens_in })}
+        />
+        <LimitField
+          label="Output tokens per month"
+          unit="tokens"
+          inherit
+          value={settings.tokens_out}
+          initial={1_000_000}
+          onChange={(tokens_out) => onSettings({ tokens_out })}
+        />
+      </div>
+      <p className="text-label text-muted">A monthly limit set in mid-month counts from now on.</p>
       <Field label="QoS class" help="Who goes first when all endpoints are full.">
         {(control) => (
           <Select

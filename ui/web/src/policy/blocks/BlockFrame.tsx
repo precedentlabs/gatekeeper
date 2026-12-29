@@ -18,12 +18,18 @@ type BlockFrameProps = {
   children: ReactNode;
 };
 
+/** One line at the bottom of a block, below its rows. */
+const FOOTER = "flex items-center gap-1.5 px-3 py-1.5 text-micro font-medium last:rounded-b-[9px]";
+
 /** The look all blocks share; adapted from `base-node` and `node-status-indicator` of ui.reactflow.dev. */
 export function BlockFrame({ block, selected, tone, children }: BlockFrameProps) {
-  const { catalog, inert, linkable, refused } = useCanvas();
+  const { catalog, inert, idle, onTokenLimits, linkable, refused } = useCanvas();
   const { name, detail } = describeTarget(block, catalog);
   const grantsNothing = inert.has(block.id);
   const isRefused = refused === block.id;
+  const idleModels = idle.get(block.id);
+  const names = idleModels && [...idleModels].join(", ");
+  const hint = names && `The budget does not limit ${names}. Set token limits.`;
   return (
     <div
       className={cn(
@@ -48,16 +54,31 @@ export function BlockFrame({ block, selected, tone, children }: BlockFrameProps)
         {describeSettings(block.settings).map(([label, value]) => (
           <div key={label} className="flex justify-between gap-3">
             <dt className="shrink-0 text-muted">{label}</dt>
-            <dd className={cn("truncate", value === null ? "text-muted" : "font-medium")}>
+            <dd
+              title={value ?? undefined}
+              className={cn("truncate", value === null ? "text-muted" : "font-medium")}
+            >
               {value ?? "inherits"}
             </dd>
           </div>
         ))}
       </dl>
+      {hint && (
+        <button
+          type="button"
+          title={hint}
+          aria-label={hint}
+          className={cn(FOOTER, "nodrag w-full cursor-pointer bg-warning/10 text-warning")}
+          onClick={() => onTokenLimits(block.id)}
+        >
+          <TriangleAlert className="size-3 shrink-0" />
+          <span className="truncate">budget does not limit {names}</span>
+        </button>
+      )}
       {(grantsNothing || isRefused) && (
         <p
           className={cn(
-            "flex items-center gap-1.5 rounded-b-[9px] px-3 py-1.5 text-micro font-medium",
+            FOOTER,
             isRefused ? "bg-danger/10 text-danger" : "bg-warning/10 text-warning",
           )}
         >

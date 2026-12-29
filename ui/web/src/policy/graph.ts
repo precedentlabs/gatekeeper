@@ -1,7 +1,7 @@
 /** The graph rules of docs/design.md step 5; the server checks the same ones in `gk_policy::validate`. */
-import type { Block, BlockTarget, Edge, Policy } from "@gatekeeper/shared/api";
+import type { Block, BlockTarget, Edge, Model, Policy } from "@gatekeeper/shared/api";
 
-import type { Catalog } from "./catalog";
+import { type Catalog, publishedModels } from "./catalog";
 
 export type Graph = Pick<Policy, "blocks" | "edges">;
 
@@ -132,4 +132,41 @@ export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, strin
       return reason === null ? [] : [[block.id, reason] as const];
     }),
   );
+}
+
+/** A budget counts costs, and a model with no price above 0 has none. */
+const spendsNothing = (model: Model) =>
+  !(model.price_in || model.price_cache_read || model.price_cache_write || model.price_out);
+
+/**
+ * The blocks whose budget does not limit a model at the end of one of their paths, since it spends
+ * nothing and no block of that path limits its tokens, with the names of those models.
+ */
+export function idleBudgets(graph: Graph, catalog: Catalog): Map<string, Set<string>> {
+  const blocks = byId(graph);
+  const targets = (id: string) =>
+    graph.edges.flatMap((edge) => (edge.from === id ? (blocks.get(edge.to) ?? []) : []));
+  const found = new Map<string, Set<string>>();
+
+  for (const subject of graph.blocks) {
+    if (!isSubject(subject) || !exists(subject, catalog)) continue;
+    for (const provider of targets(subject.id)) {
+      if (provider.kind !== "provider") continue;
+      const linked = targets(provider.id);
+      for (const model of publishedModels(catalog, provider.provider_id)) {
+        const own = linked.find((block) => isModel(block, model.id));
+        if (!spendsNothing(model) || (!own && !provider.settings.all_models)) continue;
+        const path = own ? [own, provider, subject] : [provider, subject];
+        /** The block whose value counts, the one nearest the model, unless that is "unlimited". */
+        const limiting = (limit: "budget" | "tokens_in" | "tokens_out") => {
+          const setter = path.find((block) => block.settings[limit] !== null);
+          return typeof setter?.settings[limit] === "number" ? setter : undefined;
+        };
+        const budgeted = limiting("budget");
+        if (!budgeted || limiting("tokens_in") || limiting("tokens_out")) continue;
+        found.set(budgeted.id, (found.get(budgeted.id) ?? new Set()).add(model.public_name));
+      }
+    }
+  }
+  return found;
 }
