@@ -11,11 +11,19 @@ In the examples the server listens on `192.0.2.1:2022` and people reach it at `g
 
 A jail `rustbuild` with a user `builder` who has [rustup](https://rustup.rs) with the stable toolchain,
 and with the packages `git` and `cmake`. Other names: set `BUILD_JAIL` and `BUILD_USER`. The web UI
-needs Node.js and can be built on any computer.
+needs Node.js and can be built on any computer, in a checkout of the revision you install:
+
+```sh
+npm ci --ignore-scripts --prefix ui && npm run build --prefix ui
+tar -C ui/web -czf UI_DIST.tgz dist
+```
 
 ## Jail (once)
 
+As root on the host, in this folder. Take the FreeBSD release of the host.
+
 ```sh
+bastille bootstrap 15.2-STABLE
 bastille create gatekeeper 15.2-STABLE inherit
 bastille pkg gatekeeper install -y sqlite3
 J=/usr/local/bastille/jails/gatekeeper/root
@@ -56,12 +64,24 @@ pass in on $ext_if proto tcp to 192.0.2.1 port 2022 flags S/SA keep state
 ## Update
 
 `/root/deploy-gatekeeper.sh vX.Y.Z UI_DIST.tgz` backs up, installs, restarts and waits for the server's
-greeting. To go back, stop the service, point `/opt/gatekeeper/current` to the earlier release and, if
-the newer version changed the database, restore the backup `gatekeeper-before-…` first.
+greeting. It does not renew itself, the rc script or the backup script: install those again when they
+changed.
+
+To go back to a release in `/opt/gatekeeper/releases`:
+
+```sh
+jexec gatekeeper service gatekeeper stop
+jexec gatekeeper ln -sfh releases/OLD /opt/gatekeeper/current
+jexec gatekeeper service gatekeeper start
+```
+
+If the log then says that the database was written by a newer version of GateKeeper, restore the backup
+`gatekeeper-before-…` of that update as below. Everything since the update is lost with that.
 
 ## Backups
 
 Every night at 03:30, and before each update, to `/var/db/gatekeeper-backups` in the jail, for 14 days.
-They hold the server's keys. Copy them to another machine: these are on the same disks. To restore, stop
+They hold the server's keys, but not the audit export `data/audit.jsonl`. Copy them to another machine:
+these are on the same disks. To restore, stop
 the service, delete `data/gatekeeper.db-wal` and `data/gatekeeper.db-shm`, put the files of the archive
 back (`gatekeeper.toml` in `/var/db/gatekeeper`, the rest in its folder `data`), owned by `gatekeeper`.
