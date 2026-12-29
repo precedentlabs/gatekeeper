@@ -1,44 +1,29 @@
-//! Which headers pass between client and upstream, and the endpoint's own credential.
+//! Which headers pass between client and upstream, and the only place that puts a credential on a
+//! request.
 
-use http::{
-    HeaderMap, HeaderName, HeaderValue,
-    header::{AUTHORIZATION, CONNECTION, InvalidHeaderValue},
-};
+use http::{HeaderMap, HeaderName, HeaderValue, header::CONNECTION};
 
-use crate::catalog::{AuthStyle, Endpoint, Kind};
+use crate::catalog::{Credential, Endpoint, Kind, UserToken};
 
-const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
-
-/// The header that carries `api_key`, if this style sends one. It is marked as sensitive.
-pub fn credential(
-    style: AuthStyle,
-    api_key: &str,
-) -> Result<Option<(HeaderName, HeaderValue)>, InvalidHeaderValue> {
-    let (name, value) = match style {
-        AuthStyle::Bearer => (
-            AUTHORIZATION,
-            HeaderValue::try_from(format!("Bearer {api_key}")),
-        ),
-        AuthStyle::XApiKey => (X_API_KEY, HeaderValue::from_str(api_key)),
-        AuthStyle::None => return Ok(None),
-    };
-    let mut value = value?;
-    value.set_sensitive(true);
-    Ok(Some((name, value)))
-}
 
 /// The headers of the request to `endpoint`: what the client sent, without its credentials and
 /// anything that is about its own connection or identity.
 ///
 /// Nor may it say how to read the body: the endpoint could find another `model` than was checked.
-pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
+///
+/// Where users need a token of their own, a request without `token` has no credential at all.
+pub fn to_upstream(
+    client: &HeaderMap,
+    endpoint: &Endpoint,
+    token: Option<&UserToken>,
+) -> HeaderMap {
     let mut headers = forwarded(client, |name| {
         matches!(
             name,
             "authorization"
-                | "x-api-key"
-                | "api-key"
+                | "ocp-apim-subscription-key"
+                | "x-litellm-claude-connection-token"
                 | "cookie"
                 | "host"
                 | "content-length"
@@ -51,20 +36,30 @@ pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint) -> HeaderMap {
                 | "openai-project"
                 | "forwarded"
         ) || name.starts_with("x-forwarded-")
+            // LiteLLM reads `x-litellm-api-key`, and on pass-through routes `litellm_user_api_key`,
+            // before `authorization`: a client's own key would win over the credential put on the
+            // request.
+            || name.ends_with("api-key")
+            || name.ends_with("api_key")
     });
     if endpoint.kind == Kind::Anthropic {
         headers
             .entry(ANTHROPIC_VERSION)
             .or_insert(HeaderValue::from_static("2023-06-01"));
     }
-    if let Some((name, value)) = &endpoint.credential {
-        headers.insert(name.clone(), value.clone());
+    let credential = match (&endpoint.credential, token) {
+        (Credential::Shared(name, value), _) => Some((name.clone(), value.clone())),
+        (Credential::PerUser(style), Some(token)) => token.header(*style),
+        (Credential::PerUser(_), None) | (Credential::None, _) => None,
+    };
+    if let Some((name, value)) = credential {
+        headers.insert(name, value);
     }
     headers
 }
 
-/// The headers of the answer to the client, without what names the upstream or the operator's
-/// account there. Cross-origin access is never granted, whatever the upstream says.
+/// The headers of the answer to the client, without what names the upstream or the account there.
+/// Cross-origin access is never granted, whatever the upstream says.
 pub fn to_client(upstream: &HeaderMap) -> HeaderMap {
     forwarded(upstream, |name| {
         matches!(
@@ -105,15 +100,15 @@ fn forwarded(headers: &HeaderMap, dropped: impl Fn(&str) -> bool) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::ApiSet;
+    use crate::catalog::{ApiSet, AuthStyle, credential};
 
-    fn endpoint(kind: Kind, style: AuthStyle) -> Endpoint {
+    fn endpoint(kind: Kind, credential: Credential) -> Endpoint {
         Endpoint {
             id: 1,
             name: "e".into(),
             kind,
             base_url: "http://upstream/v1".parse().expect("a URL"),
-            credential: credential(style, "secret").expect("a valid key"),
+            credential,
             apis: ApiSet::default(),
             priority: 0,
             weight: 1,
@@ -134,8 +129,8 @@ mod tests {
             .collect()
     }
 
-    fn sent(client: &[(&'static str, &'static str)], kind: Kind, style: AuthStyle) -> HeaderMap {
-        to_upstream(&map(client), &endpoint(kind, style))
+    fn sent(client: &[(&'static str, &'static str)], kind: Kind) -> HeaderMap {
+        to_upstream(&map(client), &endpoint(kind, Credential::None), None)
     }
 
     #[test]
@@ -144,6 +139,11 @@ mod tests {
             "authorization",
             "x-api-key",
             "api-key",
+            "x-litellm-api-key",
+            "litellm_user_api_key",
+            "x-goog-api-key",
+            "ocp-apim-subscription-key",
+            "x-litellm-claude-connection-token",
             "cookie",
             "host",
             "content-length",
@@ -166,7 +166,7 @@ mod tests {
             "transfer-encoding",
             "upgrade",
         ] {
-            let sent = sent(&[(name, "x")], Kind::Vllm, AuthStyle::None);
+            let sent = sent(&[(name, "x")], Kind::Vllm);
             assert!(sent.is_empty(), "{name}: {sent:?}");
         }
     }
@@ -179,8 +179,10 @@ mod tests {
             ("anthropic-beta", "b"),
             ("x-forwarded", "x"),
             ("accept", "text/event-stream"),
+            ("x-litellm-tags", "a"),
+            ("x-api-key-hint", "x"),
         ];
-        assert_eq!(sent(&client, Kind::Vllm, AuthStyle::None), map(&client));
+        assert_eq!(sent(&client, Kind::Vllm), map(&client));
     }
 
     #[test]
@@ -193,33 +195,73 @@ mod tests {
             ("x-kept", "3"),
         ]);
         let kept = map(&[("x-kept", "3")]);
-        let vllm = endpoint(Kind::Vllm, AuthStyle::None);
-        assert_eq!(to_upstream(&headers, &vllm), kept);
+        let vllm = endpoint(Kind::Vllm, Credential::None);
+        assert_eq!(to_upstream(&headers, &vllm, None), kept);
         assert_eq!(to_client(&headers), kept);
     }
 
     #[test]
-    fn only_the_endpoints_credential_is_sent() {
-        let client = [("authorization", "Bearer mine"), ("x-api-key", "mine")];
-        for (style, expected) in [
+    fn only_the_credential_that_belongs_to_the_request_is_sent() {
+        use AuthStyle::{Bearer, XApiKey};
+        let shared = |style| {
+            let header = credential(style, "secret").expect("a valid key");
+            let (name, value) = header.expect("a header");
+            Credential::Shared(name, value)
+        };
+        let client = map(&[("authorization", "Bearer mine"), ("x-api-key", "mine")]);
+        let token = UserToken::new(1, "own").expect("a valid token");
+        let bearer = |value| map(&[("authorization", value)]);
+        let x_api_key = |value| map(&[("x-api-key", value)]);
+        let nothing = HeaderMap::new;
+        // Without and with a token of the user.
+        for (case, credential, without, with) in [
+            ("none", Credential::None, nothing(), nothing()),
             (
-                AuthStyle::Bearer,
-                map(&[("authorization", "Bearer secret")]),
+                "shared bearer",
+                shared(Bearer),
+                bearer("Bearer secret"),
+                bearer("Bearer secret"),
             ),
-            (AuthStyle::XApiKey, map(&[("x-api-key", "secret")])),
-            (AuthStyle::None, HeaderMap::new()),
+            (
+                "shared x-api-key",
+                shared(XApiKey),
+                x_api_key("secret"),
+                x_api_key("secret"),
+            ),
+            (
+                "per user bearer",
+                Credential::PerUser(Bearer),
+                nothing(),
+                bearer("Bearer own"),
+            ),
+            (
+                "per user x-api-key",
+                Credential::PerUser(XApiKey),
+                nothing(),
+                x_api_key("own"),
+            ),
+            (
+                "per user without authentication",
+                Credential::PerUser(AuthStyle::None),
+                nothing(),
+                nothing(),
+            ),
         ] {
-            let sent = sent(&client, Kind::Custom, style);
-            assert_eq!(sent, expected, "{style:?}");
-            assert!(sent.values().all(HeaderValue::is_sensitive), "{style:?}");
+            let endpoint = endpoint(Kind::Custom, credential);
+            for (token, expected) in [(None, without), (Some(&token), with)] {
+                let sent = to_upstream(&client, &endpoint, token);
+                assert_eq!(sent, expected, "{case}, token: {}", token.is_some());
+                assert!(sent.values().all(HeaderValue::is_sensitive), "{case}");
+            }
         }
-        assert!(credential(AuthStyle::Bearer, "a\nb").is_err());
+        assert!(matches!(credential(AuthStyle::None, "secret"), Ok(None)));
+        assert!(credential(Bearer, "a\nb").is_err());
     }
 
     #[test]
     fn anthropic_requests_have_a_version() {
         let version = |client: &[_], kind| {
-            let sent = sent(client, kind, AuthStyle::None);
+            let sent = sent(client, kind);
             sent.get(ANTHROPIC_VERSION)
                 .map(|version| version.to_str().expect("text").to_owned())
         };

@@ -1,4 +1,5 @@
-//! `GET /v1/models`: what the user has a path to, also outside the time windows.
+//! `GET /v1/models`: what the user has a path to and [`user_lists::Shown`] shows, also outside the
+//! time windows.
 
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use axum::{
 use serde::Serialize;
 
 use super::find_model;
-use crate::{catalog::Model, error::ApiError, ssh::Identity, state::AppState};
+use crate::{
+    catalog::Model, discovery::user_lists, error::ApiError, ssh::Identity, state::AppState,
+};
 
 #[derive(Serialize)]
 struct List<'a> {
@@ -46,11 +49,13 @@ pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
 ) -> Response {
-    let live = state.live.load();
+    let live = state.live.load_full();
+    let user = identity.user_id;
+    let shown = user_lists::shown(&state, &live, user).await;
     let mut data: Vec<_> = live
         .catalog
         .models()
-        .filter(|model| live.policy.can_use(identity.user_id, model.id))
+        .filter(|model| live.policy.can_use(user, model.id) && shown.shows(model))
         .map(|model| Listed::new(model))
         .collect();
     data.sort_unstable_by_key(|model| model.id);
@@ -68,6 +73,6 @@ pub(super) async fn get(
 ) -> Result<Response, ApiError> {
     let Path(name) = name.map_err(|_| ApiError::ModelNotFound)?; // it is not UTF-8
     let live = state.live.load();
-    let model = find_model(&state, &live, &identity, &name)?;
+    let (model, _) = find_model(&state, &live, &identity, &name)?;
     Ok(Json(Listed::new(model)).into_response())
 }

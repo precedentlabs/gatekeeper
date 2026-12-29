@@ -61,7 +61,7 @@ const OPENROUTER: &str = "openrouter:";
 /// The parameter to blame for such a tool.
 const OPENROUTER_TOOL: &str = r#"type "openrouter:…""#;
 /// Fields that go around the policy: a provider runs another model or adapter than `model` by them;
-/// continues, by `thread`, a conversation stored under the key that all users share; or, by
+/// continues, by `thread`, a conversation stored under a key that users may share; or, by
 /// `request_id`, stores a response under an id that may be another user's.
 const REFUSED: [&str; 8] = [
     "models",

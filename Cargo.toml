@@ -74,6 +74,15 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 uuid = { version = "1.30.0", features = ["serde", "v4"] }
 zeroize = { version = "1.9.2", features = ["serde"] }
 
+# Development and test builds: line tables only for our crates, optimised dependencies without
+# debug info. Keeps target folders small and tests fast.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
 # What is shipped. Panics still unwind: a failed database job must not end the server.
 [profile.release]
 lto = "fat"

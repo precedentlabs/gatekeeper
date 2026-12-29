@@ -108,6 +108,11 @@ flowchart TB
   is full, requests wait up to 30 seconds and are served `high` before `normal` before `low`.
 - **Cost is reported, never limited.** You enter prices per model and endpoint and see tokens and
   cost per user, model and provider. A spending limit belongs in a system behind GateKeeper.
+- **A provider can ask for each user's own token.** Behind a system such as LiteLLM, which tracks
+  usage and sets limits per key, turn on "Per-user token required": requests then carry the calling
+  user's token instead of the shared API key. Users set it once on the Models page, or an admin does
+  it for them; their tools still need no token. Models that the provider does not list for a user's
+  token are not shown to that user.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-dark.webp">
@@ -165,8 +170,8 @@ invite and an **everyday** invite. Each works once, for 72 hours.
 - **Running.** `serve` runs in the foreground and ends with its terminal or SSH session, so run it
   under your system's service manager.
 - **Backup.** Stop the server and copy `gatekeeper.toml` and the whole `data` folder.
-- **Secrets.** `data/master.key` decrypts the stored provider keys. On Windows the files take over the
-  folder's access rights, so choose a folder that other users cannot read.
+- **Secrets.** `data/master.key` decrypts the stored provider keys and user tokens. On Windows the
+  files take over the folder's access rights, so choose a folder that other users cannot read.
 
 ### 2. Admin
 
@@ -292,15 +297,17 @@ and who changed the rules.
 </picture>
 
 - **Identity and admin rights belong to keys.** Admin is a property of one key: the same person's
-  everyday key cannot manage anything. The GateKeeper clients require a passphrase for an admin key
-  and never remember it.
+  everyday key can change nothing but that person's own provider tokens. The GateKeeper clients
+  require a passphrase for an admin key and never remember it.
 - **Audit log:** accepted and refused logins, refused model requests, blocked web requests and every
-  change to users, keys, invites, groups, providers, models, prices and policies, with old and new
-  values. A change and its entry are written in one transaction. Every admitted request is recorded
-  too, with its connection, address, client program, sizes, tokens and cost.
-- **Metadata only:** prompt and response text is never stored or logged. API keys, invite codes and
-  passphrases never appear in the audit log, the export or the server's log. Provider API keys are
-  stored encrypted (AES-256-GCM); of an invite code only a hash is stored.
+  change to users, keys, invites, user tokens, groups, providers, models, prices and policies, with
+  old and new values; of a provider API key or user token only that it changed. A change and its
+  entry are written in one transaction. Every admitted request is recorded too, with its connection,
+  address, client program, sizes, tokens and cost.
+- **Metadata only:** prompt and response text is never stored or logged. API keys, user tokens,
+  invite codes and passphrases never appear in the audit log, the export or the server's log.
+  Provider API keys and user tokens are stored encrypted (AES-256-GCM) and never shown again; of an
+  invite code only a hash is stored.
 - **Tamper evidence:** each audit entry carries a SHA-384 hash over the one before it.
   `gatekeeper audit verify` names the first broken entry. Someone who controls the server could
   rebuild the chain or cut off its end; only an exported copy reveals that.
@@ -403,7 +410,8 @@ Client and server offer exactly these and nothing else.
 - **Tools that call models from their vendor's servers**, such as Cursor, cannot reach a port on your
   computer.
 - **Provider features change.** GateKeeper refuses the request fields it knows to select another
-  model. If a model must stay closed, restrict the provider's API key as well.
+  model. If a model must stay closed, restrict the provider's API key, or with per-user tokens
+  each user's token, as well.
 
 ## Development
 

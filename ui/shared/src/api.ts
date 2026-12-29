@@ -19,7 +19,7 @@ export type ApiErrorBody = {
   };
 };
 
-// Own account: /me, /me/models, /me/usage, /me/keys
+// Own account: /me, /me/models, /me/usage, /me/keys, /me/tokens
 
 export type Me = {
   user_id: number;
@@ -52,6 +52,23 @@ export type MyModel = {
   provider: string;
   paths: PathLimits[];
 };
+
+// User tokens: /me/tokens, /admin/users/{id}/tokens, for providers with `per_user_token`
+
+/** No answer holds the token itself. */
+export type ProviderToken = {
+  provider_id: number;
+  provider: string;
+  /** A policy lets the user reach a published model of the provider. */
+  has_access: boolean;
+  /** `null` without a usable token. */
+  set_at: number | null;
+};
+
+export type TokenInput = { token: string };
+
+/** What the provider says to the stored token now; `unknown` when it does not tell. */
+export type TokenCheck = { outcome: "accepted" | "refused" | "unknown" };
 
 // Usage: /me/usage, /admin/usage
 
@@ -152,9 +169,23 @@ export type EndpointCreate = EndpointUpdate & Pick<Endpoint, "provider_id">;
 export type EndpointTest = { reachable: boolean; status: number | null; duration_ms: number };
 
 /** `waiting` counts requests queued because every usable endpoint is full. */
-export type Provider = { id: number; name: string; waiting: number; endpoints: Endpoint[] };
+export type Provider = {
+  id: number;
+  name: string;
+  /** Requests carry each user's own token instead of the endpoints' API keys. */
+  per_user_token: boolean;
+  /** `null` until the switch is first turned on; never changes after that. */
+  tokens_on_new_host: OnNewHost | null;
+  /** Enabled users who may use its models but have no usable token, by username. */
+  tokens_missing: { user_id: number; username: string }[];
+  waiting: number;
+  endpoints: Endpoint[];
+};
 
-export type ProviderInput = Pick<Provider, "name">;
+/** What an endpoint saved at a new scheme, host or port does to the stored user tokens. */
+export type OnNewHost = "delete" | "keep";
+
+export type ProviderInput = Pick<Provider, "name" | "per_user_token" | "tokens_on_new_host">;
 
 // Models: /admin/models. Prices are written only through /admin/prices.
 
@@ -260,11 +291,15 @@ export type MergedDetail = { reason: string; since: number };
 /** The merged entry that all further sources of a kind share once too many are being counted. */
 export type TooManySources = { reason: "too_many_sources"; since: number };
 
+/** The changed fields: `old` is `null` for a creation, `new` for a deletion. */
+type Changes = { old: Record<string, unknown> | null; new: Record<string, unknown> | null };
+
 /**
  * `detail` of each event kind. Time, actor, key fingerprint, connection id and IP are fields of the
  * event itself. `target` names what the event is about: the attempted username of `login.refused`,
  * the username of a `login.burst` counted by username, the invited user of `invite.*`, the changed
- * object of `admin.changed` and the requested model of `access.refused`; otherwise it is `null`.
+ * object of `admin.changed`, the `<username>/<provider>` of `token.changed` and the requested model
+ * of `access.refused`; otherwise it is `null`.
  */
 export type AuditDetails = {
   "login.accepted": { client_version: string; is_admin: boolean; new_ip: boolean };
@@ -299,20 +334,23 @@ export type AuditDetails = {
   "guard.blocked":
     { reason: "host" | "origin" | "csrf"; value?: string; since?: number } | TooManySources;
   "admin.denied": { method: string; path: string } | MergedDetail;
-  /**
-   * The changed fields. `old` is `null` for a creation, `new` for a deletion. An API key appears
-   * only as `api_key: "changed"` in `new`.
-   */
-  "admin.changed": {
+  /** An API key appears only as `api_key: "changed"` in `new`. */
+  "admin.changed": Changes & {
     object:
       "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting";
-    old: Record<string, unknown> | null;
-    new: Record<string, unknown> | null;
   };
+  /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
+  "token.changed": Changes & { object: "token" };
   "access.refused":
     | {
         reason:
-          "unknown_model" | "not_allowed" | "outside_window" | "rate" | "streams" | "endpoint_busy";
+          | "unknown_model"
+          | "not_allowed"
+          | "outside_window"
+          | "rate"
+          | "streams"
+          | "endpoint_busy"
+          | "no_token";
         since?: number;
       }
     | TooManySources;
@@ -389,6 +427,8 @@ export type AccessModel = {
   /** The allowed hours in words, such as `always` or `mon-fri 08:00-18:00 Europe/Berlin`. */
   windows: string;
   qos: Qos;
+  /** The provider requires a token of the user's own, and there is no usable one. */
+  token_missing: boolean;
 };
 
 export type AccessUser = {

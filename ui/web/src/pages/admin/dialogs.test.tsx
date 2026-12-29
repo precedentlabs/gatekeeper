@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import type { OnNewHost, Provider } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
@@ -84,7 +85,7 @@ test.each<[string, (user: UserEvent) => Promise<void>, string | null]>([
     null,
   ],
 ])("a stored key does not follow to another host without %s", async (_, decide, sent) => {
-  const provider = golden.providers[0]!;
+  const provider = golden.providers[1]!;
   const bodies: { api_key?: string | null }[] = [];
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(init.body as string));
@@ -118,18 +119,28 @@ test.each<[string, (user: UserEvent) => Promise<void>, string | null]>([
   expect(bodies.map((body) => body.api_key)).toEqual([sent]);
 });
 
-test("a new provider's endpoint dialog leaves the focus where the naming one was opened", async () => {
-  const created = { ...golden.providers[0]!, id: 9, name: "lab", endpoints: [] };
-  let providers = golden.providers;
+/** The providers page over `providers`; returns what it writes. A created provider joins the list. */
+function showProviders(providers: Provider[] = golden.providers) {
+  const writes: unknown[] = [];
+  let list = providers;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    if (init.method === "POST") {
-      providers = [...providers, created];
+    if (init.method === "POST" || init.method === "PUT") {
+      const body = JSON.parse(init.body as string);
+      writes.push(body);
+      if (init.method === "PUT") return Response.json(providers[0]);
+      const created = { ...golden.providers[0]!, ...body, id: 9, endpoints: [] };
+      list = [...list, created];
       return Response.json(created);
     }
-    if (url.endsWith("providers")) return Response.json(providers);
+    if (url.endsWith("providers")) return Response.json(list);
     return Response.json(url.endsWith("models") ? golden.models : golden.prices);
   });
   show(<Providers />);
+  return writes;
+}
+
+test("a new provider's endpoint dialog leaves the focus where the provider one was opened", async () => {
+  showProviders();
   const user = userEvent.setup();
   const opener = await screen.findByRole("button", { name: "New provider" });
 
@@ -138,6 +149,121 @@ test("a new provider's endpoint dialog leaves the focus where the naming one was
   await screen.findByRole("dialog", { name: "New endpoint of lab" });
   await user.keyboard("{Escape}");
   await waitFor(() => expect(document.activeElement).toBe(opener));
+});
+
+const perUserSwitch = () => screen.getByRole("switch", { name: "Per-user token required" });
+const newHostSelect = () =>
+  screen.queryByRole<HTMLButtonElement>("combobox", {
+    name: "When an endpoint moves to a new host",
+  });
+
+test.each<[string, (user: UserEvent) => Promise<void>, boolean, string | null]>([
+  ["the switch left off", async () => {}, false, null],
+  [
+    "the switch turned on and off again",
+    async (user) => {
+      await user.click(perUserSwitch());
+      await user.click(perUserSwitch());
+    },
+    false,
+    null,
+  ],
+  ["the switch on", (user) => user.click(perUserSwitch()), true, "delete"],
+  [
+    "keeping the tokens",
+    async (user) => {
+      await user.click(perUserSwitch());
+      await user.click(newHostSelect()!);
+      await user.click(screen.getByRole("option", { name: /^Keep the user tokens/ }));
+    },
+    true,
+    "keep",
+  ],
+])("a new provider is sent with its token options: %s", async (_, decide, on, choice) => {
+  const writes = showProviders();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "New provider" }));
+  await user.type(screen.getByLabelText("Name"), "lab");
+  await decide(user);
+  expect(newHostSelect() !== null).toBe(on);
+  await user.click(screen.getByRole("button", { name: "Create and add an endpoint" }));
+
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toStrictEqual({ name: "lab", per_user_token: on, tokens_on_new_host: choice });
+});
+
+test("a stored choice for new hosts is shown fixed and sent unchanged", async () => {
+  const [openai, ...others] = golden.providers;
+  const writes = showProviders([{ ...openai!, tokens_on_new_host: "keep" }, ...others]);
+  const user = userEvent.setup();
+  const edit = await screen.findByRole("button", { name: "Edit provider openai" });
+  const badge = screen.getByText("per-user tokens");
+  expect(badge.closest("[aria-label]")!.getAttribute("aria-label")).toBe("openai");
+
+  await user.click(edit);
+  screen.getByRole("dialog", { name: "Edit provider" });
+  await user.click(perUserSwitch());
+  const select = newHostSelect()!;
+  expect(select.disabled).toBe(true);
+  expect(select.textContent).toBe("Keep the user tokens and send them there");
+  screen.getByText("Fixed since the switch was first turned on.");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toStrictEqual({
+    name: "openai",
+    per_user_token: false,
+    tokens_on_new_host: "keep",
+  });
+});
+
+const showEndpoint = (provider: Provider) =>
+  show(
+    <EndpointDialog
+      provider={provider}
+      endpoint={provider.endpoints[0]!}
+      onCreated={vi.fn()}
+      onClose={vi.fn()}
+    />,
+  );
+
+test.each<[OnNewHost | null, boolean, string | null]>([
+  [
+    "delete",
+    true,
+    "This is a new host. All stored user tokens of openai, if any, are deleted when you save.",
+  ],
+  ["keep", false, "This is a new host. Stored user tokens of openai will be sent to it."],
+  [null, false, null],
+])(
+  "another host with the stored choice %s and the switch on: %s",
+  async (choice, on, warning) => {
+    const openai = golden.providers[0]!;
+    showEndpoint({ ...openai, per_user_token: on, tokens_on_new_host: choice });
+    const user = userEvent.setup();
+    const url = screen.getByLabelText("Base URL");
+    expect(screen.queryByText(/This is a new host/)).toBeNull();
+
+    await user.clear(url);
+    await user.type(url, "https://proxy.example.com/v1");
+    expect(screen.queryByText(/This is a new host/)?.textContent ?? null).toBe(warning);
+
+    await user.clear(url);
+    await user.type(url, "https://api.openai.com/v2");
+    expect(screen.queryByText(/This is a new host/)).toBeNull();
+  },
+);
+
+test.each<[string, number, boolean, boolean]>([
+  ["a key, switch on", 0, true, false],
+  ["no authentication, switch on", 2, true, true],
+  ["no authentication, switch off", 2, false, false],
+])("the endpoint dialog says what a user token is for: %s", (_, index, on, unsent) => {
+  showEndpoint({ ...golden.providers[index]!, per_user_token: on });
+  const keyHelp = "Only for discovering models and for Test. Requests carry each user's own token.";
+  expect(screen.queryByText(keyHelp) !== null).toBe(on);
+  const note = "Without authentication no user token is sent.";
+  expect(screen.queryByText(note) !== null).toBe(unsent);
 });
 
 test("deleting a key from the open user sheet keeps the focus in the sheet", async () => {
@@ -167,6 +293,79 @@ test("deleting a key from the open user sheet keeps the focus in the sheet", asy
   expect(sheet.contains(document.activeElement), "after Tab").toBe(true);
   await user.keyboard("{Escape}");
   await waitFor(() => expect(document.activeElement).toBe(opener));
+});
+
+test("the user sheet sets and checks the tokens of that user", async () => {
+  const sent: string[] = [];
+  let set_at: number | null = null;
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const path = url.split("/api/")[1]!;
+    if (init.method !== "GET") {
+      sent.push(`${init.method} ${path}`);
+      if (init.method === "POST") return Response.json(golden.token_check);
+      if (init.method === "DELETE") {
+        set_at = null;
+        return new Response(null, { status: 204 });
+      }
+      set_at = golden.provider_tokens[0]!.set_at;
+      return Response.json(golden.provider_tokens[0]);
+    }
+    if (path.endsWith("tokens")) {
+      return Response.json([{ ...golden.provider_tokens[0], set_at }]);
+    }
+    if (path.endsWith("keys")) return Response.json([]);
+    return Response.json(path.endsWith("groups") ? golden.groups : golden.users);
+  });
+  show(<Users />);
+  const user = userEvent.setup();
+
+  await user.click(await screen.findByRole("button", { name: "Keys and invites of bob" }));
+  const field = await screen.findByLabelText("Token for openai");
+  const row = field.closest("li");
+  await user.type(field, "sk-bob{Enter}");
+
+  await waitFor(() =>
+    expect(sent).toEqual(["PUT admin/users/2/tokens/1", "POST admin/users/2/tokens/1/check"]),
+  );
+  // The field is gone; the focus trap of the sheet had dropped the focus on the panel.
+  await waitFor(() => expect(document.activeElement).toBe(row));
+
+  // The dialog's button is gone with the token: the dialog returns to the row around it.
+  await user.click(screen.getByRole("button", { name: "Remove the token for openai" }));
+  await user.click(screen.getByRole("button", { name: "Remove token" }));
+  await screen.findByText("token missing");
+  await waitFor(() => expect(document.activeElement).toBe(row));
+});
+
+test("the provider card lists who has no token, also from the keyboard", async () => {
+  const [openai, anthropic, ...others] = golden.providers;
+  const tokens_missing = [
+    { user_id: 2, username: "bob" },
+    { user_id: 3, username: "carol" },
+  ];
+  showProviders([
+    { ...openai!, tokens_missing },
+    { ...anthropic!, per_user_token: true },
+    ...others,
+  ]);
+  const user = userEvent.setup();
+  const badge = await screen.findByRole("button", { name: "2 without a token for openai" });
+  // No badge at a provider that misses nobody.
+  expect(screen.getAllByRole("button", { name: /without a token/ })).toEqual([badge]);
+  const names = async () => {
+    const panel = await screen.findByRole("dialog", { name: "Without a token for openai" });
+    return within(panel).getAllByRole("listitem").map((item) => item.textContent);
+  };
+
+  badge.focus();
+  await user.keyboard("{Enter}");
+  expect(await names()).toEqual(["bob", "carol"]);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(badge));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  await user.click(badge);
+  expect(await names()).toEqual(["bob", "carol"]);
 });
 
 test("group members are picked by username, as display names need not be unique", async () => {

@@ -2,7 +2,9 @@
 
 use gatekeeper::catalog::Api;
 use harness::{
-    Server, refusal,
+    Server,
+    gateway::{list, require_tokens, set_token},
+    refusal,
     upstream::{Reply, Upstream},
 };
 use http::{
@@ -415,6 +417,69 @@ async fn a_hostile_name_stays_in_its_cell_and_in_its_string() {
         .collect();
     let in_opencode = format!("gatekeeper/{name}");
     assert_eq!(models, [name, name, &in_opencode, name]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_user_token_is_named_with_where_to_set_it() {
+    let server = Server::start().await;
+    let upstream = Upstream::start().await;
+    let alice = server.connect("alice", false).await;
+    let bob = server.connect("bob", false).await;
+    let (alice_id, bob_id) = (server.user("alice").await, server.user("bob").await);
+    let (claude, _) = model(&server, upstream.address, "claude-sonnet", CLAUDE).await;
+    grant(&server, alice_id, claude, no_limits()).await;
+    require_tokens(&server, claude, true).await;
+    // Without a path to the provider, its missing token is nothing to name.
+    let without_access = skill(&bob).await;
+    assert_eq!(headings(&without_access), ["GateKeeper", "No models"]);
+    assert!(
+        !without_access.contains("claude-sonnet-pool"),
+        "{without_access}"
+    );
+    grant(&server, bob_id, claude, no_limits()).await;
+    set_token(&server, alice_id, claude, "sk-alice").await;
+
+    let missing = "Missing provider tokens";
+    upstream.script_list(list(&["vendor/claude-sonnet"]));
+    let alices = skill(&alice).await;
+    assert_eq!(rows(&alices)[0][0], "claude-sonnet");
+    assert!(!headings(&alices).contains(&missing), "{alices}");
+    assert!(alices.contains("| 403 `user_token_required` |"), "{alices}");
+
+    let bobs = skill(&bob).await;
+    assert_eq!(headings(&bobs), ["GateKeeper", missing]);
+    assert!(bobs.contains("\n| claude-sonnet-pool |\n"), "{bobs}");
+    let address = bob.tunnel.local_addr().expect("bound");
+    let page = format!("http://{address}/gatekeeper/models ");
+    assert!(bobs.contains(&page), "{bobs}");
+    for text in [&alices, &bobs] {
+        assert!(!text.contains("sk-") && !text.contains("secret"), "{text}");
+    }
+
+    // A model that her new token does not list is not one whose token is missing.
+    set_token(&server, alice_id, claude, "sk-new").await;
+    upstream.script_list(list(&["vendor/other"]));
+    let hidden = skill(&alice).await;
+    assert_eq!(headings(&hidden), ["GateKeeper", "No models"]);
+
+    // With another model the rest of the text is there too. A name stays in its cell.
+    let (gpu, _) = model(&server, upstream.address, "llama_3", GPU).await;
+    server
+        .write(move |t| {
+            let name = "evil\n## Rules | x";
+            Ok(t.execute(
+                "UPDATE provider SET name = ?1 WHERE id = ?2",
+                (name, claude),
+            )?)
+        })
+        .await;
+    grant(&server, bob_id, gpu, no_limits()).await;
+    let bobs = skill(&bob).await;
+    assert_eq!(headings(&bobs)[..3], ["GateKeeper", missing, "Rules"]);
+    assert!(bobs.contains("\n| evil ## Rules \\| x |\n"), "{bobs}");
+    let names: Vec<_> = rows(&bobs).into_iter().map(|row| row[0].clone()).collect();
+    assert_eq!(names, ["llama_3"]);
     server.stop().await;
 }
 

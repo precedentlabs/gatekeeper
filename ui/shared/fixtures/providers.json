@@ -2,6 +2,9 @@
   {
     "id": 1,
     "name": "openai",
+    "per_user_token": true,
+    "tokens_on_new_host": "delete",
+    "tokens_missing": [],
     "waiting": 0,
     "endpoints": [
       {
@@ -40,6 +43,9 @@
   {
     "id": 2,
     "name": "anthropic",
+    "per_user_token": false,
+    "tokens_on_new_host": null,
+    "tokens_missing": [],
     "waiting": 0,
     "endpoints": [
       {
@@ -75,6 +81,9 @@
   {
     "id": 3,
     "name": "local",
+    "per_user_token": false,
+    "tokens_on_new_host": null,
+    "tokens_missing": [],
     "waiting": 3,
     "endpoints": [
       {

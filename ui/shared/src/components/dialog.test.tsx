@@ -90,6 +90,62 @@ test("closing returns the focus to the opener, also after one dialog hands over"
   await waitFor(() => expect(document.activeElement).toBe(opener));
 });
 
+test.each([
+  ["opener", "group"],
+  ["row", "main"],
+])("a deleted %s leaves the focus to the %s around it", async (gone, around) => {
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [deleted, setDeleted] = useState(false);
+    return (
+      <>
+        <main>
+          {!(deleted && gone === "row") && (
+            <div role="group" aria-label="Row" tabIndex={-1}>
+              {!deleted && (
+                <button type="button" onClick={() => setOpen(true)}>
+                  Remove
+                </button>
+              )}
+            </div>
+          )}
+        </main>
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle>Remove</DialogTitle>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleted(true);
+                setOpen(false);
+              }}
+            >
+              Confirm
+            </button>
+          </DialogContent>
+        </Dialog>
+      </>
+    );
+  }
+  const user = userEvent.setup();
+  render(<Host />);
+  const opener = screen.getByRole("button", { name: "Remove" });
+
+  await user.click(opener);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+
+  await user.click(opener);
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  const back = screen.getByRole(around);
+  await waitFor(() => expect(document.activeElement).toBe(back));
+
+  // Only `<main>` stops being focusable, so that a click on its text does not focus it.
+  await user.tab();
+  expect(document.activeElement).not.toBe(back);
+  expect(back.hasAttribute("tabindex")).toBe(around === "group");
+});
+
 test("a click beside a form leaves it open, Escape closes it", async () => {
   const onClose = vi.fn();
   // Radix blocks pointer events on the page behind a dialog.

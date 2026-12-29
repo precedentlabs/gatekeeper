@@ -14,7 +14,9 @@ import type {
   Policy,
   PriceListing,
   Provider,
+  ProviderToken,
   Settings,
+  TokenCheck,
   UsageBucket,
   User,
   UserKey,
@@ -268,6 +270,9 @@ export const golden = {
     {
       id: 1,
       name: "openai",
+      per_user_token: true,
+      tokens_on_new_host: "delete",
+      tokens_missing: [],
       waiting: 0,
       endpoints: [
         {
@@ -295,6 +300,9 @@ export const golden = {
     {
       id: 2,
       name: "anthropic",
+      per_user_token: false,
+      tokens_on_new_host: null,
+      tokens_missing: [],
       waiting: 0,
       endpoints: [
         {
@@ -322,6 +330,9 @@ export const golden = {
     {
       id: 3,
       name: "local",
+      per_user_token: false,
+      tokens_on_new_host: null,
+      tokens_missing: [],
       waiting: 3,
       endpoints: [
         {
@@ -361,6 +372,12 @@ export const golden = {
       ],
     },
   ] satisfies Provider[],
+
+  provider_tokens: [
+    { provider_id: 1, provider: "openai", has_access: false, set_at: 1_798_455_600_000 },
+  ] satisfies ProviderToken[],
+
+  token_check: { outcome: "accepted" } satisfies TokenCheck,
 
   endpoint_test: { reachable: true, status: 200, duration_ms: 143 } satisfies EndpointTest,
 
@@ -657,6 +674,13 @@ export const golden = {
   audit_page: {
     events: [
       auditEvent(
+        1051,
+        0.25,
+        "token.changed",
+        { object: "token", old: null, new: { token: "set" } },
+        { ...alice, severity: "warning", target: "bob/openai" },
+      ),
+      auditEvent(
         1050,
         0.2,
         "login.accepted",
@@ -894,6 +918,7 @@ export const golden = {
             concurrency: 4,
             windows: "always",
             qos: "high",
+            token_missing: false,
           },
           {
             public_name: "qwen3-coder",
@@ -905,6 +930,7 @@ export const golden = {
             concurrency: null,
             windows: "always",
             qos: "normal",
+            token_missing: false,
           },
         ],
       },
@@ -945,6 +971,7 @@ export const golden = {
             concurrency: 4,
             windows: "always",
             qos: "high",
+            token_missing: false,
           },
           {
             public_name: "qwen3-coder",
@@ -956,6 +983,7 @@ export const golden = {
             concurrency: null,
             windows: "always",
             qos: "normal",
+            token_missing: false,
           },
           {
             public_name: "qwen3-coder",
@@ -967,6 +995,7 @@ export const golden = {
             concurrency: 16,
             windows: "mon-fri 22:00-06:00; sat, sun 00:00-00:00 UTC",
             qos: "low",
+            token_missing: false,
           },
         ],
       },

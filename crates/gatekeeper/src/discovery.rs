@@ -1,5 +1,7 @@
 //! Asks endpoints which models they serve. Admins publish them; nothing here does.
 
+pub mod user_lists;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -17,7 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    catalog::{Endpoint, Kind},
+    catalog::{Endpoint, Kind, UserToken},
     error::ApiError,
     proxy::{headers, upstream},
     state::AppState,
@@ -25,7 +27,6 @@ use crate::{
 };
 
 const INTERVAL: Duration = Duration::from_mins(5);
-/// For the whole answer.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The list of `OpenRouter`, with hundreds of models and long descriptions, has about 1 MiB.
 const MAX_BODY: usize = 8 << 20;
@@ -44,7 +45,15 @@ struct Listed {
     id: String,
 }
 
-/// Why no models were found. `NoAnswer` can quote the endpoint, and so its API key: only `log` reads it.
+/// The models an endpoint listed.
+struct Found {
+    names: Vec<String>,
+    /// There are no more than these.
+    is_complete: bool,
+}
+
+/// Why no models were found. `NoAnswer` can quote the endpoint, and so its API key or a user's token:
+/// only `log` reads it.
 enum Failure {
     NoAnswer(reqwest::Error),
     Refused(StatusCode),
@@ -77,20 +86,20 @@ pub async fn run(state: Arc<AppState>, stop: CancellationToken) {
 /// Asks one endpoint now, also a disabled one, and stores what it lists.
 pub async fn discover(state: &AppState, endpoint_id: i64) -> Result<(), ApiError> {
     let endpoint = load(state, endpoint_id).await?;
-    let names = list(state, &endpoint)
+    let found = list(state, &endpoint, None, TIMEOUT)
         .await
-        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, failure)))?;
-    save(state, endpoint_id, names).await
+        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, None, failure)))?;
+    save(state, endpoint_id, found).await
 }
 
 /// Sends the request that [`discover`] sends, without reading the answer.
 pub async fn test(state: &AppState, endpoint_id: i64) -> Result<Test, ApiError> {
     let endpoint = load(state, endpoint_id).await?;
     let start = Instant::now();
-    let status = match request(state, &endpoint).send().await {
+    let status = match request(state, &endpoint, None, TIMEOUT).send().await {
         Ok(answer) => Some(answer.status()),
         Err(error) => {
-            log(&endpoint, Failure::NoAnswer(error));
+            log(&endpoint, None, Failure::NoAnswer(error));
             None
         }
     };
@@ -110,8 +119,8 @@ async fn discover_all(state: &AppState) -> Result<(), ApiError> {
         .await?;
     stream::iter(endpoints.into_iter().filter(|endpoint| endpoint.enabled))
         .for_each_concurrent(PARALLEL, async |endpoint| {
-            match list(state, &endpoint).await {
-                Ok(names) => match save(state, endpoint.id, names).await {
+            match list(state, &endpoint, None, TIMEOUT).await {
+                Ok(found) => match save(state, endpoint.id, found).await {
                     Ok(()) | Err(ApiError::NotFound) => {} // deleted meanwhile
                     Err(error) => {
                         let error = format!("{:#}", anyhow::Error::from(error));
@@ -119,7 +128,7 @@ async fn discover_all(state: &AppState) -> Result<(), ApiError> {
                     }
                 },
                 Err(failure) => {
-                    log(&endpoint, failure);
+                    log(&endpoint, None, failure);
                 }
             }
         })
@@ -135,16 +144,25 @@ async fn load(state: &AppState, endpoint_id: i64) -> Result<Endpoint, ApiError> 
         .await
 }
 
-async fn save(state: &AppState, endpoint_id: i64, names: Vec<String>) -> Result<(), ApiError> {
+async fn save(state: &AppState, endpoint_id: i64, found: Found) -> Result<(), ApiError> {
+    if !found.is_complete {
+        tracing::warn!(endpoint = endpoint_id, "it has more models than it listed");
+    }
     state
         .db
         .write(move |transaction| {
-            providers::save_discovered(transaction, Timestamp::now(), endpoint_id, &names)
+            providers::save_discovered(transaction, Timestamp::now(), endpoint_id, &found.names)
         })
         .await
 }
 
-fn request(state: &AppState, endpoint: &Endpoint) -> reqwest::RequestBuilder {
+/// `token` is that of the user on whose behalf it asks, if any; `timeout` is for the whole answer.
+fn request(
+    state: &AppState,
+    endpoint: &Endpoint,
+    token: Option<&UserToken>,
+    timeout: Duration,
+) -> reqwest::RequestBuilder {
     let mut url = endpoint.url("models");
     if endpoint.kind == Kind::Anthropic {
         // It lists 20 models unless told otherwise.
@@ -153,12 +171,17 @@ fn request(state: &AppState, endpoint: &Endpoint) -> reqwest::RequestBuilder {
     state
         .upstream
         .get(url)
-        .headers(headers::to_upstream(&HeaderMap::new(), endpoint))
-        .timeout(TIMEOUT)
+        .headers(headers::to_upstream(&HeaderMap::new(), endpoint, token))
+        .timeout(timeout)
 }
 
-async fn list(state: &AppState, endpoint: &Endpoint) -> Result<Vec<String>, Failure> {
-    let mut answer = request(state, endpoint)
+async fn list(
+    state: &AppState,
+    endpoint: &Endpoint,
+    token: Option<&UserToken>,
+    timeout: Duration,
+) -> Result<Found, Failure> {
+    let mut answer = request(state, endpoint, token, timeout)
         .send()
         .await
         .map_err(Failure::NoAnswer)?;
@@ -178,14 +201,14 @@ async fn list(state: &AppState, endpoint: &Endpoint) -> Result<Vec<String>, Fail
     let Ok(Ok(list)) = parsed else {
         return Err(Failure::NotAList);
     };
-    if list.has_more == Some(true) {
-        tracing::warn!(endpoint = endpoint.id, "it has more models than it listed");
-    }
-    Ok(list.data.into_iter().map(|listed| listed.id).collect())
+    Ok(Found {
+        names: list.data.into_iter().map(|listed| listed.id).collect(),
+        is_complete: list.has_more != Some(true),
+    })
 }
 
-/// Logs why, and returns what to tell the admin.
-fn log(endpoint: &Endpoint, failure: Failure) -> &'static str {
+/// Logs why, with the id of the user's token it was asked with, and returns what to tell the admin.
+fn log(endpoint: &Endpoint, token: Option<&UserToken>, failure: Failure) -> &'static str {
     let (text, status, cause) = match failure {
         Failure::NoAnswer(error) => {
             let cause = upstream::cause(error);
@@ -199,7 +222,8 @@ fn log(endpoint: &Endpoint, failure: Failure) -> &'static str {
         Failure::NotAList => ("The endpoint did not send a list of models.", None, None),
     };
     let id = endpoint.id;
-    tracing::warn!(endpoint = id, status, cause, failure = %text, "listing models failed");
+    let user_token = token.map(|token| token.id);
+    tracing::warn!(endpoint = id, user_token, status, cause, failure = %text, "listing models failed");
     text
 }
 
@@ -218,14 +242,14 @@ mod tests {
         catalog::AuthStyle,
         server::testing::state,
         store::{
-            providers::{ApiKeyUpdate, EndpointUpdate},
-            testing::{ADMIN, NOW, add_model, add_provider, endpoint, write},
+            providers::{ApiKeyUpdate, EndpointUpdate, OnNewHost},
+            testing::{ADMIN, NOW, add_model, add_provider, endpoint, require_tokens, write},
         },
     };
 
     /// Answers every request with the same status and body.
     #[derive(Clone, Default)]
-    struct Upstream(Arc<Mutex<Script>>);
+    pub(super) struct Upstream(Arc<Mutex<Script>>);
 
     #[derive(Default)]
     struct Script {
@@ -237,7 +261,7 @@ mod tests {
 
     impl Upstream {
         /// Returns the base URL too.
-        async fn start() -> (Self, String) {
+        pub(super) async fn start() -> (Self, String) {
             let upstream = Self::default();
             let app = Router::new()
                 .fallback(Self::answer)
@@ -250,10 +274,14 @@ mod tests {
             (upstream, format!("http://{address}/v1/"))
         }
 
-        fn says(&self, status: u16, body: impl Into<String>) {
+        pub(super) fn says(&self, status: u16, body: impl Into<String>) {
             let mut script = self.0.lock();
             script.status = StatusCode::from_u16(status).expect("a status");
             script.body = body.into();
+        }
+
+        pub(super) fn requests(&self) -> usize {
+            self.0.lock().requests.len()
         }
 
         #[expect(clippy::unused_async, reason = "a handler of axum is async")]
@@ -271,7 +299,7 @@ mod tests {
         }
     }
 
-    async fn add(
+    pub(super) async fn add(
         state: &AppState,
         base_url: &str,
         change: impl FnOnce(&mut EndpointUpdate<'_>) + Send + 'static,
@@ -304,7 +332,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
 
     impl io::Write for Log {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -318,7 +346,7 @@ mod tests {
 
     impl Log {
         /// Catches what this thread logs until the guard is dropped.
-        fn capture() -> (Self, DefaultGuard) {
+        pub(super) fn capture() -> (Self, DefaultGuard) {
             let log = Self::default();
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
@@ -330,7 +358,7 @@ mod tests {
             (log, tracing::subscriber::set_default(subscriber))
         }
 
-        fn text(&self) -> String {
+        pub(super) fn text(&self) -> String {
             String::from_utf8(self.0.lock().clone()).expect("text")
         }
     }
@@ -437,6 +465,8 @@ mod tests {
         let provider = provider.await.map(|endpoint| endpoint.provider_id);
         let provider = provider.unwrap_or_else(|error| panic!("{error:?}"));
         add_model(&state.db, provider, "own", &[gpu]).await;
+        // Its key is still what the server itself asks with.
+        require_tokens(&state.db, provider, OnNewHost::Delete).await;
         upstream.says(200, r#"{"data":[{"id":"new"}]}"#);
         let stop = CancellationToken::new();
         let running = tokio::spawn(run(Arc::clone(&state), stop.clone()));
@@ -451,5 +481,9 @@ mod tests {
         let live = state.live.load();
         let models: Vec<_> = live.catalog.models().map(|m| &*m.public_name).collect();
         assert_eq!(models, ["own"]);
+        test(&state, gpu).await.expect("a stored endpoint");
+        let requests = &upstream.0.lock().requests;
+        assert!(requests.len() >= 2, "{requests:?}");
+        assert!(requests.iter().all(|r| r == "GET /v1/models Bearer sk-1"));
     }
 }

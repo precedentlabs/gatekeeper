@@ -3,7 +3,10 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use foldhash::HashMap;
-use http::{HeaderName, HeaderValue};
+use http::{
+    HeaderName, HeaderValue,
+    header::{AUTHORIZATION, InvalidHeaderValue},
+};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
@@ -65,13 +68,70 @@ impl From<ApiSet> for Vec<Api> {
     }
 }
 
-/// How an endpoint receives its API key.
+/// How an endpoint receives its API key, or a user's token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AuthStyle {
     Bearer,
     XApiKey,
     None,
+}
+
+const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+
+/// The header that carries `key`, if this style sends one. It is marked as sensitive.
+pub fn credential(
+    style: AuthStyle,
+    key: &str,
+) -> Result<Option<(HeaderName, HeaderValue)>, InvalidHeaderValue> {
+    let (name, value) = match style {
+        AuthStyle::Bearer => (
+            AUTHORIZATION,
+            HeaderValue::try_from(format!("Bearer {key}")),
+        ),
+        AuthStyle::XApiKey => (X_API_KEY, HeaderValue::from_str(key)),
+        AuthStyle::None => return Ok(None),
+    };
+    let mut value = value?;
+    value.set_sensitive(true);
+    Ok(Some((name, value)))
+}
+
+/// What requests to an endpoint carry. May hold a secret, so it has no `Debug`.
+pub enum Credential {
+    None,
+    /// The endpoint's own API key, for everyone.
+    Shared(HeaderName, HeaderValue),
+    /// The [`UserToken`] of whoever asks, in this style. The endpoint's own key is not here, so it
+    /// cannot be sent instead.
+    PerUser(AuthStyle),
+}
+
+/// A user's own token for a provider, ready to send. A secret, so it has no `Debug`.
+pub struct UserToken {
+    /// Of its row. Never reused, so it names the token's value.
+    pub id: i64,
+    bearer: Option<(HeaderName, HeaderValue)>,
+    x_api_key: Option<(HeaderName, HeaderValue)>,
+}
+
+impl UserToken {
+    pub fn new(id: i64, token: &str) -> Result<Self, InvalidHeaderValue> {
+        Ok(Self {
+            id,
+            bearer: credential(AuthStyle::Bearer, token)?,
+            x_api_key: credential(AuthStyle::XApiKey, token)?,
+        })
+    }
+
+    /// The header that carries it, if this style sends one.
+    pub fn header(&self, style: AuthStyle) -> Option<(HeaderName, HeaderValue)> {
+        match style {
+            AuthStyle::Bearer => self.bearer.clone(),
+            AuthStyle::XApiKey => self.x_api_key.clone(),
+            AuthStyle::None => None,
+        }
+    }
 }
 
 /// What runs behind an endpoint.
@@ -93,7 +153,7 @@ pub struct Endpoint {
     pub kind: Kind,
     /// Without a query or fragment: [`Self::url`] appends to its path.
     pub base_url: Url,
-    pub credential: Option<(HeaderName, HeaderValue)>,
+    pub credential: Credential,
     pub apis: ApiSet,
     /// 0 is tried first.
     pub priority: i64,
@@ -127,6 +187,8 @@ pub struct Model {
     pub description: Box<str>,
     /// Name of the provider.
     pub provider: Box<str>,
+    /// Requests carry the user's own token for this provider.
+    pub per_user_token: bool,
     pub routes: Vec<Route>,
 }
 

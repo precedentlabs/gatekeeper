@@ -1,4 +1,4 @@
-/** Shared look of the select, dropdown and command lists. */
+/** Shared look of the select, dropdown and command lists and of the popover. */
 
 export const menuPanel =
   "z-50 animate-fade-in overflow-x-hidden overflow-y-auto rounded-lg border border-hairline-strong bg-overlay p-1";

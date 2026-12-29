@@ -8,6 +8,7 @@ import type {
   PriceListing,
   PriceUpdate,
   Provider,
+  ProviderToken,
   Settings,
   SettingsUpdate,
   UsageBucket,
@@ -32,6 +33,19 @@ type State = {
 
 const state: State = structuredClone(golden);
 let nextId = 1000;
+
+/** By provider; the same for every user, like the keys. */
+const tokensSetAt = new Map<number, number>();
+
+const providerTokens = (): ProviderToken[] =>
+  state.providers
+    .filter((provider) => provider.per_user_token)
+    .map(({ id, name }) => ({
+      provider_id: id,
+      provider: name,
+      has_access: true,
+      set_at: tokensSetAt.get(id) ?? null,
+    }));
 
 const NOT_PRICED: PriceFields = {
   price_in: null,
@@ -96,7 +110,7 @@ function collection(name: string, body: Body, id?: string): { items: Item[]; add
     case "groups":
       return { items: state.groups, added: {} };
     case "providers":
-      return { items: state.providers, added: { waiting: 0, endpoints: [] } };
+      return { items: state.providers, added: { tokens_missing: [], waiting: 0, endpoints: [] } };
     case "endpoints":
       return {
         items: endpointsOf((p) =>
@@ -209,7 +223,18 @@ function settings(update: Required<SettingsUpdate>): Settings {
   };
 }
 
+function changeToken(method: string, providerId: number): unknown {
+  if (method === "POST") return golden.token_check;
+  if (method === "DELETE") {
+    tokensSetAt.delete(providerId);
+    return undefined;
+  }
+  tokensSetAt.set(providerId, Date.now());
+  return providerTokens().find((token) => token.provider_id === providerId);
+}
+
 function read(path: string, params: URLSearchParams): unknown {
+  if (path.endsWith("/tokens")) return providerTokens();
   switch (path) {
     case "me":
       return golden.me;
@@ -251,6 +276,8 @@ function change(method: string, path: string, body: Body): unknown {
     derive();
     return state.prices;
   }
+  const providerId = /\/tokens\/(\d+)/.exec(path)?.[1];
+  if (providerId) return changeToken(method, Number(providerId));
   const segments = path.split("/");
   const last = segments.at(-1)!;
   if (last === "invites") return golden.invite_created;

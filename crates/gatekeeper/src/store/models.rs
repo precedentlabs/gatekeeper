@@ -120,8 +120,8 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
         prices::COLUMNS
     ))?;
     conn.prepare_cached(
-        "SELECT model.id, provider_id, public_name, display_name, description, provider.name \
-         FROM model JOIN provider ON provider.id = provider_id WHERE published",
+        "SELECT model.id, provider_id, public_name, display_name, description, provider.name, \
+         per_user_token FROM model JOIN provider ON provider.id = provider_id WHERE published",
     )?
     .query_map([], |row| {
         let id = row.get(0)?;
@@ -141,6 +141,7 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
             display_name: row.get(3)?,
             description: row.get(4)?,
             provider: row.get(5)?,
+            per_user_token: row.get(6)?,
             routes: routes.collect::<rusqlite::Result<_>>()?,
         })
     })?

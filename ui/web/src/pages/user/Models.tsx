@@ -15,7 +15,9 @@ import {
 
 import { Loaded } from "../../api/Loaded";
 import { useMyModels } from "../../api/me";
+import { useTokens } from "../../api/tokens";
 import { QOS_NAMES } from "../../policy/describe";
+import { TokenList } from "../../tokens/TokenList";
 import { limitView, windowText } from "./limits";
 
 const FILL = { neutral: "bg-accent", warning: "bg-warning", danger: "bg-danger" };
@@ -81,15 +83,20 @@ function ModelCard({ model }: { model: MyModel }) {
 
 export function Models() {
   const models = useMyModels();
+  // The same query as the list's; undefined while it is not known which tokens are missing.
+  const tokenMissing = useTokens("me").data?.some((token) => token.set_at === null);
+  const nothing =
+    tokenMissing === false
+      ? "No policy gives you access to a model yet. Ask an admin."
+      : `No model can be used yet.${tokenMissing ? " Set the token above." : ""}`;
   return (
     <Page title="Models">
+      <TokenList base="me" own />
       <Loaded query={models}>
         {(list) =>
           list.length === 0 ? (
             <Card>
-              <p className="py-8 text-center text-muted">
-                No policy gives you access to a model yet. Ask an admin.
-              </p>
+              <p className="py-8 text-center text-muted">{nothing}</p>
             </Card>
           ) : (
             <>

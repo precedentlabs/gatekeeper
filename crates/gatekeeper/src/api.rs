@@ -13,10 +13,11 @@ mod policies;
 mod prices;
 mod providers;
 mod settings;
+mod tokens;
 mod usage;
 mod users;
 
-use std::{future::ready, sync::Arc, time::Duration};
+use std::{future::ready, marker::PhantomData, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -30,6 +31,7 @@ use axum::{
     routing::any,
 };
 use foldhash::HashMap;
+use gk_policy::PathAccess;
 use http::{
     HeaderValue, Method, StatusCode,
     header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
@@ -46,10 +48,11 @@ use crate::{
     audit::{Actor, Audit, Event, Kind, Severity},
     catalog::{self, Catalog},
     conns::Conns,
+    discovery::user_lists,
     error::ApiError,
     ssh::Identity,
-    state::AppState,
-    store,
+    state::{AppState, Snapshot},
+    store::{self, keys::UserKey},
 };
 
 /// How long the connection that a change came through stays open when the change ends it. The
@@ -67,6 +70,7 @@ pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(prices::routes())
         .merge(providers::routes())
         .merge(settings::routes())
+        .merge(tokens::routes())
         .merge(usage::routes())
         .merge(users::routes())
         // So that the check also covers paths that do not exist, except `/admin/` itself. A fallback
@@ -117,7 +121,7 @@ pub(crate) fn note_denied(audit: &Audit, identity: &Identity, method: &Method, p
     });
 }
 
-/// Who asks for what under `/admin`.
+/// Who asks for what.
 struct Caller {
     identity: Identity,
     method: Method,
@@ -155,13 +159,27 @@ enum Cut {
     Key(i64),
 }
 
-/// What a changing request needs: the state and who asks.
-struct Commit {
-    state: Arc<AppState>,
-    caller: Caller,
+/// What the key that asks for a change must still be allowed when it is made. The [`Identity`] is
+/// from the login, and a change that took the right away may have been committed since.
+trait Right: Send + 'static {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError>;
 }
 
-impl FromRequestParts<Arc<AppState>> for Commit {
+/// To change everything: an admin key.
+struct Admin;
+
+/// To change what belongs to the user of the [`Identity`]: any key.
+struct Own;
+
+/// What a changing request needs: the state and who asks. Only an admin may make the change unless
+/// the handler names another right.
+struct Commit<R: Right = Admin> {
+    state: Arc<AppState>,
+    caller: Caller,
+    right: PhantomData<R>,
+}
+
+impl<R: Right> FromRequestParts<Arc<AppState>> for Commit<R> {
     type Rejection = Response;
 
     async fn from_request_parts(
@@ -171,11 +189,12 @@ impl FromRequestParts<Arc<AppState>> for Commit {
         Ok(Self {
             state: Arc::clone(state),
             caller: Caller::from_request_parts(parts, state).await?,
+            right: PhantomData,
         })
     }
 }
 
-impl Commit {
+impl<R: Right> Commit<R> {
     /// [`Self::run_and_cut`] for a change that ends no connection.
     async fn run<T: Send + 'static>(
         self,
@@ -222,13 +241,13 @@ impl Commit {
         + Send
         + 'static,
     ) -> Result<T, ApiError> {
-        let Self { state, caller } = self;
+        let Self { state, caller, .. } = self;
         let caller = Arc::new(caller);
         // Detached when the request goes away; it ends by itself.
         let task = tokio::spawn(async move {
             let asking = Arc::clone(&caller);
             let write = move |transaction: &Transaction<'_>| {
-                still_admin(transaction, &asking.identity)?;
+                R::check(transaction, &asking.identity)?;
                 change(transaction, Timestamp::now(), (&asking.identity).into())
             };
             let written = state.db.write(write).await;
@@ -266,15 +285,29 @@ async fn close_later(conns: Arc<Conns>, conn_id: u64) {
     conns.close_conn(conn_id);
 }
 
-/// The [`Identity`] is from the login. A change that took the rights away may have been committed
-/// since, just before this one.
-fn still_admin(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
-    let is_admin = store::keys::get(transaction, identity.key_id)
-        .and_then(|key| Ok(key.is_admin && store::users::get(transaction, key.user_id)?.enabled));
-    match is_admin {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(ApiError::NotFound) => Err(ApiError::AdminKeyRequired),
-        Err(error) => Err(error),
+impl Right for Admin {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
+        match usable_key(transaction, identity) {
+            Ok(key) if key.is_admin => Ok(()),
+            Ok(_) | Err(ApiError::NotFound) => Err(ApiError::AdminKeyRequired),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Right for Own {
+    fn check(transaction: &Transaction<'_>, identity: &Identity) -> Result<(), ApiError> {
+        usable_key(transaction, identity).map(drop)
+    }
+}
+
+/// The key of the connection as stored now; `NotFound` once it is deleted or its user disabled.
+fn usable_key(transaction: &Transaction<'_>, identity: &Identity) -> Result<UserKey, ApiError> {
+    let key = store::keys::get(transaction, identity.key_id)?;
+    if store::users::get(transaction, key.user_id)?.enabled {
+        Ok(key)
+    } else {
+        Err(ApiError::NotFound)
     }
 }
 
@@ -285,7 +318,7 @@ fn log(what: &'static str, error: &ApiError) {
     }
 }
 
-/// A JSON body. A refusal never quotes it, because it may hold an API key.
+/// A JSON body. A refusal never quotes it, because it may hold an API key or token.
 struct JsonBody<T>(T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for JsonBody<T> {
@@ -353,8 +386,28 @@ fn attachment(
     (headers, body).into_response()
 }
 
+/// The models that the user has a path to and is shown, each with what its paths allow now.
+pub(crate) async fn shown_models<'a>(
+    state: &Arc<AppState>,
+    live: &'a Snapshot,
+    user: i64,
+) -> Vec<(&'a catalog::Model, Vec<PathAccess<'a>>)> {
+    // It may take seconds, so it comes before the look at the clock and the counters.
+    let shown = user_lists::shown(state, live, user).await;
+    let published = by_id(&live.catalog);
+    let access = live
+        .policy
+        .describe(&state.counters, user, Timestamp::now());
+    let models = access.into_iter().filter_map(|access| {
+        // A policy grants published models only.
+        let model = *published.get(&access.model)?;
+        shown.shows(model).then_some((model, access.paths))
+    });
+    models.collect()
+}
+
 /// The published models by their id.
-pub(crate) fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
+fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
     let models = catalog.models();
     models.map(|model| (model.id, &**model)).collect()
 }

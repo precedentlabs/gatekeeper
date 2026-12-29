@@ -1,6 +1,27 @@
 {
   "events": [
     {
+      "id": 1051,
+      "ts": 1798494300000,
+      "severity": "warning",
+      "kind": "token.changed",
+      "user_id": 1,
+      "username": "alice",
+      "key_fingerprint": "SHA512:Zt8uYw1vXk2jRm3nSp4oTq5rUs6tVb7cWd8eXf9gYh0iZj1kAl2mBn3oCp4qDr5sEt6uFv7wGx8yHz9AIaJbKc",
+      "conn_id": 412,
+      "ip": "10.20.0.14",
+      "target": "bob/openai",
+      "detail": {
+        "object": "token",
+        "old": null,
+        "new": {
+          "token": "set"
+        }
+      },
+      "count": 1,
+      "hash": "8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab8dc099ab"
+    },
+    {
       "id": 1050,
       "ts": 1798494480000,
       "severity": "info",

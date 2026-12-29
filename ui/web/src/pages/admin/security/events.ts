@@ -22,6 +22,7 @@ export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
     label: "Admin changes",
     warning: "Admin keys, API keys and settings changed",
   },
+  "token.changed": { label: "User tokens changed", warning: "Tokens of other users changed" },
   "invite.refused": { label: "Refused invites" },
   "invite.used": { label: "Invites used", warning: "Admin invites used" },
   "invite.created": { label: "Invites created", warning: "Admin invites created" },
@@ -101,6 +102,7 @@ const ACCESS: Words<"access.refused", "reason"> = {
   rate: "requests per minute used up",
   streams: "too many requests running",
   endpoint_busy: "all endpoints busy",
+  no_token: "the user's own token is missing",
 };
 
 const GUARD: Words<"guard.blocked", "reason"> = {
@@ -132,7 +134,7 @@ const clock = new Intl.DateTimeFormat("en-US", {
   hourCycle: "h23",
 });
 
-const OBJECTS: Words<"admin.changed", "object"> = {
+const OBJECTS: Words<"admin.changed" | "token.changed", "object"> = {
   user: "user",
   key: "key",
   group: "group",
@@ -142,6 +144,13 @@ const OBJECTS: Words<"admin.changed", "object"> = {
   price: "prices of",
   policy: "policy",
   setting: "settings",
+  token: "token",
+};
+
+/** What a new host did to the provider's user tokens, as the entry of an endpoint has it. */
+const NEW_HOST: Record<string, string> = {
+  deleted: "deleted, because the host is new",
+  "sent to a new host": "sent to the new host",
 };
 
 const UNITS = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte"];
@@ -197,6 +206,8 @@ const whole = (value: unknown) => `“${show(value, Infinity)}”`;
 const word = (words: Record<string, string>, value: unknown): string =>
   typeof value === "string" && Object.hasOwn(words, value) ? words[value]! : show(value);
 
+const newHost = (value: unknown) => `user tokens of the provider ${word(NEW_HOST, value)}`;
+
 function field(key: string, value: unknown): string {
   if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
@@ -248,6 +259,8 @@ function grants(policy: Record<string, unknown>): string {
 /** What happened to one field; blocks and links of a policy are fields of their own. */
 function difference(key: string, before: unknown, after: unknown): string {
   if (key === "api_key") return "API key changed";
+  if (key === "token") return "token replaced";
+  if (key === "user_tokens") return newHost(after);
   const [type] = key.split(" ");
   if (type === "link") {
     if (before === undefined) return `added link ${whole(after)}`;
@@ -288,7 +301,8 @@ function changed({ target, detail }: AuditEvent, actor: string): string {
       return `${created}${after.enabled === false ? " (not enabled)" : ""}: ${grants(after)}`;
     }
     if (after?.published === true) return `${created}, published`;
-    return `${created}${after?.api_key ? " with an API key" : ""}`;
+    const moved = after?.user_tokens === undefined ? "" : `, ${newHost(after.user_tokens)}`;
+    return `${created}${after?.api_key ? " with an API key" : ""}${moved}`;
   }
   if (after === null) return `${actor} deleted ${object}`;
   const fields = Object.keys({ ...before, ...after }).map((key) =>
@@ -364,6 +378,7 @@ export function sentence(event: AuditEvent): string {
     case "admin.denied":
       return `${who}${from} tried an admin route with an everyday key: “${show(detail.method)} ${show(detail.path)}”`;
     case "admin.changed":
+    case "token.changed":
       return changed(event, who ?? "The server host");
     case "access.refused":
       return `Refused ${who}${from} the model ${quote(target)}: ${word(ACCESS, detail.reason)}`;

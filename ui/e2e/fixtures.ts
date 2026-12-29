@@ -42,15 +42,33 @@ const API = "/gatekeeper/api/admin/";
 /** Calls the management API as the web UI does, for what a test needs but is not about. */
 export async function api<T>(
   request: APIRequestContext,
-  method: "GET" | "POST" | "PUT",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   data?: unknown,
 ): Promise<T> {
   const headers = { "x-gatekeeper-csrf": "1" };
   const response = await request.fetch(API + path, { method, headers, data });
-  expect(response.status(), `${method} ${path}: ${await response.text()}`).toBe(200);
-  return response.json();
+  // A removal answers without a body.
+  const status = method === "DELETE" ? 204 : 200;
+  expect(response.status(), `${method} ${path}: ${await response.text()}`).toBe(status);
+  return status === 204 ? (undefined as T) : response.json();
 }
+
+/** The ids of the models that a program with this key sees in `/v1/models`. */
+export async function modelsOf(request: APIRequestContext): Promise<string[]> {
+  const { data } = await (await request.get("/v1/models")).json();
+  return data.map(({ id }: { id: string }) => id);
+}
+
+/** Policy settings without a limit, for a block that only lets its models through. */
+export const UNLIMITED = {
+  rpm: null,
+  concurrency: null,
+  windows: null,
+  qos: null,
+  all_models: true,
+  counting: "per_member",
+} as const;
 
 /** Waits until everything on the page has loaded. */
 export async function opened(page: Page, title: string) {

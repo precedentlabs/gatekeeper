@@ -1,19 +1,22 @@
-//! `/me`: what a user may see of their own account, with any key.
+//! `/me`: what a user may see and change of their own account, with any key.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
-    extract::State,
+    extract::{Request, State},
+    middleware::{self, Next},
     response::{IntoResponse as _, Response},
     routing::get,
 };
 use gk_policy::{LimitUse, PathAccess, Qos};
-use jiff::Timestamp;
+use http::Method;
 use serde::Serialize;
+use tokio::time::Instant;
 
-use super::{QueryString, by_id, usage};
+use super::{QueryString, shown_models, tokens, usage};
 use crate::{
+    attempts::Attempts,
     error::ApiError,
     ssh::Identity,
     state::AppState,
@@ -23,6 +26,9 @@ use crate::{
         users,
     },
 };
+
+/// Changes and checks of one user within a minute.
+const MAX_CHANGES: usize = 20;
 
 #[derive(Serialize)]
 struct Me {
@@ -54,11 +60,27 @@ struct PathLimits<'a> {
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
+    let changes = Arc::new(Attempts::new(MAX_CHANGES, Duration::from_mins(1)));
     Router::new()
         .route("/me", get(me))
         .route("/me/models", get(models))
         .route("/me/usage", get(my_usage))
         .route("/me/keys", get(my_keys))
+        .merge(tokens::own_routes())
+        .route_layer(middleware::from_fn_with_state(changes, limit_changes))
+}
+
+/// Lets each user make only so many requests that are not `GET`, whatever becomes of them.
+async fn limit_changes(
+    State(changes): State<Arc<Attempts<i64>>>,
+    Extension(identity): Extension<Identity>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if request.method() != Method::GET && !changes.allow(&identity.user_id, Instant::now()) {
+        return Err(ApiError::TooManyChanges);
+    }
+    Ok(next.run(request).await)
 }
 
 impl<'a> From<PathAccess<'a>> for PathLimits<'a> {
@@ -89,27 +111,21 @@ async fn me(
     }))
 }
 
-/// Answers from the models and policies that are in force, as the proxy sees them.
+/// Answers from the models and policies that are in force, as the proxy sees them, without models
+/// that are hidden from the user.
 async fn models(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
 ) -> Response {
     let live = state.live.load_full();
-    let published = by_id(&live.catalog);
-    let access = live
-        .policy
-        .describe(&state.counters, identity.user_id, Timestamp::now());
-    let models = access.into_iter().filter_map(|access| {
-        // A policy grants published models only.
-        let model = published.get(&access.model)?;
-        Some(MyModel {
-            id: model.id,
-            public_name: &model.public_name,
-            display_name: &model.display_name,
-            description: &model.description,
-            provider: &model.provider,
-            paths: access.paths.into_iter().map(PathLimits::from).collect(),
-        })
+    let models = shown_models(&state, &live, identity.user_id).await;
+    let models = models.into_iter().map(|(model, paths)| MyModel {
+        id: model.id,
+        public_name: &model.public_name,
+        display_name: &model.display_name,
+        description: &model.description,
+        provider: &model.provider,
+        paths: paths.into_iter().map(PathLimits::from).collect(),
     });
     Json(models.collect::<Vec<_>>()).into_response()
 }

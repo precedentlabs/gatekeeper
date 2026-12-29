@@ -267,6 +267,8 @@ test("Delete removes the connection, and its waiting prompt does not block the n
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   expect(calls).toEqual([["delete_profile", { id: "work" }]]);
   expect(screen.queryByRole("heading", { name: "Work" })).toBeNull();
+  // Its card and the button that asked are gone.
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
 
   await status({ state: "disconnected" }, true, "admin");
   await screen.findByRole("dialog", { name: "Unlock Work, admin" });

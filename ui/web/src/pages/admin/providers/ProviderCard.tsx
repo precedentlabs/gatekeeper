@@ -2,6 +2,7 @@ import type { Endpoint, Model, Provider } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
+import { Popover, PopoverContent, PopoverTrigger } from "@gatekeeper/shared/components/popover";
 import {
   Table,
   TableBody,
@@ -58,11 +59,40 @@ function unused(provider: Provider, models: Model[]) {
   return [...found];
 }
 
+/** Who may use the provider's models but has no token for it, listed on demand. */
+function TokensMissing({ provider: { name, tokens_missing } }: { provider: Provider }) {
+  const label = `${tokens_missing.length} without a token`;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="cursor-pointer rounded-sm"
+          aria-label={`${label} for ${name}`}
+        >
+          <Badge look="tag" tone="warning">
+            {label}
+          </Badge>
+        </button>
+      </PopoverTrigger>
+      <PopoverContent aria-label={`Without a token for ${name}`}>
+        <ul>
+          {tokens_missing.map(({ user_id, username }) => (
+            <li key={user_id} className="px-2 py-1.5">
+              {username}
+            </li>
+          ))}
+        </ul>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 type ProviderCardProps = {
   provider: Provider;
   /** This provider's models. */
   models: Model[];
-  onRename: () => void;
+  onEdit: () => void;
   onEndpoint: (endpoint?: Endpoint) => void;
   onModel: (target: ModelTarget) => void;
 };
@@ -70,7 +100,7 @@ type ProviderCardProps = {
 export function ProviderCard({
   provider,
   models,
-  onRename,
+  onEdit,
   onEndpoint,
   onModel,
 }: ProviderCardProps) {
@@ -110,18 +140,22 @@ export function ProviderCard({
       <CardHeader
         title={provider.name}
         qualifier={
-          provider.waiting > 0 && (
-            <Badge look="tag" tone="warning" title="Requests waiting for a free endpoint">
-              {provider.waiting} waiting
-            </Badge>
-          )
+          <span className="inline-flex gap-1.5">
+            {provider.per_user_token && <Badge tone="accent">per-user tokens</Badge>}
+            {provider.tokens_missing.length > 0 && <TokensMissing provider={provider} />}
+            {provider.waiting > 0 && (
+              <Badge look="tag" tone="warning" title="Requests waiting for a free endpoint">
+                {provider.waiting} waiting
+              </Badge>
+            )}
+          </span>
         }
       >
         <Button size="small" onClick={() => onEndpoint()}>
           Add endpoint
         </Button>
-        <Button size="small" aria-label={`Rename ${provider.name}`} onClick={onRename}>
-          Rename
+        <Button size="small" aria-label={`Edit provider ${provider.name}`} onClick={onEdit}>
+          Edit
         </Button>
         <ConfirmButton
           label="Delete"
