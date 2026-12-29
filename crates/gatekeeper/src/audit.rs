@@ -263,7 +263,7 @@ impl Audit {
 
 /// Cuts to [`MAX_TEXT`] characters and escapes those that are unsafe to display. Apply once: the
 /// escaped text may be longer.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     let text = cut(text);
     let mut clean = String::with_capacity(text.len());
     for c in text.chars() {

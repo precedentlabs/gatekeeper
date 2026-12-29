@@ -1,0 +1,495 @@
+//! Follows an admitted request to its end and records it: the only place that does.
+
+use std::{
+    collections::VecDeque,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use axum::response::Response;
+use bytes::Bytes;
+use gk_policy::{Permit, Qos};
+use http::{
+    HeaderValue, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
+use hyper::body::{Body, Frame};
+use jiff::Timestamp;
+use tokio::time::Instant;
+
+use super::{
+    Operation, balance::Lease, headers, records::Place, responses, sse::Framer, upstream,
+    usage::UsageReader,
+};
+use crate::{
+    catalog::{Api, Model},
+    error::ApiError,
+    prices::Usage,
+    ssh::Identity,
+    state::AppState,
+    store::usage::Completion,
+};
+
+/// How much of a JSON answer is kept to read its usage.
+const MAX_KEPT: usize = 1 << 20;
+/// How much of each of its top-level values.
+const MAX_VALUE: usize = MAX_KEPT / 4;
+const EVENT_STREAM: &[u8] = b"text/event-stream";
+/// What a client that left would have got. Known from nginx.
+const CLIENT_CLOSED: u16 = 499;
+
+/// A request that the policy let through.
+pub(super) struct Admitted {
+    pub(super) identity: Identity,
+    /// With the prices at this time, whatever changes later.
+    pub(super) model: Arc<Model>,
+    pub(super) operation: &'static Operation,
+    /// `None` if the operation is not limited.
+    pub(super) permit: Option<Permit>,
+    pub(super) now: Timestamp,
+    pub(super) arrived: Instant,
+    pub(super) request_bytes: u64,
+    pub(super) user_agent: Option<HeaderValue>,
+}
+
+/// Holds what the request occupies. Dropping it, wherever the request is by then, frees that and
+/// queues the usage record.
+pub(super) struct Meter {
+    state: Arc<AppState>,
+    /// Until the record takes it.
+    place: Option<Place>,
+    request: Admitted,
+    lease: Option<Lease>,
+    /// Index of the route that was asked last.
+    route: Option<usize>,
+    queued: Duration,
+    waiting_since: Option<Instant>,
+    /// It is being sent, or an endpoint has it and may be working on it. Connecting counts too:
+    /// nothing tells when that is over.
+    is_sent: bool,
+    /// Of the answer to the client, once there is one.
+    status: Option<StatusCode>,
+    error_code: Option<&'static str>,
+    ttfb: Option<Duration>,
+    bytes_out: u64,
+    /// Nothing more will come from the upstream.
+    is_ended: bool,
+    usage: UsageReader,
+    /// The id of the response is still to come.
+    is_unnamed: bool,
+}
+
+impl Meter {
+    pub(super) fn new(state: Arc<AppState>, place: Place, request: Admitted) -> Self {
+        let api = request.operation.api;
+        Self {
+            state,
+            place: Some(place),
+            request,
+            lease: None,
+            route: None,
+            queued: Duration::ZERO,
+            waiting_since: None,
+            is_sent: false,
+            status: None,
+            error_code: None,
+            ttfb: None,
+            bytes_out: 0,
+            is_ended: false,
+            usage: UsageReader::new(api),
+            is_unnamed: api == Api::Responses,
+        }
+    }
+
+    pub(super) const fn identity(&self) -> &Identity {
+        &self.request.identity
+    }
+
+    /// The class to wait in; `None` if the request takes no slot.
+    pub(super) fn qos(&self) -> Option<Qos> {
+        self.request.permit.as_ref().map(Permit::qos)
+    }
+
+    /// Counts the time until `slot` is there as waiting.
+    pub(super) async fn wait_for<T>(&mut self, slot: impl Future<Output = T>) -> T {
+        self.waiting_since = Some(Instant::now());
+        let slot = slot.await;
+        self.stop_waiting();
+        slot
+    }
+
+    fn stop_waiting(&mut self) {
+        let since = self.waiting_since.take();
+        self.queued += since.map_or(Duration::ZERO, |since| since.elapsed());
+    }
+
+    /// The request goes to this route now.
+    pub(super) fn start(&mut self, route: usize, lease: Lease) {
+        self.route = Some(route);
+        self.lease = Some(lease);
+    }
+
+    /// Gives the slot at the endpoint back.
+    pub(super) fn release(&mut self) {
+        self.lease = None;
+    }
+
+    /// An earlier route gave the answer after all.
+    pub(super) fn answered_by(&mut self, route: usize) {
+        self.release();
+        self.route = Some(route);
+    }
+
+    pub(super) const fn set_sent(&mut self, is_sent: bool) {
+        self.is_sent = is_sent;
+    }
+
+    /// The client gets `error` instead of an answer.
+    pub(super) const fn fail(&mut self, error: &ApiError) {
+        let (status, code) = error.status_and_code();
+        self.status = Some(status);
+        self.error_code = Some(code);
+    }
+
+    /// The answer for the client. With `hides_usage`, a stream loses the usage event that only
+    /// `GateKeeper` asked for.
+    pub(super) fn relay(mut self, answer: reqwest::Response, hides_usage: bool) -> Response {
+        let (head, upstream) = http::Response::<reqwest::Body>::from(answer).into_parts();
+        let mut headers = headers::to_client(&head.headers);
+        let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
+        let is_stream = kind
+            .and_then(|kind| kind.get(..EVENT_STREAM.len()))
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(EVENT_STREAM));
+        let format = if !head.status.is_success() || !self.request.operation.is_limited {
+            Format::Unread
+        } else if !is_stream {
+            Format::Json(JsonAnswer::default())
+        } else if hides_usage {
+            headers.remove(CONTENT_LENGTH);
+            Format::Filtered(Framer::default())
+        } else {
+            Format::Events(Framer::default())
+        };
+        self.status = Some(head.status);
+        self.is_ended = upstream.is_end_stream();
+        let mut response = Response::new(axum::body::Body::new(MeteredBody {
+            upstream,
+            format,
+            ready: VecDeque::new(),
+            meter: self,
+        }));
+        *response.status_mut() = head.status;
+        *response.headers_mut() = headers;
+        response
+    }
+
+    /// Reads an event or a whole answer. Returns whether it only carries usage.
+    fn read(&mut self, data: &[u8]) -> bool {
+        if self.is_unnamed
+            && let Some(id) = responses::id(data)
+            && let Some(endpoint) = self.endpoint_id()
+        {
+            // Before the client sees the id, so that it can go on at once.
+            let user = self.request.identity.user_id;
+            self.state.proxy.responses.insert(&id, user, endpoint);
+            self.is_unnamed = false;
+        }
+        self.usage.read(data)
+    }
+
+    fn endpoint_id(&self) -> Option<i64> {
+        let route = self.request.model.routes.get(self.route?)?;
+        Some(route.endpoint.id)
+    }
+
+    fn completion(&mut self) -> Completion {
+        self.stop_waiting();
+        let request = &self.request;
+        // An error costs nothing. A request that was cut off has probably used what it was sent.
+        let is_used = self.is_sent
+            && request.operation.is_limited
+            && self.status.is_none_or(|status| status.is_success());
+        let (usage, estimated) = if is_used {
+            self.usage.finish(request.request_bytes)
+        } else {
+            (Usage::default(), false)
+        };
+        let route = self.route.and_then(|index| request.model.routes.get(index));
+        // Many clients leave as soon as they have the last event, before the end of the stream.
+        let has_left = !self.is_ended && (self.status.is_none() || estimated);
+        let (status, error_code) = match self.status {
+            Some(status) if !has_left => {
+                let is_error = status.is_client_error() || status.is_server_error();
+                let code = self
+                    .error_code
+                    .or_else(|| is_error.then_some("upstream_error"));
+                (status.as_u16(), code)
+            }
+            _ => (CLIENT_CLOSED, Some("client_closed")),
+        };
+        Completion {
+            ts: request.now,
+            identity: request.identity.clone(),
+            model: Arc::clone(&request.model),
+            endpoint: route.map(|route| Arc::clone(&route.endpoint)),
+            api: request.operation.name,
+            status,
+            error_code,
+            queued: self.queued,
+            duration: request.arrived.elapsed(),
+            ttfb: self.ttfb,
+            usage,
+            cost_nusd: route.map_or(0, |route| route.prices.cost_nusd(&usage)),
+            estimated,
+            user_agent: request.user_agent.clone(),
+            bytes_in: request.request_bytes,
+            bytes_out: self.bytes_out,
+        }
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        let completion = self.completion();
+        if let Some(place) = self.place.take() {
+            place.send(completion);
+        }
+    }
+}
+
+/// Passes the answer on as it arrives, while the meter reads along.
+struct MeteredBody {
+    upstream: reqwest::Body,
+    format: Format,
+    /// Pieces to forward next.
+    ready: VecDeque<Bytes>,
+    /// Declared last: the request to the upstream ends before its slot is free.
+    meter: Meter,
+}
+
+enum Format {
+    Json(JsonAnswer),
+    Events(Framer),
+    /// Events of which one may be hidden.
+    Filtered(Framer),
+    Unread,
+}
+
+impl MeteredBody {
+    fn read(&mut self, chunk: Bytes) {
+        let meter = &mut self.meter;
+        match &mut self.format {
+            Format::Json(answer) => answer.read(&chunk),
+            Format::Events(framer) => framer.read(&chunk, |data| _ = meter.read(data)),
+            Format::Filtered(framer) => {
+                let ready = &mut self.ready;
+                framer.filter(
+                    &chunk,
+                    |data| meter.read(data),
+                    |piece| ready.push_back(piece),
+                );
+                return;
+            }
+            Format::Unread => {}
+        }
+        self.ready.push_back(chunk);
+    }
+
+    /// Takes what came from the upstream; `None` is its end. An error ends the connection to the
+    /// client, so that it does not take what it has for the whole answer.
+    fn receive(&mut self, next: Option<reqwest::Result<Frame<Bytes>>>) -> io::Result<()> {
+        let frame = match next.transpose() {
+            Ok(frame) => frame,
+            Err(error) => {
+                let endpoint = self.meter.endpoint_id();
+                let cause = upstream::cause(error);
+                tracing::warn!(endpoint, cause, "an answer broke off");
+                self.meter.is_ended = true;
+                self.meter.error_code = Some("upstream_disconnected");
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+        };
+        let is_last = frame.is_none();
+        if let Some(Ok(chunk)) = frame.map(Frame::into_data) {
+            self.read(chunk);
+        }
+        // hyper does not ask again after the last byte of a known length.
+        if is_last || self.upstream.is_end_stream() {
+            self.end();
+        }
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        let meter = &mut self.meter;
+        meter.is_ended = true;
+        match &mut self.format {
+            Format::Json(answer) => _ = meter.read(&answer.kept),
+            Format::Events(framer) => _ = framer.finish(|data| meter.read(data)),
+            Format::Filtered(framer) => {
+                self.ready.extend(framer.finish(|data| meter.read(data)));
+            }
+            Format::Unread => {}
+        }
+    }
+}
+
+impl Body for MeteredBody {
+    type Data = Bytes;
+    /// Says nothing about the upstream.
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(piece) = this.ready.pop_front() {
+                let meter = &mut this.meter;
+                let arrived = meter.request.arrived;
+                meter.ttfb.get_or_insert_with(|| arrived.elapsed());
+                meter.bytes_out += piece.len() as u64;
+                return Poll::Ready(Some(Ok(Frame::data(piece))));
+            }
+            if this.meter.is_ended {
+                return Poll::Ready(None);
+            }
+            let next = ready!(Pin::new(&mut this.upstream).poll_frame(cx));
+            if let Err(error) = this.receive(next) {
+                return Poll::Ready(Some(Err(error)));
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ready.is_empty() && self.meter.is_ended
+    }
+}
+
+/// A JSON answer, of which at most [`MAX_KEPT`] bytes are kept. `null` takes the place of a top-level
+/// value over [`MAX_VALUE`], such as a list of embeddings.
+#[derive(Default)]
+struct JsonAnswer {
+    kept: Vec<u8>,
+    depth: u32,
+    in_string: bool,
+    is_escaped: bool,
+    /// Where the present top-level value starts in `kept`; 0 between two.
+    value: usize,
+    /// The rest of the present top-level value is not kept.
+    is_skipping: bool,
+}
+
+impl JsonAnswer {
+    fn read(&mut self, chunk: &[u8]) {
+        for &byte in chunk {
+            if self.kept.len() == MAX_KEPT {
+                return; // what is cut off here is not readable
+            }
+            self.step(byte);
+        }
+    }
+
+    fn step(&mut self, byte: u8) {
+        if self.in_string {
+            let is_escaped = std::mem::take(&mut self.is_escaped);
+            self.is_escaped = byte == b'\\' && !is_escaped;
+            self.in_string = byte != b'"' || is_escaped;
+        } else {
+            match byte {
+                b'"' => self.in_string = true,
+                b'[' | b'{' => self.depth += 1,
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+            if self.depth == 0 || self.depth == 1 && byte == b',' {
+                self.value = 0;
+                self.is_skipping = false;
+            }
+        }
+        if self.is_skipping {
+            return;
+        }
+        self.kept.push(byte);
+        if self.depth == 1 && byte == b':' && !self.in_string {
+            self.value = self.kept.len();
+        } else if self.value > 0 && self.kept.len() - self.value > MAX_VALUE {
+            self.kept.truncate(self.value);
+            self.kept.extend_from_slice(b"null");
+            self.is_skipping = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept of `json`, however it is cut.
+    fn kept(json: &str) -> String {
+        let [whole, small] = [json.len(), 7].map(|length| {
+            let mut answer = JsonAnswer::default();
+            for chunk in json.as_bytes().chunks(length) {
+                answer.read(chunk);
+                assert!(answer.kept.len() <= MAX_KEPT);
+            }
+            String::from_utf8(answer.kept).expect("UTF-8")
+        });
+        assert!(whole == small, "it depends on the chunks");
+        whole
+    }
+
+    #[test]
+    fn only_large_values_of_a_json_answer_are_left_out() {
+        let small = r#"{"id":"r\\\"}","data":[{"a":",:"}],"usage":{"total_tokens":3}}"#;
+        assert_eq!(kept(small), small);
+        for length in MAX_VALUE - 4..MAX_VALUE + 2 {
+            let json = format!(r#"{{"data":"{}","usage":{{"x":3}}}}"#, "x".repeat(length));
+            let expected = r#"{"data":null,"usage":{"x":3}}"#;
+            // The quotes count too.
+            let is_whole = length + 2 <= MAX_VALUE;
+            assert!(
+                kept(&json) == if is_whole { &json } else { expected },
+                "{length}"
+            );
+        }
+
+        // Brackets, commas, colons and quotes in the text must not end the value.
+        let part = r#"{"b":[0.5,-1],"t":"\"]},\\"},"#.repeat(MAX_KEPT / 10);
+        for (case, json, expected) in [
+            (
+                "a large list, usage behind it",
+                format!(r#"{{"id":"r","data":[{part}1],"usage":{{"x":3}},"y":2}}"#),
+                Some(r#"{"id":"r","data":null,"usage":{"x":3},"y":2}"#),
+            ),
+            (
+                "a large text, usage before it",
+                format!(
+                    r#"{{"usage":{{"x":3}},"b64":"{}"}}"#,
+                    "a:,}".repeat(MAX_KEPT)
+                ),
+                Some(r#"{"usage":{"x":3},"b64":null}"#),
+            ),
+            (
+                "two large values",
+                format!(r#"{{"a":[{part}1],"b":[{part}1]}}"#),
+                Some(r#"{"a":null,"b":null}"#),
+            ),
+            (
+                "many small values",
+                format!("{{{}\"usage\":1}}", r#""a":1,"#.repeat(MAX_KEPT)),
+                None,
+            ),
+            ("no object", format!("[{part}1]"), None),
+            ("not JSON", "x".repeat(2 * MAX_KEPT), None),
+        ] {
+            let kept = kept(&json);
+            let is_json = serde_json::from_str::<serde::de::IgnoredAny>(&kept).is_ok();
+            assert_eq!(is_json.then_some(&*kept), expected, "{case}");
+        }
+    }
+}

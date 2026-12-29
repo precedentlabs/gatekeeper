@@ -129,7 +129,7 @@ CREATE TABLE usage (
     model_id        INTEGER NOT NULL,
     model_name      TEXT NOT NULL,
     provider_name   TEXT NOT NULL,
-    endpoint_id     INTEGER, -- NULL when no endpoint was reached
+    endpoint_id     INTEGER, -- NULL when no endpoint was asked
     endpoint_name   TEXT,
     api             TEXT NOT NULL,
     status          INTEGER NOT NULL,

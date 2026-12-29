@@ -490,7 +490,7 @@ pub mod api {
     /// Endpoint 1, which `upstream` stands for, is tested and asked for its models. Returns the
     /// endpoint as the discovery answers it.
     pub async fn test_and_discover(admin: &Client, upstream: &Upstream, api_key: &str) -> Value {
-        upstream.script(Reply::default().head(401, &[]).send("upstream text"));
+        upstream.script_list(Reply::default().head(401, &[]).send("upstream text"));
         let test = post(admin, "admin/endpoints/1/test", &json!({})).await;
         let seen = upstream.take_seen();
         assert_eq!(
@@ -502,14 +502,14 @@ pub mod api {
         expected["status"] = 401.into();
         expected["duration_ms"] = test["duration_ms"].clone();
         assert_eq!(test, expected);
-        upstream.script(
+        upstream.script_list(
             Reply::default()
                 .head(200, &[("content-type", "application/json")])
                 .send(r#"{"data":[{"id":"qwen"}]}"#),
         );
         let discovered = post(admin, "admin/endpoints/1/discover", &json!({})).await;
         assert_eq!(discovered["discovered"][0]["upstream_name"], "qwen");
-        upstream.script(Reply::default().disconnect());
+        upstream.script_list(Reply::default().disconnect());
         let test = post(admin, "admin/endpoints/1/test", &json!({})).await;
         assert_eq!(
             (&test["reachable"], &test["status"]),

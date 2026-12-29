@@ -11,7 +11,9 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use crate::{
     config::Config,
     db::Db,
-    export, join, retention, router,
+    discovery, export, join,
+    proxy::records,
+    retention, router,
     seal::Cipher,
     ssh::{self, Routers, Timing},
     state::AppState,
@@ -99,6 +101,8 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
         stop.clone()
             .run_until_cancelled_owned(write_audit_counts(Arc::clone(&state))),
     );
+    tasks.spawn(records::run(Arc::clone(&state), stop.clone()));
+    tasks.spawn(discovery::run(Arc::clone(&state), stop.clone()));
     tasks.spawn(export::run(Arc::clone(&state), stop.clone()));
     tasks.spawn(
         stop.clone()
@@ -178,7 +182,7 @@ pub mod testing {
     reason = "a test lists its folder on its own runtime"
 )]
 mod tests {
-    use std::io;
+    use std::{io, net::Ipv4Addr};
 
     use jiff::Timestamp;
     use tokio::{
@@ -190,7 +194,8 @@ mod tests {
     use super::*;
     use crate::store::{
         audit::Stream,
-        testing::{add_entries, ids, write},
+        providers::{self, EndpointUpdate},
+        testing::{ADMIN, NOW, add_entries, add_provider, endpoint, ids, write},
     };
 
     /// Waits until the server closes the connection.
@@ -258,7 +263,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_server_exports_and_purges() {
+    async fn a_running_server_exports_purges_and_discovers() {
         let dir = tempfile::tempdir().expect("temp dir");
         let config = testing::config(&dir);
         let exported = config.data_dir.join("audit.jsonl");
@@ -268,8 +273,23 @@ mod tests {
         write(&db, |t| Ok(Stream::Audit.set_exported(t, 1)?))
             .await
             .expect("stored");
+        let provider = add_provider(&db, "local").await;
+        let asked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let asked = asked.expect("a free port");
+        let address = asked.local_addr().expect("bound");
+        write(&db, move |t| {
+            let update = EndpointUpdate {
+                base_url: &format!("http://{address}/v1"),
+                ..endpoint("gpu")
+            };
+            providers::create_endpoint(t, NOW, ADMIN, provider, &update)
+        })
+        .await
+        .expect("a new endpoint");
         drop(db);
         let running = start(config).await.expect("starts");
+        let asked = timeout(Duration::from_secs(10), asked.accept()).await;
+        asked.expect("it asks for models").expect("accepts");
         let deadline = Instant::now() + Duration::from_secs(10);
         let (mut is_exported, mut is_purged) = (false, false);
         while !(is_exported && is_purged) {

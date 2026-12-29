@@ -17,7 +17,7 @@ use crate::{
     conns::Conns,
     db::Db,
     error::ApiError,
-    proxy::balance::Balancer,
+    proxy::{ProxyState, balance::Balancer},
     seal::Cipher,
     store::{groups, models, policies, providers},
 };
@@ -44,6 +44,7 @@ pub struct AppState {
     pub balancer: Arc<Balancer>,
     /// For all requests to endpoints.
     pub upstream: reqwest::Client,
+    pub proxy: ProxyState,
     /// Load it once per request: two loads may see different states.
     pub live: ArcSwap<Snapshot>,
     /// Keeps an older read of the database from replacing a newer one.
@@ -76,6 +77,7 @@ impl AppState {
             counters: Counters::default(),
             balancer: Arc::new(Balancer::new(session_idle)),
             upstream: upstream_client()?,
+            proxy: ProxyState::default(),
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
                 catalog: Catalog::default(),

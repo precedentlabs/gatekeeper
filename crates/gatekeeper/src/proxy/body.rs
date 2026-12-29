@@ -60,9 +60,10 @@ const NESTED_MODEL: &str = "model inside a tool or item";
 const OPENROUTER: &str = "openrouter:";
 /// The parameter to blame for such a tool.
 const OPENROUTER_TOOL: &str = r#"type "openrouter:…""#;
-/// Fields that go around the policy: a provider runs another model or adapter than `model` by them,
-/// or, by `thread`, continues a conversation stored under the key that all users share.
-const REFUSED: [&str; 7] = [
+/// Fields that go around the policy: a provider runs another model or adapter than `model` by them;
+/// continues, by `thread`, a conversation stored under the key that all users share; or, by
+/// `request_id`, stores a response under an id that may be another user's.
+const REFUSED: [&str; 8] = [
     "models",
     "fallbacks",
     "preset",
@@ -70,6 +71,7 @@ const REFUSED: [&str; 7] = [
     "lora",
     "lora_path",
     "thread",
+    "request_id",
 ];
 
 type Fields<'a> = IndexMap<String, &'a RawValue>;
@@ -559,6 +561,8 @@ mod tests {
             ("LoRA_Path", "lora_path"),
             ("thread", "thread"),
             ("Thread", "thread"),
+            ("request_id", "request_id"),
+            ("Request_ID", "request_id"),
         ]
         .map(|(key, field)| (format!(r#""{key}":null"#), field));
         let nested = [

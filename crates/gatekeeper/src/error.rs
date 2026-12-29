@@ -30,6 +30,8 @@ pub enum ApiError {
     UnsupportedApi,
     #[error("This endpoint is not supported.")]
     UnsupportedEndpoint,
+    #[error("WebSocket connections are not supported. Use HTTP.")]
+    WebSocketRefused,
     #[error("No server for this model is available right now.")]
     NoEndpoint,
     #[error("All servers for this model are busy.")]
@@ -163,6 +165,7 @@ impl ApiError {
             }
             Self::UnsupportedApi => (StatusCode::BAD_REQUEST, "unsupported_api"),
             Self::UnsupportedEndpoint => (StatusCode::NOT_FOUND, "unsupported_endpoint"),
+            Self::WebSocketRefused => (StatusCode::UPGRADE_REQUIRED, "unsupported_endpoint"),
             Self::NoEndpoint => (StatusCode::SERVICE_UNAVAILABLE, "no_endpoint_available"),
             Self::EndpointBusy => (StatusCode::TOO_MANY_REQUESTS, "endpoint_busy"),
             Self::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
@@ -368,6 +371,10 @@ mod tests {
             (
                 E::UnsupportedEndpoint,
                 "404 unsupported_endpoint invalid_request_error not_found_error -",
+            ),
+            (
+                E::WebSocketRefused,
+                "426 unsupported_endpoint invalid_request_error invalid_request_error -",
             ),
             (
                 E::NoEndpoint,

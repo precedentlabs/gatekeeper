@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     catalog::{Endpoint, Kind},
     error::ApiError,
-    proxy::headers,
+    proxy::{headers, upstream},
     state::AppState,
     store::providers,
 };
@@ -188,13 +188,7 @@ async fn list(state: &AppState, endpoint: &Endpoint) -> Result<Vec<String>, Fail
 fn log(endpoint: &Endpoint, failure: Failure) -> &'static str {
     let (text, status, cause) = match failure {
         Failure::NoAnswer(error) => {
-            // Once connected, the chain can quote the endpoint: HTTP/2 lets it send a text with an
-            // error.
-            let cause = if error.is_connect() || error.is_timeout() {
-                format!("{:#}", anyhow::Error::from(error))
-            } else {
-                error.to_string()
-            };
+            let cause = upstream::cause(error);
             ("The endpoint did not answer.", None, Some(cause))
         }
         Failure::Refused(status) => (
