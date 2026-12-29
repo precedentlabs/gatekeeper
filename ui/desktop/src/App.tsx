@@ -1,0 +1,115 @@
+import { Button } from "@gatekeeper/shared/components/button";
+import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
+import { Page } from "@gatekeeper/shared/components/page";
+import { KeyRound, Plus } from "lucide-react";
+import { type ReactNode, useState } from "react";
+
+import { AddConnection } from "./AddConnection";
+import { backend, type Profile } from "./backend";
+import { ConnectionCard } from "./ConnectionCard";
+import { useConnections } from "./connections";
+import { EditConnection } from "./EditConnection";
+import { Notice } from "./Notice";
+import { PassphrasePrompt } from "./PassphrasePrompt";
+import { StartOnLogin } from "./StartOnLogin";
+
+type Open = { kind: "add" } | { kind: "edit" | "delete"; profile: Profile };
+
+function Empty({ children }: { children: ReactNode }) {
+  return (
+    <section className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-hairline-strong px-6 py-14 text-center">
+      <span className="flex size-10 items-center justify-center rounded-lg bg-accent/12 text-accent">
+        <KeyRound className="size-5" />
+      </span>
+      <h2 className="text-title font-semibold">No connections yet</h2>
+      <p className="max-w-[44ch] text-muted">
+        Ask your GateKeeper admin for an invite. It holds the server&rsquo;s address and registers
+        this computer once.
+      </p>
+      {children}
+    </section>
+  );
+}
+
+export function App() {
+  const { connections, error, reload, prompt, closePrompt } = useConnections();
+  const [open, setOpen] = useState<Open>();
+  const close = () => setOpen(undefined);
+  const add = () => setOpen({ kind: "add" });
+
+  return (
+    <div className="flex min-h-dvh flex-col">
+      <main className="mx-auto w-full max-w-180 flex-1 px-6 py-5 max-sm:px-4">
+        <Page
+          title="Connections"
+          actions={
+            connections !== undefined &&
+            connections.length > 0 && (
+              <Button onClick={add}>
+                <Plus />
+                Add connection
+              </Button>
+            )
+          }
+        >
+          {error !== undefined && (
+            <Notice
+              tone="danger"
+              title="The saved connections could not be read"
+              action={
+                <Button size="small" onClick={() => void reload()}>
+                  Try again
+                </Button>
+              }
+            >
+              <p className="break-words">{error}</p>
+            </Notice>
+          )}
+          {connections?.length === 0 && (
+            <Empty>
+              <Button variant="primary" className="mt-1" onClick={add}>
+                <Plus />
+                Add connection
+              </Button>
+            </Empty>
+          )}
+          {connections !== undefined && connections.length > 0 && (
+            <ul aria-label="Connections" className="flex flex-col gap-3">
+              {connections.map((connection) => (
+                <li key={connection.profile.id}>
+                  <ConnectionCard
+                    connection={connection}
+                    onEdit={() => setOpen({ kind: "edit", profile: connection.profile })}
+                    onDelete={() => setOpen({ kind: "delete", profile: connection.profile })}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Page>
+      </main>
+      <StartOnLogin />
+
+      {open?.kind === "add" && <AddConnection onSaved={reload} onClose={close} />}
+      {open?.kind === "edit" && (
+        <EditConnection profile={open.profile} onSaved={reload} onClose={close} />
+      )}
+      {open?.kind === "delete" && (
+        <ConfirmDialog
+          open
+          onOpenChange={close}
+          title={`Delete ${open.profile.name}?`}
+          description="This removes the connection and its key from this computer. You need a new invite to connect again. An admin can remove the key from the server as well."
+          action="Delete connection"
+          onConfirm={async () => {
+            await backend.deleteProfile(open.profile.id);
+            await reload();
+          }}
+        />
+      )}
+      {open === undefined && prompt && (
+        <PassphrasePrompt key={prompt.profile.id} profile={prompt.profile} onClose={closePrompt} />
+      )}
+    </div>
+  );
+}

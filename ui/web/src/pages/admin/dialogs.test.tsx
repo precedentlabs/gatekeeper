@@ -1,28 +1,17 @@
 // @vitest-environment jsdom
 import { golden } from "@gatekeeper/shared/fixtures";
+import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 
 import { queryClient } from "../../api/query";
 import { Groups } from "./Groups";
 import { Providers } from "./Providers";
 import { Users } from "./Users";
 import { ModelDialog } from "./providers/ModelDialog";
-
-// jsdom has none, and a checkbox in a form measures itself.
-beforeEach(() => {
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-});
 
 afterEach(() => {
   cleanup();

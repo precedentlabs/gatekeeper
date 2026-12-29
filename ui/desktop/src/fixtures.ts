@@ -1,0 +1,198 @@
+/**
+ * Stands in for the Rust side when the dev server runs with `VITE_FIXTURES=1`. Changes last until
+ * reload. `?empty` on the page address starts without connections, `?broken` with an unreadable
+ * file. The invites `gk1_user` and `gk1_admin` work, and every passphrase except "wrong".
+ */
+import type {
+  Bridge,
+  Connection,
+  InvitePreview,
+  NewConnection,
+  PassphraseChange,
+  PassphraseStorage,
+  Profile,
+  ProfileEdit,
+  Status,
+  TunnelState,
+} from "./backend";
+
+const params = new URLSearchParams(globalThis.location?.search);
+const FINGERPRINT =
+  "SHA512:q0Zb8v1mJ4nXo2sT7yKcR5uLhPwEaDfG9iBxNzVtM3QeWrYj6UkSlOpHgCd0A1FvI8bZx2nLmKtR7yQwEsUa4g";
+
+const failed = (cause: string, reason: string) => ({ state: "failed", cause, reason }) as TunnelState;
+
+const SAMPLES: [string, TunnelState, Partial<Profile>?][] = [
+  ["Work", { state: "connected" }],
+  ["Work, admin", { state: "disconnected" }, { is_admin: true, bind_port: 8081 }],
+  ["Research lab", { state: "reconnecting", attempt: 3, next_in_ms: 7200 }, { bind_port: 8082 }],
+  ["Staging", { state: "connecting" }, { bind_port: 8083 }],
+  [
+    "Office",
+    failed("host_key_changed", "the server's host key is not the one from the invite"),
+    { bind_port: 8084, server_host: "gate.office.example" },
+  ],
+  ["Old account", failed("login_rejected", "the server rejected this user name and key"), { bind_port: 8085 }],
+  ["Home server", failed("port_in_use", "Port 8080 is already in use")],
+];
+
+const connections = new Map<string, Connection>();
+const remembered = new Set<string>();
+const listeners = new Set<(status: Status) => void>();
+
+function add(profile: Omit<Profile, "id">, state: TunnelState): string {
+  const id = crypto.randomUUID();
+  const url = `http://${profile.bind_addr}:${profile.bind_port}/v1`;
+  const status = { id, passphrase_needed: false, ...state };
+  connections.set(id, { profile: { ...profile, id }, url, status });
+  return id;
+}
+
+if (!params.has("empty")) {
+  for (const [name, state, changes] of SAMPLES) {
+    add(
+      {
+        name,
+        server_host: "gate.example.com",
+        server_port: 2222,
+        host_fingerprint: FINGERPRINT,
+        username: "alice",
+        key_path: "C:\\Users\\alice\\AppData\\Roaming\\gatekeeper\\keys\\5a0c1e",
+        bind_addr: "127.0.0.1",
+        bind_port: 8080,
+        is_admin: false,
+        connect_on_start: false,
+        ...changes,
+      },
+      state,
+    );
+  }
+}
+
+function publish(id: string, state: TunnelState, passphrase_needed = false) {
+  const status = { id, passphrase_needed, ...state };
+  const connection = connections.get(id);
+  if (connection) connections.set(id, { ...connection, status });
+  for (const listener of listeners) listener(status);
+}
+
+const fail = (message: string, kind = "other") => Promise.reject({ kind, message });
+
+function connect(id: string, passphrase: string | null, remember: boolean) {
+  if (passphrase === null && !remembered.has(id)) {
+    publish(id, { state: "disconnected" }, true);
+    return true;
+  }
+  publish(id, { state: "connecting" });
+  if (passphrase === "wrong") {
+    publish(id, { state: "disconnected" }, true);
+    return fail("the passphrase is wrong or the key file is damaged");
+  }
+  if (remember) remembered.add(id);
+  setTimeout(() => publish(id, { state: "connected" }), 1500);
+  return true;
+}
+
+function preview(invite: string): InvitePreview | Promise<never> {
+  if (!invite.startsWith("gk1_")) {
+    return fail("this is not a GateKeeper invite: it must start with gk1_");
+  }
+  const is_admin = invite === "gk1_admin";
+  if (!is_admin && invite !== "gk1_user") {
+    return fail("the invite is damaged or incomplete, copy it again");
+  }
+  return {
+    server_host: "gate.example.com",
+    server_port: 2222,
+    username: "alice",
+    host_fingerprint: FINGERPRINT,
+    is_admin,
+    bind_addr: "127.0.0.1",
+    bind_port: is_admin ? 8081 : 8080,
+  };
+}
+
+const isUnconfirmed = (edit: { bind_addr: string; address_confirmed: boolean }) =>
+  !edit.address_confirmed && !edit.bind_addr.startsWith("127.") && edit.bind_addr !== "::1";
+
+const unconfirmed = () =>
+  fail("Anyone who can reach this address can use your models.", "address_unconfirmed");
+
+async function join(connection: NewConnection) {
+  if (isUnconfirmed(connection)) return unconfirmed();
+  const { invite, passphrase, remember, address_confirmed: _, ...choices } = connection;
+  const read = await preview(invite);
+  const id = add(
+    { ...read, ...choices, key_path: "/keys/new", connect_on_start: false },
+    { state: "disconnected" },
+  );
+  return connect(id, passphrase ?? "", remember);
+}
+
+function save({ address_confirmed, ...edit }: ProfileEdit, passphrase: PassphraseChange) {
+  const connection = connections.get(edit.id)!;
+  const isSaved = edit.bind_addr === connection.profile.bind_addr;
+  if (!isSaved && isUnconfirmed({ ...edit, address_confirmed })) return unconfirmed();
+  if (passphrase.action === "remember") remembered.add(edit.id);
+  if (passphrase.action === "forget") remembered.delete(edit.id);
+  const url = `http://${edit.bind_addr}:${edit.bind_port}/v1`;
+  connections.set(edit.id, { ...connection, url, profile: { ...connection.profile, ...edit } });
+}
+
+type Args = {
+  id: string;
+  invite: string;
+  passphrase: string | null;
+  remember: boolean;
+  connection: NewConnection;
+};
+
+function answer(command: string, args: Args): unknown {
+  switch (command) {
+    case "list_profiles":
+      return params.has("broken")
+        ? fail("C:\\Users\\alice\\AppData\\Roaming\\gatekeeper\\client.toml: invalid key at line 3")
+        : [...connections.values()];
+    case "preview_invite":
+      return preview(args.invite);
+    case "join":
+      return join(args.connection);
+    case "connect":
+      return connect(args.id, args.passphrase, args.remember);
+    case "disconnect":
+      return publish(args.id, { state: "disconnected" });
+    case "delete_profile":
+      connections.delete(args.id);
+      return;
+    case "passphrase_storage":
+      return (remembered.has(args.id) ? "remembered" : "asked") satisfies PassphraseStorage;
+    case "save_profile": {
+      const edit = args as unknown as { profile: ProfileEdit; passphrase: PassphraseChange };
+      return save(edit.profile, edit.passphrase);
+    }
+    default:
+      return;
+  }
+}
+
+let startsOnLogin = false;
+
+export const bridge: Bridge = {
+  invoke: async (command, args) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return answer(command, (args ?? {}) as Args);
+  },
+  onStatus: async (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+  autostart: {
+    isEnabled: async () => startsOnLogin,
+    enable: async () => {
+      startsOnLogin = true;
+    },
+    disable: async () => {
+      startsOnLogin = false;
+    },
+  },
+};

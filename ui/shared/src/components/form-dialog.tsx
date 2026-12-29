@@ -29,8 +29,11 @@ export function FormDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && !pending && onClose()}>
+      {/* A stray click must not discard what was typed, nor the second click of a double click close
+          the form that the first one opened. */}
       <DialogContent
         className={className}
+        onInteractOutside={(event) => event.preventDefault()}
         {...(description === undefined && { "aria-describedby": undefined })}
       >
         <DialogTitle>{title}</DialogTitle>

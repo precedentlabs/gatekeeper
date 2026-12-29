@@ -65,4 +65,25 @@ allowed-duplicate-crates = [
     "untrusted",        # 0.7: aws-lc-rs; 0.9: rustls-webpki
     "windows-link",     # 0.2: windows-sys 0.61, windows-core; 0.100: jni; 0.101: tokio, windows-sys 0.101
     "windows-sys",      # 0.61: mio, socket2, tempfile, russh, winapi-util; 0.101: rustix, directories, rpassword, anstyle
+    # Of the desktop app:
+    "base64",         # 0.21: swift-rs, on macOS
+    "dirs",           # 6: auto-launch
+    "foldhash",       # 0.1: hashbrown 0.15
+    "hashbrown",      # 0.12: indexmap 1; 0.15: petgraph
+    "indexmap",       # 1: schemars 0.8 of tauri-utils
+    "jni",            # 0.21: tauri, on Android
+    "jni-sys",        # 0.3: jni 0.21, ndk
+    "miniz_oxide",    # 0.8: png
+    "quick-xml",      # 0.41: wayland-scanner, on Linux
+    "r-efi",          # 5: getrandom 0.3
+    "thiserror",      # 1: jni 0.21, ndk
+    "thiserror-impl", # 1: thiserror 1
+    "windows-targets", # 0.42: windows-sys 0.45 of jni 0.21; also the seven below
+    "windows_aarch64_gnullvm",
+    "windows_aarch64_msvc",
+    "windows_i686_gnu",
+    "windows_i686_msvc",
+    "windows_x86_64_gnu",
+    "windows_x86_64_gnullvm",
+    "windows_x86_64_msvc",
 ]
