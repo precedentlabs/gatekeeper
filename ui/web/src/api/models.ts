@@ -1,16 +1,15 @@
 import type { Model, ModelCreate, ModelUpdate } from "@gatekeeper/shared/api";
 
-import { api } from "./client";
-import { useGet, useWrite } from "./query";
+import { useAdminGet, useAdminWrite } from "./query";
 
-export const useModels = () => useGet<Model[]>("admin/models");
+export const useModels = () => useAdminGet<Model[]>("models");
 
 export const useCreateModel = () =>
-  useWrite((body: ModelCreate) => api.post<Model>("admin/models", body));
+  useAdminWrite((api, body: ModelCreate) => api.post<Model>("models", body));
 
 export const useUpdateModel = () =>
-  useWrite(({ id, ...body }: ModelUpdate & { id: number }) =>
-    api.put<Model>(`admin/models/${id}`, body),
+  useAdminWrite((api, { id, ...body }: ModelUpdate & { id: number }) =>
+    api.put<Model>(`models/${id}`, body),
   );
 
-export const useDeleteModel = () => useWrite((id: number) => api.delete(`admin/models/${id}`));
+export const useDeleteModel = () => useAdminWrite((api, id: number) => api.delete(`models/${id}`));

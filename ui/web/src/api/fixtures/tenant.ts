@@ -1,4 +1,4 @@
-/** Stands in for the server when the dev server runs with `VITE_FIXTURES=1`. Edits last until reload. */
+/** The answers to the routes of a tenant connection. */
 import type {
   AuditPage,
   Group,
@@ -19,7 +19,7 @@ import type {
 import { golden } from "@gatekeeper/shared/fixtures";
 
 type Item = { id: number | string };
-type Body = Record<string, unknown>;
+export type Body = Record<string, unknown>;
 type State = {
   users: User[];
   user_keys: UserKey[];
@@ -233,7 +233,7 @@ function changeToken(method: string, providerId: number): unknown {
   return providerTokens().find((token) => token.provider_id === providerId);
 }
 
-function read(path: string, params: URLSearchParams): unknown {
+export function read(path: string, params: URLSearchParams): unknown {
   if (path.endsWith("/tokens")) return providerTokens();
   switch (path) {
     case "me":
@@ -266,7 +266,7 @@ function read(path: string, params: URLSearchParams): unknown {
   }
 }
 
-function change(method: string, path: string, body: Body): unknown {
+export function change(method: string, path: string, body: Body): unknown {
   if (path === "admin/settings") {
     Object.assign(state.settings, body);
     return settings(state.settings);
@@ -299,13 +299,4 @@ function change(method: string, path: string, body: Body): unknown {
   else Object.assign(item, stored(name, item.id, body));
   derive();
   return method === "DELETE" ? undefined : item;
-}
-
-export function respond(url: string, init: RequestInit): Response {
-  const [path = "", query] = url.split("?");
-  const method = init.method ?? "GET";
-  const body = init.body ? (JSON.parse(init.body as string) as Body) : {};
-  const result =
-    method === "GET" ? read(path, new URLSearchParams(query)) : change(method, path, body);
-  return result === undefined ? new Response(null, { status: 204 }) : Response.json(result);
 }

@@ -23,11 +23,12 @@ import {
 } from "@gatekeeper/shared/components/table";
 import { formatDateTime } from "@gatekeeper/shared/format";
 import { ChevronRight, Download } from "lucide-react";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { useSearchParams } from "react-router";
 
 import { auditDownloadUrl, useAuditLog } from "../../../api/audit";
 import { Loaded } from "../../../api/Loaded";
+import { ScopeContext } from "../../../api/scope";
 import { useUsers } from "../../../api/users";
 import { escapeText, KINDS, sentence } from "./events";
 import { apiParams, type Filters, filterParams, parseFilters, RANGES } from "./filters";
@@ -207,16 +208,17 @@ export function Log() {
   const [searchParams, setSearchParams] = useSearchParams();
   const filters = parseFilters(searchParams);
   const log = useAuditLog(filterParams(filters).toString(), () => apiParams(filters, Date.now()));
+  const base = useContext(ScopeContext);
+  const downloadUrl = () => auditDownloadUrl(base, apiParams(filters, Date.now()));
   return (
     <Card flush id={LOG_ID}>
       <CardHeader title="Audit log">
         <Button asChild size="small">
           <a
             download
-            href={auditDownloadUrl(apiParams(filters, Date.now()))}
+            href={downloadUrl()}
             // A relative range counts from the click, not from when the page was opened.
-            onClick={(event) =>
-              (event.currentTarget.href = auditDownloadUrl(apiParams(filters, Date.now())))
+            onClick={(event) => (event.currentTarget.href = downloadUrl())
             }
           >
             <Download />

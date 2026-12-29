@@ -3,7 +3,7 @@ import type { ProviderToken, TokenCheck, TokenInput } from "@gatekeeper/shared/a
 import { api } from "./client";
 import { useGet, useWrite } from "./query";
 
-// `base` says whose tokens: `me` or `admin/users/<id>`.
+// `base` says whose tokens: `me`, or `users/<id>` below the base of an admin page.
 
 export const useTokens = (base: string) => useGet<ProviderToken[]>(`${base}/tokens`);
 

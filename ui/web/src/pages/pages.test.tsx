@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
-import type { MyModel, UsageBucket } from "@gatekeeper/shared/api";
+import type { MyModel, Policy, UsageBucket } from "@gatekeeper/shared/api";
+import { golden } from "@gatekeeper/shared/fixtures";
+import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { ReactElement } from "react";
+import { createMemoryRouter, matchRoutes } from "react-router";
+import { RouterProvider } from "react-router/dom";
 import { afterEach, expect, test, vi } from "vitest";
 
-import { api } from "../api/client";
+import { api, API } from "../api/client";
+import { respond } from "../api/fixtures";
 import { queryClient } from "../api/query";
+import { adminRoute, routes } from "../routes";
 import { Usage } from "./admin/Usage";
 import { Connect } from "./user/Connect";
 import { Models } from "./user/Models";
@@ -108,4 +114,128 @@ test("usage without a name can be chosen like any other row", async () => {
   expect(requests()?.textContent).toBe("3");
   fireEvent.click(screen.getByRole("button", { name: "Unknown", pressed: true }));
   expect(requests()?.textContent).toBe("8");
+});
+
+/**
+ * The admin pages at a tenant admin's base and at that of a service admin in a tenant, opened at
+ * `address`. The fixtures answer for every tenant.
+ */
+function openAdmin(address: string) {
+  const sent: { method: string; path: string }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const path = url.slice(API.length);
+    sent.push({ method: init.method!, path });
+    return respond(path.replace(/^service\/tenants\/\w+\//, ""), init);
+  });
+  const router = createMemoryRouter(
+    [
+      {
+        hydrateFallbackElement: <></>,
+        children: [adminRoute("admin/"), adminRoute("service/tenants/:slug/admin/")],
+      },
+    ],
+    { initialEntries: [address] },
+  );
+  open(<RouterProvider router={router} />);
+  return { router, sent };
+}
+
+const keys = () => queryClient.getQueryCache().getAll().map(({ queryKey }) => String(queryKey[0]));
+
+test("what is typed in one tenant's page is gone in another's, and nothing is sent", async () => {
+  const [a, b] = ["service/tenants/a/admin/", "service/tenants/b/admin/"];
+  const user = userEvent.setup();
+  // The same page at the other mount first: each mount loads it for itself.
+  const { router, sent } = openAdmin("/admin/prices");
+  const price = () =>
+    screen.findByRole<HTMLInputElement>("textbox", { name: "Input price of qwen3-coder on gpu-2" });
+  const go = (base: string) => act(() => router.navigate(`/${base}prices`));
+  await price();
+  // Both tenants' prices are cached, so that nothing but the base makes the page start over.
+  await go(b!);
+  await price();
+  await go(a!);
+  await user.type(await price(), "0.5");
+  await go(b!);
+  expect((await price()).value).toBe("");
+  expect(sent.filter(({ method }) => method !== "GET")).toEqual([]);
+  expect(keys()).toEqual(["admin/prices", `${b}prices`, `${a}prices`]);
+  expect(new Set(sent.map(({ path }) => path))).toEqual(new Set(keys()));
+
+  await user.type(await price(), "1");
+  await user.click(screen.getByRole("button", { name: "Save 1 changed" }));
+  await waitFor(() => expect(sent).toContainEqual({ method: "PUT", path: `${b}prices` }));
+});
+
+const [engineering] = golden.policies as [Policy];
+
+/** What a page does only when it is used: more requests, and a navigation of its own. */
+const USES: Record<string, (user: UserEvent) => Promise<unknown>> = {
+  users: async (user) => {
+    await user.click(screen.getByRole("button", { name: "Keys and invites of bob" }));
+    await screen.findByRole("heading", { name: "Provider tokens" });
+  },
+  settings: async (user) => {
+    const days = screen.getByLabelText("Audit log, days");
+    await user.clear(days);
+    await user.type(days, "30{Enter}");
+    await screen.findByRole("alertdialog", { name: "Shorten retention?" });
+  },
+  policies: async (user) => {
+    await user.click(screen.getByRole("button", { name: "New policy" }));
+    await user.type(screen.getByLabelText("Name"), "Fresh");
+    await user.click(screen.getByRole("button", { name: "Create policy" }));
+    await screen.findByRole("heading", { name: "Fresh" });
+  },
+};
+
+test.each([
+  "security",
+  "access-review",
+  "dashboard",
+  "users",
+  "groups",
+  "providers",
+  "prices",
+  "policies",
+  `policies/${engineering.id}`,
+  "policies/gone",
+  "usage",
+  "settings",
+])("%s asks, caches and links below the base it is mounted at", async (page) => {
+  const base = "service/tenants/a/admin/";
+  const { router, sent } = openAdmin(`/${base}${page}`);
+  // A download is a link below the same base under the API. React Flow links to its own site.
+  const links: string[] = [];
+  const readLinks = () => {
+    for (const link of document.querySelectorAll('a[href^="/"]')) {
+      links.push(link.getAttribute("href")!.replace(API, "/"));
+    }
+  };
+  const settled = () =>
+    waitFor(() => {
+      screen.getAllByRole("heading");
+      expect(screen.queryByText("Loading")).toBeNull();
+      expect(queryClient.isFetching() + queryClient.isMutating()).toBe(0);
+    });
+  await settled();
+  readLinks();
+  await USES[page]?.(userEvent.setup());
+  await settled();
+  readLinks();
+
+  expect(sent).not.toEqual([]);
+  const asked = [...sent.map(({ path }) => path), ...keys()];
+  expect(asked.filter((path) => !path.startsWith(base))).toEqual([]);
+  expect(links.filter((link) => !link.startsWith(`/${base}`))).toEqual([]);
+  expect(router.state.location.pathname).toContain(`/${base}`);
+});
+
+test.each([
+  ["/admin/users", true],
+  ["/admin/policies/x", true],
+  // No page of its own, so the app's "Page not found" shows.
+  ["/admin", false],
+])("the app serves %s: %s", (address, served) => {
+  expect(matchRoutes(routes, address) !== null).toBe(served);
 });

@@ -5,15 +5,23 @@ import { NavLink, Outlet, useNavigation } from "react-router";
 
 import { Loaded } from "./api/Loaded";
 import { useMe } from "./api/me";
+import type { Base } from "./api/scope";
 import { nav } from "./routes";
 
-function NavList({ label, entries }: { label: string; entries: (typeof nav)["user"] }) {
+type NavListProps = {
+  label: string;
+  entries: (typeof nav)["user"];
+  /** Where the paths of `entries` start, for those of the admin pages. */
+  base?: Base;
+};
+
+function NavList({ label, entries, base }: NavListProps) {
   return (
     <ul aria-label={label} className="flex flex-col gap-0.5 max-md:flex-row">
       {entries.map(({ path, label, icon: Icon }) => (
         <li key={path}>
           <NavLink
-            to={path}
+            to={base ? `/${base}${path}` : path}
             className={({ isActive, isPending }) =>
               cn(
                 "flex items-center gap-2.5 rounded-md px-2.5 py-2 font-medium whitespace-nowrap text-muted transition-colors",
@@ -47,7 +55,7 @@ export function Sidebar({ me }: { me: Me | undefined }) {
         {me?.is_admin_key && (
           <div>
             <p className="px-2.5 pb-1.5 text-micro font-semibold text-muted max-md:hidden">Admin</p>
-            <NavList label="Admin" entries={nav.admin} />
+            <NavList label="Admin" entries={nav.admin} base="admin/" />
           </div>
         )}
       </nav>

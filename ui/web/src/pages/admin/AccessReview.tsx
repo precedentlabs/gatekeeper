@@ -23,10 +23,11 @@ import {
 } from "@gatekeeper/shared/components/table";
 import { formatCount, formatDate, formatDateTime } from "@gatekeeper/shared/format";
 import { ChevronRight, Download, Printer } from "lucide-react";
-import { useState } from "react";
+import { useContext, useState } from "react";
 
-import { ACCESS_REVIEW_CSV_URL, useAccessReview } from "../../api/audit";
+import { accessReviewCsvUrl, useAccessReview } from "../../api/audit";
 import { Loaded } from "../../api/Loaded";
+import { ScopeContext } from "../../api/scope";
 
 /** Paper is light and wide, without the app around the report and without clipped columns. */
 const PRINT_STYLE = `@media print {
@@ -270,6 +271,7 @@ function Report({ users }: { users: AccessUser[] }) {
 
 export function AccessReview() {
   const review = useAccessReview();
+  const base = useContext(ScopeContext);
   return (
     <Page
       title="Access review"
@@ -280,7 +282,7 @@ export function AccessReview() {
             Print
           </Button>
           <Button asChild>
-            <a download href={ACCESS_REVIEW_CSV_URL}>
+            <a download href={accessReviewCsvUrl(base)}>
               <Download />
               Download CSV
             </a>

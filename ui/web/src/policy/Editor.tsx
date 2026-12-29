@@ -15,11 +15,12 @@ import { Switch } from "@gatekeeper/shared/components/switch";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { ArrowLeft, WandSparkles } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Link, useBeforeUnload, useBlocker } from "react-router";
 
 import { ApiError } from "../api/client";
 import { usePolicies, useSavePolicy } from "../api/policies";
+import { ScopeContext } from "../api/scope";
 import { Canvas, FIT_VIEW } from "./Canvas";
 import type { Catalog } from "./catalog";
 import { grantsNothing } from "./graph";
@@ -75,6 +76,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
   const { base, draft, dirty, content, edit, load, setBase } = useDraft(policy);
   const policies = usePolicies();
   const save = useSavePolicy();
+  const scope = useContext(ScopeContext);
   const { fitView } = useReactFlow();
   const [failure, setFailure] = useState<Failure>();
   const [conflict, setConflict] = useState(false);
@@ -148,7 +150,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
         <>
           {dirty && <Badge tone="warning">unsaved changes</Badge>}
           <Button asChild variant="ghost">
-            <Link to="/admin/policies">
+            <Link to={`/${scope}policies`}>
               <ArrowLeft />
               All policies
             </Link>

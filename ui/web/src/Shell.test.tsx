@@ -17,4 +17,5 @@ test.each([
   );
   expect(html).toContain('aria-label="Your account"');
   expect(html.includes('aria-label="Admin"')).toBe(admin);
+  expect(html.includes('href="/admin/users"')).toBe(admin);
 });

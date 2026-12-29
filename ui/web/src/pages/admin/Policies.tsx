@@ -19,7 +19,7 @@ import {
 import { toast } from "@gatekeeper/shared/components/toast";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Plus } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Loaded } from "../../api/Loaded";
@@ -33,6 +33,7 @@ import {
   useSavePolicy,
 } from "../../api/policies";
 import { useProviders } from "../../api/providers";
+import { ScopeContext } from "../../api/scope";
 import { useUsers } from "../../api/users";
 import { Editor } from "../../policy/Editor";
 import { TimezoneSelect, browserTimezone } from "../../policy/TimezoneSelect";
@@ -66,6 +67,7 @@ function useCatalog() {
 function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
   const [name, setName] = useState("");
   const [timezone, setTimezone] = useState(browserTimezone);
+  const base = useContext(ScopeContext);
   const create = useCreatePolicy();
   const navigate = useNavigate();
 
@@ -77,7 +79,7 @@ function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
       onSubmit={async () => {
         const policy = { name: name.trim(), timezone, enabled: true, sort, blocks: [], edges: [] };
         const { id } = await create.mutateAsync(policy);
-        await navigate(`/admin/policies/${id}`);
+        await navigate(`/${base}policies/${id}`);
       }}
     >
       <Field label="Name">
@@ -103,6 +105,7 @@ function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
 type PolicyListProps = { policies: Policy[]; refresh: () => void };
 
 function PolicyList({ policies, refresh }: PolicyListProps) {
+  const base = useContext(ScopeContext);
   const { catalog } = useCatalog();
   const save = useSavePolicy();
   const remove = useDeletePolicy();
@@ -194,7 +197,7 @@ function PolicyList({ policies, refresh }: PolicyListProps) {
                     </TableCell>
                     <TableCell className="whitespace-normal">
                       <Link
-                        to={`/admin/policies/${id}`}
+                        to={`/${base}policies/${id}`}
                         className="font-medium text-accent hover:underline"
                       >
                         {name}
@@ -262,11 +265,12 @@ function PolicyEditor({ policy }: { policy: Policy }) {
 }
 
 function PolicyNotFound() {
+  const base = useContext(ScopeContext);
   return (
     <Page title="Policy not found">
       <p className="text-muted">
         It may have been deleted.{" "}
-        <Link to="/admin/policies" className="text-accent hover:underline">
+        <Link to={`/${base}policies`} className="text-accent hover:underline">
           All policies
         </Link>
       </p>

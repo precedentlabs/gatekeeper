@@ -6,9 +6,10 @@ import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { formatCount } from "@gatekeeper/shared/format";
-import { useState } from "react";
+import { useContext, useState } from "react";
 
 import { Loaded } from "../../../api/Loaded";
+import { ScopeContext } from "../../../api/scope";
 import { type Periods, previewSettings, useSaveSettings, useSettings } from "../../../api/settings";
 
 const MIN = 30;
@@ -40,6 +41,7 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
   const [preview, setPreview] = useState<Settings>();
   const [busy, setBusy] = useState(false);
   const save = useSaveSettings();
+  const base = useContext(ScopeContext);
 
   const next: Periods = {
     audit_retention_days: Number(input.audit_retention_days),
@@ -67,7 +69,7 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
     setBusy(true);
     try {
       if (shortened.length === 0) await apply(next);
-      else setPreview(await previewSettings(next));
+      else setPreview(await previewSettings(base, next));
     } catch (error) {
       toast.error((error as Error).message);
     } finally {

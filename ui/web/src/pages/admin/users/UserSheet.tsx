@@ -12,9 +12,10 @@ import {
 } from "@gatekeeper/shared/components/sheet";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { formatDate, formatDateTime } from "@gatekeeper/shared/format";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useContext, useState } from "react";
 
 import { Loaded } from "../../../api/Loaded";
+import { ScopeContext } from "../../../api/scope";
 import {
   useCreateUserKey,
   useDeleteUser,
@@ -189,6 +190,7 @@ function Keys({ userId }: { userId: number }) {
 /** Everything about one user. */
 export function UserSheet({ user, groups, onInvite, onClose }: UserSheetProps) {
   const remove = useDeleteUser();
+  const base = useContext(ScopeContext);
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="w-140 gap-6">
@@ -212,7 +214,7 @@ export function UserSheet({ user, groups, onInvite, onClose }: UserSheetProps) {
           </div>
         </section>
         <Keys userId={user.id} />
-        <TokenList base={`admin/users/${user.id}`} own={false} />
+        <TokenList base={`${base}users/${user.id}`} own={false} />
         <div className="border-t pt-4">
           <ConfirmButton
             label="Delete user"

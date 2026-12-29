@@ -1,7 +1,9 @@
 import type { UsageBucket, UsageGroup, UsageQuery } from "@gatekeeper/shared/api";
 import { useQuery } from "@tanstack/react-query";
+import { useContext } from "react";
 
 import { api } from "./client";
+import { type Base, ScopeContext } from "./scope";
 
 /** A span ending now, or whole days of the browser's time zone as `YYYY-MM-DD`, both included. */
 export type Range = "24h" | "7d" | "30d" | { from: string; to: string };
@@ -31,7 +33,7 @@ export function resolveRange(range: Range, now: number): UsageQuery {
 }
 
 /** A relative range is resolved at every fetch, so a tab left open never shows an old span. */
-export const useReport = (path: "me/usage" | "admin/usage", range: Range, groupBy?: UsageGroup) =>
+export const useReport = (path: "me/usage" | `${Base}usage`, range: Range, groupBy?: UsageGroup) =>
   useQuery({
     queryKey: [path, range, groupBy],
     queryFn: async ({ signal }): Promise<UsageReport> => {
@@ -50,4 +52,4 @@ export const useReport = (path: "me/usage" | "admin/usage", range: Range, groupB
   });
 
 export const useUsage = (range: Range, groupBy: UsageGroup) =>
-  useReport("admin/usage", range, groupBy);
+  useReport(`${useContext(ScopeContext)}usage`, range, groupBy);
