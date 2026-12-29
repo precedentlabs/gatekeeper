@@ -8,8 +8,8 @@ import { Button } from "./button";
 /*
  * Radix returns the focus to a `Dialog.Trigger`. These dialogs open from state and have none, so
  * each remembers what had the focus and, for when that element is deleted, the focusable element
- * around it, such as a row. One opened from another dialog also keeps that panel, and that dialog's
- * own way back, for when it has handed over.
+ * around it, such as a row, and the page's `<main>`. One opened from another dialog also keeps that
+ * panel, and that dialog's own way back, for when it has handed over.
  */
 
 /** Where the focus may return to, the nearest first. */
@@ -23,10 +23,13 @@ function pathFromFocus(): HTMLElement[] {
   if (menu) focused = document.getElementById(menu.getAttribute("aria-labelledby")!);
   if (!(focused instanceof HTMLElement)) return [];
   const around = focused.parentElement?.closest<HTMLElement>("[tabindex]");
-  const near = around ? [focused, around] : [focused];
+  const near = [focused, around, focused.closest("main")].filter((element) => element != null);
   const panel = focused.closest<HTMLElement>("[role=dialog], [role=alertdialog]");
   return panel ? [...near, panel, ...(panelPaths.get(panel) ?? [])] : near;
 }
+
+const releaseFocus = ({ currentTarget }: Event) =>
+  (currentTarget as HTMLElement).removeAttribute("tabindex");
 
 export function Dialog(props: ComponentProps<typeof Primitive.Root>) {
   // Read while rendering: `autoFocus` and a dialog closing in the same commit move the focus.
@@ -63,7 +66,16 @@ export function ModalPanel({
           const back = path.find((element) => element.isConnected);
           if (!back) return;
           event.preventDefault();
-          back.focus();
+          if (back.matches("main")) {
+            // Only while it has the focus: a click on text would focus it too, and Tab would then
+            // go on from the top of the page.
+            back.tabIndex = -1;
+            back.addEventListener("blur", releaseFocus, { once: true });
+            back.addEventListener("pointerdown", releaseFocus, { once: true });
+          }
+          // The page cannot scroll under a modal, so nothing to bring into view; `<main>` can be
+          // taller than the window.
+          back.focus({ preventScroll: true });
         }}
         {...props}
       >

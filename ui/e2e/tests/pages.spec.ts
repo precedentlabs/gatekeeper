@@ -1,3 +1,4 @@
+import type { Provider } from "@gatekeeper/shared/api";
 import type { Locator } from "@playwright/test";
 
 import { api, expect, opened, test } from "../fixtures";
@@ -173,6 +174,77 @@ for (const [path, opener, title] of [
     await expect(button).toBeFocused();
   });
 }
+
+test.describe("a deletion", () => {
+  // A name that no other test uses: all of them share one server.
+  const PROVIDER = "Retired";
+
+  test.afterEach(async ({ request }) => {
+    for (const { id, name } of await api<Provider[]>(request, "GET", "providers")) {
+      if (name === PROVIDER) await api(request, "DELETE", `providers/${id}`);
+    }
+  });
+
+  test("leaves the focus on the page and the page where it was", async ({ page, request }) => {
+    const { id: provider_id } = await api<Provider>(request, "POST", "providers", {
+      ...{ name: PROVIDER, per_user_token: false, tokens_on_new_host: null },
+    });
+    const { id: endpoint_id } = await api<{ id: number }>(request, "POST", "endpoints", {
+      ...{ provider_id, name: "retired-01", kind: "custom", base_url: "http://127.0.0.1:1" },
+      ...{ auth_style: "none", apis: ["chat"], priority: 0, weight: 1, max_running: null, enabled: false },
+    });
+    for (const name of ["retired-a", "retired-b"]) {
+      await api(request, "POST", "models", {
+        ...{ provider_id, public_name: name, display_name: name, description: "", published: false },
+        endpoints: [{ endpoint_id, upstream_name: name }],
+      });
+    }
+    // Without the cards of other providers, which other specs add, change and remove meanwhile.
+    await page.route("**/api/admin/providers", async (route) => {
+      const response = await route.fetch();
+      const providers: Provider[] = await response.json();
+      await route.fulfill({ response, json: providers.filter(({ id }) => id === provider_id) });
+    });
+    await page.goto("/gatekeeper/admin/providers");
+    await opened(page, "Providers");
+
+    /** Deletes by keyboard what has the button `Delete ${kind} ${name}`. */
+    const remove = async (kind: string, name: string) => {
+      const button = page.getByRole("button", { name: `Delete ${kind} ${name}` });
+      await button.press("Enter");
+      const question = page.getByRole("alertdialog", { name: `Delete ${kind}` });
+      await question.getByRole("button", { name: `Delete ${kind}` }).press("Enter");
+      await expect(button).toHaveCount(0);
+      await expect(page.getByRole("main")).toBeFocused();
+      await expect(page.getByRole("main")).toHaveCSS("outline-style", "none");
+    };
+    /** Tab goes on from the text that was clicked, not from the top of the page. */
+    const clickAndTab = async () => {
+      await page.getByText("retired-b", { exact: true }).first().click();
+      await page.keyboard.press("Tab");
+      await expect(page.getByRole("button", { name: "Publish retired-b" })).toBeFocused();
+    };
+    await clickAndTab();
+
+    // Narrow, the navigation is above the page, and bringing `<main>` into view would scroll past it.
+    // So a window that ends at a row of the card, with the page scrolled by only a little.
+    await page.setViewportSize({ width: 700, height: 900 });
+    const height = await page
+      .getByRole("button", { name: "Delete model retired-a" })
+      .evaluate((button) => Math.ceil(button.getBoundingClientRect().bottom + scrollY) - 40);
+    await page.setViewportSize({ width: 700, height });
+    await page.evaluate(() => scrollTo(0, 40));
+    const heading = page.getByRole("heading", { name: PROVIDER, exact: true });
+    const before = (await heading.boundingBox())!.y;
+    await remove("model", "retired-a");
+    expect(await page.evaluate(() => scrollY)).toBe(40);
+    expect((await heading.boundingBox())!.y).toBe(before);
+    await clickAndTab();
+
+    await remove("endpoint", "retired-01");
+    await remove("provider", PROVIDER);
+  });
+});
 
 test.describe("with the everyday key", () => {
   test.use({ tunnel: "EVERYDAY", expectedErrors: /status of 403/ });

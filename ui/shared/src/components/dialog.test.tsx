@@ -90,19 +90,26 @@ test("closing returns the focus to the opener, also after one dialog hands over"
   await waitFor(() => expect(document.activeElement).toBe(opener));
 });
 
-test("a deleted opener leaves the focus to the focusable element around it", async () => {
+test.each([
+  ["opener", "group"],
+  ["row", "main"],
+])("a deleted %s leaves the focus to the %s around it", async (gone, around) => {
   function Host() {
     const [open, setOpen] = useState(false);
     const [deleted, setDeleted] = useState(false);
     return (
       <>
-        <div role="group" aria-label="Row" tabIndex={-1}>
-          {!deleted && (
-            <button type="button" onClick={() => setOpen(true)}>
-              Remove
-            </button>
+        <main>
+          {!(deleted && gone === "row") && (
+            <div role="group" aria-label="Row" tabIndex={-1}>
+              {!deleted && (
+                <button type="button" onClick={() => setOpen(true)}>
+                  Remove
+                </button>
+              )}
+            </div>
           )}
-        </div>
+        </main>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogContent aria-describedby={undefined}>
             <DialogTitle>Remove</DialogTitle>
@@ -130,7 +137,13 @@ test("a deleted opener leaves the focus to the focusable element around it", asy
 
   await user.click(opener);
   await user.click(screen.getByRole("button", { name: "Confirm" }));
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("group")));
+  const back = screen.getByRole(around);
+  await waitFor(() => expect(document.activeElement).toBe(back));
+
+  // Only `<main>` stops being focusable, so that a click on its text does not focus it.
+  await user.tab();
+  expect(document.activeElement).not.toBe(back);
+  expect(back.hasAttribute("tabindex")).toBe(around === "group");
 });
 
 test("a click beside a form leaves it open, Escape closes it", async () => {

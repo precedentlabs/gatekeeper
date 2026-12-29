@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Scripts and instructions to run the server on FreeBSD in a Bastille jail (`deploy/freebsd`).
 - **Per-user provider tokens:** an admin can mark a provider "Per-user token required". Requests to it then carry each user's own token instead of the shared API key, so that a system such as LiteLLM can track usage and set limits per person. Users set and check their token on the Models page, admins on the Users page; users without a token do not see the provider's models.
 
+### Fixed
+
+- After something is deleted in the web UI or the desktop app, the keyboard focus stays in the page's content instead of going back to the top of the window.
+
 ### Security
 
 - A client can no longer bring a key of its own to a provider in headers such as LiteLLM's `x-litellm-api-key`, which that system would use instead of the token or API key GateKeeper sends.
