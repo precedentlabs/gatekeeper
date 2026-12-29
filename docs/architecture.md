@@ -1021,7 +1021,7 @@ type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: s
 // login.rs: owns "<realm>/<name>"
 pub const SERVICE: &str = "service";
 pub fn parse(login: &str) -> Option<(&str, &str)>;  pub fn format(realm: &str, name: &str) -> String;
-// username.rs: pub fn is_valid_slug(s: &str) -> bool;     // is_valid, and not SERVICE
+// username.rs: pub fn is_valid_slug(s: &str) -> bool;     // is_valid, starts with a letter or digit, and not SERVICE
 // invite.rs: "gk2_" + base64url of {"h","p","f","t","c"} plus {"u","a"} for one person; without "u" it is a seat
 pub struct Invite { pub host: String, pub port: u16, pub fingerprint: Fingerprint, pub tenant: String, pub code: [u8; 32], pub kind: InviteFor }
 pub enum InviteFor { Person { username: String, is_admin: bool }, Seat }

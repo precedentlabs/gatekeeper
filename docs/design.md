@@ -352,10 +352,10 @@ GateKeeper is a door into company systems, so it records who came in, from where
 | Kind | Severity | Recorded besides time, user, key fingerprint, connection id and IP |
 |---|---|---|
 | `login.accepted` | info; warning if the log has no login of this key from this IP in the last 90 days, or in the retention period if that is shorter | client version, admin key or not, `new_ip` |
-| `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled, too many connections |
+| `login.refused` | warning | attempted username, offered fingerprint, reason: unknown key, wrong user, user disabled, too many connections, and of step 15: unknown tenant, tenant suspended or ended, access ended, the tenant's connection quota |
 | `login.burst` | warning | 10 or more refused logins within 10 minutes from one IP (IPv6: per /64) or for one username; an IP over the limit no longer counts toward usernames |
 | `login.preauth_dropped` | info | limit or timeout that dropped the connection |
-| `connection.closed` | info | reason (client, keepalive, disabled, key removed, shutdown), duration, bytes in and out |
+| `connection.closed` | info | reason (client, keepalive, disabled, key removed, tenant suspended or ended, access ended, shutdown), duration, bytes in and out |
 | `tunnel.refused` | warning | requested host, port or channel type |
 | `invite.created`, `invite.used`, `invite.refused` | info; warning for admin invites and refusals | for whom, admin or not, created by, joining key |
 | `guard.blocked` | warning | which check failed, the Host or Origin value |
@@ -364,7 +364,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 | `admin.denied` | warning | everyday key on an admin route, a tenant's key on a service route, or a change by a key that has just lost its admin rights: method and path |
 | `admin.changed` | info; warning when it creates an admin key, an admin invite, changes an API key, or deletes or redirects user tokens on a new host | object, old and new values; an API key only as "changed"; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` |
 | `token.changed` | info for one's own token, warning for another user's | written by admins and users: object `token`, target `<username>/<provider>`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null` |
-| `access.refused` | info | requested model, reason: unknown model, not allowed, outside window, rate, streams, endpoint busy, no token |
+| `access.refused` | info | requested model, reason: unknown model, not allowed, outside window, rate, streams, monthly limit, endpoint busy, no token |
 
 - **Same transaction:** an admin change, a user's token change, an invite and its audit entry are written in one transaction; if the entry cannot be written, the change does not happen. All other events go through the writer without delaying the caller.
 - **Requests** are audited by their `usage` row, which carries connection id, IP, client program (`User-Agent`, cut to 200 characters) and sizes. `access.refused` tells unknown models from forbidden ones; the answer to the client does not.
@@ -494,7 +494,7 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
 
 **Tenant**
 
-- `slug` (rule of a username, unique, never changes; `service` and `join` are reserved), `name` (shown to people), and optional contact data: company, contact person, email, note.
+- `slug` (rule of a username, but starting with a letter or digit, because it is part of addresses; unique, never changes; `service` and `join` are reserved), `name` (shown to people), and optional contact data: company, contact person, email, note.
 - **Suspend** and the optional **end date** refuse logins and close every connection of the tenant at once. Data stays, retention goes on, discovery stops; both can be undone. A client that was refused must be connected again by hand.
 - **Delete** needs a suspended tenant and is refused for the last one (409 `tenant_active`, `last_tenant`). It removes the folder, empties the contact data and keeps slug, name and ledger rows for invoices. The slug is free again.
 - **Quotas**, each a number or unlimited: users, connections at once, own providers. A change beyond one is 409 `quota_reached`; a login beyond the connection quota ends before it is answered, so that the client tries again later. A lowered quota removes nothing.
