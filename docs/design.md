@@ -155,7 +155,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 
 `base_url` always includes `/v1`. For `anthropic`, add `anthropic-version: 2023-06-01` to discovery calls and to requests that lack it.
 
-**Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. Default `public_name` is the upstream name, or `<provider>/<name>` if that is taken.
+**Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` (with `?limit=1000` for `anthropic`, whose default page has 20 entries) per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. The publish form proposes the upstream name as `public_name`, or `<provider>/<name>` if that is taken.
 
 `GET /v1/models` lists published models the user has any policy path to, regardless of the current time window: `{object:"list", data:[{id, object:"model", created, owned_by: provider, display_name, description}]}`. This satisfies both OpenAI clients and Claude Code discovery.
 
