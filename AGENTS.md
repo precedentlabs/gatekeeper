@@ -21,7 +21,7 @@ resolved details of the design.
 | Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --exclude gatekeeper-desktop --all-targets -- -D warnings` |
 | UI install and build (before any `gatekeeper` build) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
 | Web UI without a server (fixtures) | `VITE_FIXTURES=1 npm run dev --prefix ui` |
-| Tests (gate) | `cargo test --workspace --exclude gatekeeper-desktop` |
+| Tests (gate) | `cargo test --workspace` |
 | UI tests (gate) | `npm test --prefix ui` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
 | Desktop build and lint (gate) | `cargo build -p gatekeeper-desktop && CARGO_TARGET_DIR=target/nightly cargo +nightly clippy -p gatekeeper-desktop --all-targets -- -D warnings` |

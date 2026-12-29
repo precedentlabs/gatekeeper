@@ -340,7 +340,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 - **Flood control** for refusals only (`login.refused`, `login.preauth_dropped`, `tunnel.refused`, `invite.refused`, `guard.blocked`, `admin.denied`, `access.refused`); accepted logins, closed connections and changes are always written one by one. The first refusal of a kind from one source (IP, IPv6 per /64; user; reason) is written at once; repeats within 60 s are counted and written as one entry with `count`. The table of open counts is bounded (10,000; beyond it one shared overflow entry per kind).
 - Client-controlled text (usernames, hosts, models, versions) is cut to 200 characters and control characters are escaped.
 - **Tamper evidence:** `hash` = SHA-384 over the previous entry's hash and this entry's canonical JSON. `gatekeeper audit verify` walks the chain from the anchor. Retention removes the oldest entries, moves the anchor and writes an `audit.purged` entry with the number, time range and new anchor; `verify` also fails when the anchor has no matching purge entry. The chain proves edits and gaps; someone who controls the server could rebuild it or cut off its end, which only an exported copy reveals.
-- **Export:** a JSON lines file for log collectors, one line per audit entry (with its hash) and per request, stream name in `stream`. A background task follows the tables with a stored cursor, so a restart loses nothing and at most repeats the last lines; it rotates at `audit_file_max_mib` and keeps `audit_file_keep` files. A full disk stops the export, logs an error and never blocks requests; it catches up later.
+- **Export:** a JSON lines file for log collectors, one line per audit entry (with its hash) and per request, stream name in `stream`. A background task follows the tables with a stored cursor, so a restart loses nothing and at most repeats the last lines; it rotates at `audit_file_max_mib` and keeps `audit_file_keep` older files beside the current one. A full disk stops the export, logs an error and never blocks requests; it catches up later.
 - **Security page:** warnings of the last 7 days first, then the filterable log with download. **Access review page:** for every user: enabled, groups, keys (admin, created, last used, unused for 90 days), last login, and every reachable model with the policy and block that grants it, limits, windows and class; CSV for ISO 27001 or SOC 2 reviews. CSV cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
 - **Retention** is set on the Settings page (the Security page shows the current periods and links there), in days, separately for audit entries and request records (default 365 each) and purged daily, 24 hours after the last purge, also across restarts. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
 - IP addresses and usage per person are personal data: only admin keys see them.
@@ -414,6 +414,24 @@ Manual checks:
 - **What changes:** models and limits hold for the time of the call; the text says so and names its own address to read it again.
 - It contains no key, fingerprint, other user, policy name, upstream address or price. Names and descriptions come from admins and upstreams: they are written as table cells, with line breaks and Markdown control characters escaped, so none can add an instruction of its own block.
 - Rendered with plain string writing from one template file; no template engine.
+
+### 14. CI, versions and releases
+
+Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
+
+- **CI** (`.github/workflows/ci.yml`) on every push to `main` and every pull request: the checks of `AGENTS.md`, with the tests on Linux, Windows and macOS. A weekly run repeats the vulnerability and licence checks, because new advisories appear without a commit.
+- **Safety of the pipeline:** third-party actions are pinned to a commit, workflows get read access only and a job asks for more where it needs it, no workflow runs code of a pull request with secrets, release files carry a build provenance attestation.
+- **Version:** semantic versioning, one version for server, CLI and desktop app, written once in `[workspace.package]` of the root `Cargo.toml`; everything else reads it from there. Before 1.0 a minor version may change configuration, database or tunnel protocol; the notes say so. A database is only ever migrated forward, and a newer client works with an older server of the same minor version and the other way round.
+- **Release cycle:** commits follow Conventional Commits (`feat:`, `fix:`, `!` for a breaking change). A maintainer starts the release workflow by hand on `main`. It derives the next version and the notes from the commits since the last tag (git-cliff; a version can be given instead), runs the CI workflow, and builds every file with that version. By default it stops there and offers the files and notes for inspection. With `publish` switched on it then commits the version and `CHANGELOG.md`, creates the tag `vX.Y.Z` and the GitHub release with all files. So a tag exists only when every platform succeeded. If `main` moved in the meantime, publishing fails and the run is repeated. A version with a suffix (`0.2.0-rc.1`) becomes a pre-release. A fix for a released version goes to `main` and is released from there. No bot opens pull requests, because the organisation forbids that for all its repositories.
+- **Files:**
+
+| Part | Linux | Windows | macOS |
+|---|---|---|---|
+| Server and CLI (`gatekeeper`) | `x86_64`, `aarch64` as `.tar.gz`, glibc 2.35 or newer | `x86_64` as `.zip` | `aarch64`, `x86_64` as `.tar.gz` |
+| Desktop app | `x86_64` as `.AppImage`, `.deb`, `.rpm` | `x86_64` installer `.exe` | `aarch64`, `x86_64` as `.dmg` |
+
+  Plus `SHA256SUMS`. Every archive holds `LICENSE.md`, `COMMERCIAL.md` and `THIRD-PARTY-LICENSES.md`.
+- **Signing:** the desktop files are signed (and notarised on macOS) when the repository has the certificates as secrets. Without them the build still succeeds, and the release notes say that Windows and macOS will warn.
 
 ## Assumptions & contingencies
 
