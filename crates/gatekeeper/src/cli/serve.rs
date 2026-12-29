@@ -29,7 +29,7 @@ impl Args {
 }
 
 #[cfg(unix)]
-async fn stop_requested() -> io::Result<()> {
+pub(super) async fn stop_requested() -> io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
@@ -39,6 +39,6 @@ async fn stop_requested() -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-async fn stop_requested() -> io::Result<()> {
+pub(super) async fn stop_requested() -> io::Result<()> {
     tokio::signal::ctrl_c().await
 }
