@@ -39,7 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Pinned, so that a new lint cannot break `main` overnight. Moved by hand.
+      # Pinned, so that a new lint cannot break `main` overnight. Moved by hand, in the change
+      # that needs a newer one.
       RUSTUP_TOOLCHAIN: nightly-2026-12-28
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

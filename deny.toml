@@ -21,7 +21,7 @@ allow = [
 unused-allowed-license = "allow"
 exceptions = [
     # Mozilla's root certificates as data, under a permissive data licence. A dependency of
-    # rustls-platform-verifier for targets GateKeeper does not ship (Android, WebAssembly).
+    # rustls-platform-verifier for WebAssembly, which GateKeeper does not ship.
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
 ]
 # The workspace crates are unpublished and carry GateKeeper's own licence.
