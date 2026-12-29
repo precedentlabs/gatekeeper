@@ -17,11 +17,11 @@ import {
 import { Switch } from "@gatekeeper/shared/components/switch";
 import { Plus, Trash2, TriangleAlert, X } from "lucide-react";
 
+import { LimitField } from "../limits/LimitField";
 import { BlockIcon } from "./blocks/BlockIcon";
 import { type Catalog, describeTarget } from "./catalog";
 import { QOS_NAMES } from "./describe";
 import { type Graph, linkError } from "./graph";
-import { LimitField } from "./LimitField";
 import { WeekGrid } from "./WeekGrid";
 
 /** The name, and for one of several blocks of a provider also who uses it. */
@@ -150,12 +150,16 @@ export function SidePanel({
 
       <LimitField
         label="Requests per minute"
+        unit="count"
+        inherit
         value={settings.rpm}
         initial={60}
         onChange={(rpm) => onSettings({ rpm })}
       />
       <LimitField
         label="Running at once"
+        unit="count"
+        inherit
         value={settings.concurrency}
         initial={4}
         onChange={(concurrency) => onSettings({ concurrency })}

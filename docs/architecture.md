@@ -127,6 +127,7 @@ None. The pinned seams below take its place.
 | `web/src/pages/user/`, `pages/admin/` | One file per page |
 | `web/src/charts/` | Usage range picker, series, axis ticks, charts and totals |
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
+| `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value |
 | `desktop/src/` | Connections, add, edit |
 | `desktop/src-tauri/src/{main,commands,connections,error,tray,window,secrets}.rs` | Commands, tunnels and profiles, tray, close behaviour, keychain |
 | `e2e/` | Playwright against the demo server, screenshots |
