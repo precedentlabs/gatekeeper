@@ -523,7 +523,7 @@ impl Prices {
 // gatekeeper/src/store/prices.rs
 pub struct PriceRow { pub model_id: i64, pub endpoint_id: i64, pub prices: Prices }
 pub fn list(c: &Connection) -> rusqlite::Result<Vec<PriceListing>>;
-pub fn put(t: &Transaction<'_>, rows: &[PriceRow]) -> Result<(), ApiError>;   // all or nothing
+pub fn put(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, rows: &[PriceRow]) -> Result<(), ApiError>;   // all or nothing
 
 // gatekeeper/src/error.rs: 400 `invalid_price`
 InvalidPrice { model_id: i64, endpoint_id: i64 }

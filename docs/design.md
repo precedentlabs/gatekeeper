@@ -84,7 +84,7 @@ user_key(id, user_id CASCADE, name, public_key, fingerprint UNIQUE, is_admin, cr
 invite(id, user_id CASCADE, code_hash UNIQUE, is_admin, expires_at, used_at)
 grp(id, name UNIQUE);  grp_member(group_id CASCADE, user_id CASCADE, PK both)
 provider(id, name UNIQUE)
-endpoint(id, provider_id CASCADE, name, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, max_running NULL, enabled)
+endpoint(id, provider_id CASCADE, name UNIQUE per provider, kind, base_url, api_key_enc NULL, auth_style, apis JSON, priority, weight, max_running NULL, enabled)
 discovered_model(endpoint_id CASCADE, upstream_name, last_seen, PK both)
 model(id, provider_id CASCADE, public_name UNIQUE, display_name, description, published)
 model_endpoint(model_id CASCADE, endpoint_id CASCADE, upstream_name, price_in, price_cache_read, price_cache_write, price_out, PK(model_id, endpoint_id))
