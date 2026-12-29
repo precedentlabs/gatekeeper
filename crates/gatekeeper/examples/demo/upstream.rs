@@ -1,4 +1,5 @@
-//! A model server that knows the models of the demo and always answers the same.
+//! A model server that knows the models of the demo and always answers the same, except in the
+//! folder `litellm`, which wants a user's token.
 
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -6,16 +7,20 @@ use anyhow::Context as _;
 use axum::{
     Json, Router,
     extract::Path,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use http::header::CONTENT_TYPE;
+use http::{
+    StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 /// The folder of each endpoint below the server's address, and its models.
-const MODELS: [(&str, &[&str]); 4] = [
+const MODELS: [(&str, &[&str]); 5] = [
     (
         "openai",
         &[
@@ -28,6 +33,8 @@ const MODELS: [(&str, &[&str]); 4] = [
     ("anthropic", &["claude-haiku-4-5", "claude-sonnet-4-5"]),
     ("gpu-01", &["openai/gpt-oss-120b", "Qwen/Qwen3-Coder"]),
     ("gpu-02", &["Qwen/Qwen3-Coder"]),
+    // Only for the browser test of per-user tokens.
+    ("litellm", &["team-small"]),
 ];
 
 const TEXT: &str = "This answer comes from the model server of the demo.";
@@ -49,10 +56,22 @@ pub async fn start(port: u16) -> anyhow::Result<SocketAddr> {
         .route("/{endpoint}/v1/chat/completions", post(chat))
         .route("/{endpoint}/v1/responses", post(responses))
         .route("/{endpoint}/v1/messages", post(messages))
-        .route("/{endpoint}/v1/embeddings", post(embeddings));
+        .route("/{endpoint}/v1/embeddings", post(embeddings))
+        .layer(middleware::from_fn(virtual_keys));
     // Detached: the demo ends with its process.
     tokio::spawn(async move { axum::serve(listener, routes).await });
     Ok(address)
+}
+
+/// The folder `litellm` answers only to the token of one user, as a `LiteLLM` with virtual keys does.
+async fn virtual_keys(request: axum::extract::Request, next: Next) -> Response {
+    let token = request.headers().get(AUTHORIZATION);
+    if request.uri().path().starts_with("/litellm/")
+        && token.is_none_or(|token| token != "Bearer sk-demo-user")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
 }
 
 async fn models(Path(endpoint): Path<String>) -> Json<Value> {

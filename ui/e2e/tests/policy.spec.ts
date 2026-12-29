@@ -1,7 +1,7 @@
 import type { Policy } from "@gatekeeper/shared/api";
 import type { Locator, Page } from "@playwright/test";
 
-import { api, expect, opened, test } from "../fixtures";
+import { api, expect, modelsOf, opened, test, UNLIMITED } from "../fixtures";
 
 const canvasOf = (page: Page) => page.getByRole("application", { name: "Policy canvas" });
 
@@ -44,11 +44,7 @@ async function save(page: Page) {
 }
 
 test("a policy drawn with the mouse is kept and in force", async ({ page, everyday }) => {
-  const models = async () => {
-    const { data } = await (await everyday.get("/v1/models")).json();
-    return data.map(({ id }: { id: string }) => id);
-  };
-  expect(await models()).not.toContain("gpt-5");
+  expect(await modelsOf(everyday)).not.toContain("gpt-5");
 
   await page.goto("/gatekeeper/admin/policies");
   await page.getByRole("button", { name: "New policy" }).click();
@@ -85,7 +81,7 @@ test("a policy drawn with the mouse is kept and in force", async ({ page, everyd
 
   await setRpm(page, "gpt-5", "10");
   await save(page);
-  expect(await models()).toContain("gpt-5");
+  expect(await modelsOf(everyday)).toContain("gpt-5");
   await settingsOf(page, "gpt-5").getByRole("button", { name: "Close settings" }).click();
   const before = await drawing(page);
   await page.reload();
@@ -103,14 +99,13 @@ test("blocks that another admin adds to an open empty policy are in view", async
   await page.goto(`/gatekeeper/admin/policies/${policy.id}`);
   await opened(page, "Empty");
 
-  const providers = await api<{ id: number; name: string }[]>(request, "GET", "providers");
-  const settings = {
-    ...{ rpm: null, concurrency: null, windows: null, qos: null },
-    ...{ all_models: true, counting: "per_member" as const },
-  };
+  // Only the demo company's own providers: other specs add and remove providers meanwhile.
+  const company = ["Anthropic", "On-premises", "OpenAI"];
+  const listed = await api<{ id: number; name: string }[]>(request, "GET", "providers");
+  const providers = listed.filter(({ name }) => company.includes(name));
   policy.blocks = providers.map(({ id }, i) => ({
     ...{ id: `6f1f7a52-5d0f-4f0e-9a51-3f1f5f3c000${i}`, kind: "provider", provider_id: id },
-    ...{ settings, x: 320, y: i * 500 },
+    ...{ settings: UNLIMITED, x: 320, y: i * 500 },
   }));
   await api(request, "PUT", `policies/${policy.id}`, policy);
   // As when the tab is opened again.
@@ -127,10 +122,7 @@ test.describe("when two admins edit the same policy", () => {
       user_ids: [],
     });
     const [group, provider] = ["1", "2"].map((n) => `6f1f7a52-5d0f-4f0e-9a51-3f1f5f3a000${n}`);
-    const settings = {
-      ...{ rpm: 10, concurrency: null, windows: null, qos: null },
-      ...{ all_models: true, counting: "per_member" as const },
-    };
+    const settings = { ...UNLIMITED, rpm: 10 };
     const providers = await api<{ id: number; name: string }[]>(request, "GET", "providers");
     const provider_id = providers.find(({ name }) => name === "On-premises")!.id;
     const created = await api<Policy>(request, "POST", "policies", {
