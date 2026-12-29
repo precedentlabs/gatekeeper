@@ -2,6 +2,7 @@
 
 use std::{io, time::Duration};
 
+use gk_policy::Qos;
 use http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use reqwest::Response;
 use tokio::time::{Instant, sleep};
@@ -57,6 +58,8 @@ pub(super) async fn send(
     let mut error = ApiError::NoEndpoint;
     while tried.len() < MAX_ENDPOINTS {
         let want = Want {
+            tenant: 0,
+            class: Qos::Normal,
             user: request.user,
             model: request.model,
             api: request.operation.api,

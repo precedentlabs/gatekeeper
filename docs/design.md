@@ -196,7 +196,7 @@ A **provider** is a pool of one or more endpoints. A model belongs to one provid
 3. body `prompt_cache_key`
 4. SHA-256 over `system` or `instructions` plus every message up to and including the first user message. Chat APIs resend this prefix each turn, so it is stable.
 
-Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_id, model_id, session key) -> endpoint_id`, moka with idle expiry `session_idle_minutes`. The pin fixes endpoint and upstream model together.
+Embeddings, rerank and `/v1/completions` have no session. The pin map is `(tenant, user_id, model_id, session key) -> endpoint_id`, moka with idle expiry `session_idle_minutes`. The pin fixes endpoint and upstream model together.
 
 **Choosing:** use the pinned endpoint if it is enabled and healthy. Otherwise take the lowest priority number that has a healthy endpoint speaking this API, pick the smallest `(in_flight + 1) / weight`, break ties by rendezvous hash of the session key, and store the pin.
 
@@ -210,8 +210,8 @@ Embeddings, rerank and `/v1/completions` have no session. The pin map is `(user_
 **Capacity and QoS queue.** An endpoint may have `max_running`, the number of requests it serves at once (`null` = unlimited); it suits vLLM, SGLang and llama.cpp servers. A full endpoint is not unhealthy:
 
 - A pinned session waits for its own endpoint, because moving would lose its cache. Any other request takes a free endpoint of the priority number chosen above, and waits when all of them are full. It never spills over to a higher priority number just because the lower one is busy.
-- Waiting requests are served by QoS class, `high` before `normal` before `low`, and in order of arrival within a class. A freed slot goes straight to the first waiting request that can use that endpoint.
-- A request waits at most 30 s in total, also across failover, and at most 256 requests wait per provider; beyond either limit it gets `endpoint_busy`. A client that disconnects leaves the queue.
+- Waiting requests of a tenant are served by QoS class, `high` before `normal` before `low`, and in order of arrival within a class; step 15 has the order between tenants. A freed slot goes straight to the first waiting request that can use that endpoint.
+- A request waits at most 30 s in total, also across failover, and at most 256 requests of a tenant wait per provider (step 15 has the limit for all tenants together); beyond either limit it gets `endpoint_busy`. A client that disconnects leaves the queue.
 - A waiting request already holds its policy permit, so it counts as running for its user and one user cannot fill the queue.
 - When an unpinned request tries another endpoint after a 429 or 529, it does not wait: with no free endpoint it gets the upstream answer.
 - `count_tokens` neither takes a slot nor waits.

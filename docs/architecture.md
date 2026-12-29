@@ -569,7 +569,7 @@ pub max_running: Option<NonZeroU32>
 // gatekeeper/src/proxy/balance.rs: replaces `pick` of section 2
 pub enum NoSlot { NoEndpoint, Busy }               // 503 no_endpoint_available, 429 endpoint_busy
 impl Balancer {
-    /// Waits for a slot by class, then arrival. Dropping the future leaves the queue.
+    /// Waits for a slot by class of the tenant, turns between tenants, QoS, then arrival (section 9). Dropping the future leaves the queue.
     pub async fn acquire(self: &Arc<Self>, w: &Want<'_>, qos: Qos, deadline: Instant) -> Result<Pick, NoSlot>;
     /// Never waits: `count_tokens` (takes no slot) and the retry after 429/529.
     pub fn try_pick(self: &Arc<Self>, w: &Want<'_>, slot: bool) -> Result<Pick, NoSlot>;
@@ -868,11 +868,12 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 pub struct Want<'a> { pub tenant: i64, pub class: Qos, /* rest as today */ }
 // queue key: model.pool(); pin key gains tenant
 queues: HashMap<i64, Queue>   // by provider
-struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize }
+struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize,
+    sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's pinned endpoint
 ```
 
 - `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
-- **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans from the start on each release, so 200 × 256 waiters would mean a long scan under the lock.
+- **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans once per event, not once per answer, and once more only when a moved pin concerns a request it has passed, so 200 × 256 waiters would mean a long scan under the lock.
 - **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as QoS does today.
 
 ## Catalog and proxy

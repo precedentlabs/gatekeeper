@@ -123,6 +123,7 @@ fn upstream_client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
+    use gk_policy::Qos;
     use tokio::time::Instant;
 
     use super::*;
@@ -187,6 +188,8 @@ mod tests {
             ["qwen (shown)", "About qwen.", "local"]
         );
         let want = Want {
+            tenant: 0,
+            class: Qos::Normal,
             user: alice,
             model: published,
             api: Api::Chat,

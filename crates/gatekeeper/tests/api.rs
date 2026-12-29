@@ -1086,6 +1086,8 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
     let mut leases: Vec<Lease> = Vec::new();
     let live = state.live.load_full();
     let want = |name: &str, api| gatekeeper::proxy::balance::Want {
+        tenant: 0,
+        class: Qos::Normal,
         user: 1,
         model: live.catalog.by_name(name).expect("published"),
         api,
@@ -1110,6 +1112,8 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let live = state.live.load_full();
                 let want = gatekeeper::proxy::balance::Want {
+                    tenant: 0,
+                    class: Qos::Normal,
                     user: 1,
                     model: live.catalog.by_name("qwen3-coder").expect("published"),
                     api: gatekeeper::catalog::Api::Chat,
