@@ -31,6 +31,7 @@ use axum::{
     routing::any,
 };
 use foldhash::HashMap;
+use gk_policy::PathAccess;
 use http::{
     HeaderValue, Method, StatusCode,
     header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
@@ -47,9 +48,10 @@ use crate::{
     audit::{Actor, Audit, Event, Kind, Severity},
     catalog::{self, Catalog},
     conns::Conns,
+    discovery::user_lists,
     error::ApiError,
     ssh::Identity,
-    state::AppState,
+    state::{AppState, Snapshot},
     store::{self, keys::UserKey},
 };
 
@@ -384,8 +386,28 @@ fn attachment(
     (headers, body).into_response()
 }
 
+/// The models that the user has a path to and is shown, each with what its paths allow now.
+pub(crate) async fn shown_models<'a>(
+    state: &Arc<AppState>,
+    live: &'a Snapshot,
+    user: i64,
+) -> Vec<(&'a catalog::Model, Vec<PathAccess<'a>>)> {
+    // It may take seconds, so it comes before the look at the clock and the counters.
+    let shown = user_lists::shown(state, live, user).await;
+    let published = by_id(&live.catalog);
+    let access = live
+        .policy
+        .describe(&state.counters, user, Timestamp::now());
+    let models = access.into_iter().filter_map(|access| {
+        // A policy grants published models only.
+        let model = *published.get(&access.model)?;
+        shown.shows(model).then_some((model, access.paths))
+    });
+    models.collect()
+}
+
 /// The published models by their id.
-pub(crate) fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
+fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
     let models = catalog.models();
     models.map(|model| (model.id, &**model)).collect()
 }

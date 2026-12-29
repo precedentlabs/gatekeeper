@@ -280,6 +280,10 @@ mod tests {
             script.body = body.into();
         }
 
+        pub(super) fn requests(&self) -> usize {
+            self.0.lock().requests.len()
+        }
+
         #[expect(clippy::unused_async, reason = "a handler of axum is async")]
         async fn answer(State(upstream): State<Self>, request: Request<Body>) -> Response {
             let mut script = upstream.0.lock();

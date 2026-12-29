@@ -3,7 +3,7 @@
 use gatekeeper::catalog::Api;
 use harness::{
     Server,
-    gateway::{require_tokens, set_token},
+    gateway::{list, require_tokens, set_token},
     refusal,
     upstream::{Reply, Upstream},
 };
@@ -441,6 +441,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     set_token(&server, alice_id, claude, "sk-alice").await;
 
     let missing = "Missing provider tokens";
+    upstream.script_list(list(&["vendor/claude-sonnet"]));
     let alices = skill(&alice).await;
     assert_eq!(rows(&alices)[0][0], "claude-sonnet");
     assert!(!headings(&alices).contains(&missing), "{alices}");
@@ -455,6 +456,12 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     for text in [&alices, &bobs] {
         assert!(!text.contains("sk-") && !text.contains("secret"), "{text}");
     }
+
+    // A model that her new token does not list is not one whose token is missing.
+    set_token(&server, alice_id, claude, "sk-new").await;
+    upstream.script_list(list(&["vendor/other"]));
+    let hidden = skill(&alice).await;
+    assert_eq!(headings(&hidden), ["GateKeeper", "No models"]);
 
     // With another model the rest of the text is there too. A name stays in its cell.
     let (gpu, _) = model(&server, upstream.address, "llama_3", GPU).await;

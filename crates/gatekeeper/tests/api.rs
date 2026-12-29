@@ -21,8 +21,8 @@ use gk_client::tunnel::TunnelState;
 use gk_policy::{BlockSettings, Qos};
 use gk_proto::{crypto, invite::Invite};
 use harness::{
-    Client, Server, detail,
-    gateway::{Gateway, chat, ok, require_tokens, running, set_token, spawn, status},
+    Server, detail,
+    gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
 };
@@ -1827,20 +1827,9 @@ async fn settings_change_only_what_they_are_sent() {
     server.stop().await;
 }
 
-/// A provider that requires user tokens, with the model `m` at one endpoint. alice may use it.
-async fn token_gateway() -> (Gateway, Upstream, Client) {
-    let gateway = Gateway::start().await;
-    let upstream = Upstream::start().await;
-    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
-    gateway.model("m", &[gpu]).await;
-    require_tokens(&gateway.server, gateway.provider, true).await;
-    let alice = gateway.user("alice", BlockSettings::default()).await;
-    (gateway, upstream, alice)
-}
-
 #[tokio::test]
 async fn tokens_are_managed_by_admins_and_by_each_user_for_themselves() {
-    let (gateway, upstream, alice) = token_gateway().await;
+    let (gateway, upstream, alice) = token_gateway(&["m"]).await;
     let server = &gateway.server;
     let admin = server.connect("root", true).await;
     let bob = server.connect("bob", false).await;
@@ -1930,7 +1919,7 @@ async fn tokens_are_managed_by_admins_and_by_each_user_for_themselves() {
 
 #[tokio::test]
 async fn a_token_that_cannot_be_kept_or_used_is_refused() {
-    let (gateway, upstream, alice) = token_gateway().await;
+    let (gateway, upstream, alice) = token_gateway(&["m"]).await;
     let server = &gateway.server;
     let admin = server.connect("root", true).await;
     let id = server.user("alice").await;
@@ -2006,7 +1995,7 @@ async fn a_token_that_cannot_be_kept_or_used_is_refused() {
 
 #[tokio::test]
 async fn a_user_who_was_shut_out_changes_no_token_before_the_connection_ends() {
-    let (gateway, upstream, alice) = token_gateway().await;
+    let (gateway, upstream, alice) = token_gateway(&["m"]).await;
     let server = &gateway.server;
     let bob = gateway.user("bob", BlockSettings::default()).await;
     let own = format!("me/tokens/{}", gateway.provider);
@@ -2039,7 +2028,7 @@ async fn a_user_who_was_shut_out_changes_no_token_before_the_connection_ends() {
 
 #[tokio::test]
 async fn a_user_makes_twenty_changes_a_minute_and_an_admin_any_number() {
-    let (gateway, _upstream, alice) = token_gateway().await;
+    let (gateway, _upstream, alice) = token_gateway(&["m"]).await;
     let server = &gateway.server;
     // The same user with another key and connection.
     let admin = server.connect("alice", true).await;
@@ -2080,7 +2069,7 @@ async fn a_user_makes_twenty_changes_a_minute_and_an_admin_any_number() {
 
 #[tokio::test]
 async fn a_check_asks_the_enabled_endpoints_that_take_a_token() {
-    let (gateway, first, alice) = token_gateway().await;
+    let (gateway, first, alice) = token_gateway(&["m"]).await;
     let server = &gateway.server;
     let admin = server.connect("root", true).await;
     let (second, off, open) = tokio::join!(Upstream::start(), Upstream::start(), Upstream::start());
@@ -2163,7 +2152,7 @@ async fn a_check_asks_the_enabled_endpoints_that_take_a_token() {
 
 #[tokio::test]
 async fn all_checks_together_ask_sixteen_endpoints_at_once() {
-    let (gateway, upstream, alice) = token_gateway().await;
+    let (gateway, upstream, alice) = token_gateway(&["m"]).await;
     // With the one of `token_gateway` eight, so three checks have 24 requests to make.
     let mut endpoints = Vec::new();
     for name in ["b", "c", "d", "e", "f", "g", "h"] {

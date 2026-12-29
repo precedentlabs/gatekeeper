@@ -21,7 +21,7 @@ use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
 use http::Method;
 use jiff::Timestamp;
 use reqwest::RequestBuilder;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -257,6 +257,32 @@ pub fn row(row: &Value) -> String {
     )
 }
 
+/// The names in `/v1/models`, which `/me/models` has to list too.
+pub async fn listed(client: &Client) -> Vec<String> {
+    let names = async |path: &str, list: &str, name: &str| {
+        let (status, body) = text(client.request(Method::GET, path)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).expect("JSON");
+        let models = body.pointer(list).and_then(Value::as_array);
+        let models = models.expect("a list").iter();
+        let mut names: Vec<_> = models
+            .map(|model| model[name].as_str().expect("text").to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    let v1 = names("/v1/models", "/data", "id").await;
+    let me = names("/gatekeeper/api/me/models", "", "public_name").await;
+    assert_eq!(v1, me);
+    v1
+}
+
+/// The answer to `GET /models` of an endpoint with these models.
+pub fn list(names: &[&str]) -> Reply {
+    let data: Vec<_> = names.iter().map(|name| json!({"id": name})).collect();
+    status(200).send(json!({"data": data}).to_string())
+}
+
 /// Turns the per-user token switch of the provider on or off.
 pub async fn require_tokens(server: &Server, provider_id: i64, per_user_token: bool) {
     let options = TokenOptions {
@@ -270,6 +296,19 @@ pub async fn require_tokens(server: &Server, provider_id: i64, per_user_token: b
         })
         .await;
     server.state().reload().await.expect("reloads");
+}
+
+/// A provider that requires user tokens, with `models` at one endpoint. alice may use them.
+pub async fn token_gateway(models: &[&'static str]) -> (Gateway, Upstream, Client) {
+    let gateway = Gateway::start().await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    for name in models {
+        gateway.model(name, &[gpu]).await;
+    }
+    require_tokens(&gateway.server, gateway.provider, true).await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    (gateway, upstream, alice)
 }
 
 /// Gives the user a token of their own for the provider.

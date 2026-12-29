@@ -11,11 +11,10 @@ use axum::{
 };
 use gk_policy::{LimitUse, PathAccess, Qos};
 use http::Method;
-use jiff::Timestamp;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::{QueryString, by_id, tokens, usage};
+use super::{QueryString, shown_models, tokens, usage};
 use crate::{
     attempts::Attempts,
     error::ApiError,
@@ -113,28 +112,20 @@ async fn me(
 }
 
 /// Answers from the models and policies that are in force, as the proxy sees them, without models
-/// for which a required token is missing.
+/// that are hidden from the user.
 async fn models(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
 ) -> Response {
     let live = state.live.load_full();
-    let published = by_id(&live.catalog);
-    let access = live
-        .policy
-        .describe(&state.counters, identity.user_id, Timestamp::now());
-    let models = access.into_iter().filter_map(|access| {
-        // A policy grants published models only.
-        let model = published.get(&access.model)?;
-        live.user_token(identity.user_id, model).ok()?;
-        Some(MyModel {
-            id: model.id,
-            public_name: &model.public_name,
-            display_name: &model.display_name,
-            description: &model.description,
-            provider: &model.provider,
-            paths: access.paths.into_iter().map(PathLimits::from).collect(),
-        })
+    let models = shown_models(&state, &live, identity.user_id).await;
+    let models = models.into_iter().map(|(model, paths)| MyModel {
+        id: model.id,
+        public_name: &model.public_name,
+        display_name: &model.display_name,
+        description: &model.description,
+        provider: &model.provider,
+        paths: paths.into_iter().map(PathLimits::from).collect(),
     });
     Json(models.collect::<Vec<_>>()).into_response()
 }

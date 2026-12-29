@@ -17,8 +17,8 @@ use gk_policy::{BlockSettings, Counting, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
-        Busy, Gateway, OK, STREAM, chat, max, ok, one_slot, require_tokens, row, running,
-        set_token, settings, spawn, status, text,
+        Busy, Gateway, OK, STREAM, chat, list, listed, max, ok, one_slot, require_tokens, row,
+        running, set_token, settings, spawn, status, text, token_gateway,
     },
     in_time, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
@@ -360,20 +360,15 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     ];
     assert_eq!(refused, expected);
 
-    let listed = async |client: &Client| {
-        let (_, v1) = text(client.request(Method::GET, "/v1/models")).await;
-        let (_, me) = text(client.request(Method::GET, "/gatekeeper/api/me/models")).await;
-        let v1: Value = serde_json::from_str(&v1).expect("JSON");
-        let me: Value = serde_json::from_str(&me).expect("JSON");
-        let count = |list: &Value| list.as_array().expect("a list").len();
-        (count(&v1["data"]), count(&me))
-    };
-    assert_eq!(listed(&alice).await, (1, 1));
-    assert_eq!(listed(&bob).await, (0, 0));
+    first.script_list(list(&["up/m"]));
+    assert_eq!(listed(&alice).await, ["m"]);
+    let seen = first.take_seen().remove(0);
+    assert_eq!(credentials(&seen), ["authorization: Bearer sk-alice"]);
+    assert_eq!(listed(&bob).await, [""; 0]);
 
     require_tokens(&gateway.server, provider, false).await;
     for client in [&alice, &bob] {
-        assert_eq!(listed(client).await, (1, 1));
+        assert_eq!(listed(client).await, ["m"]);
         first.script(ok());
         assert_eq!(text(post(client, "chat/completions")).await.0, 200);
         let seen = first.take_seen().remove(0);
@@ -383,6 +378,106 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     let usage = gateway.usage(5).await;
     let users: Vec<_> = usage.iter().map(|row| row["username"].clone()).collect();
     assert_eq!(users, ["alice", "alice", "alice", "alice", "bob"]);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn users_see_the_models_that_their_own_token_lists() {
+    let (gateway, upstream, alice) = token_gateway(&["a", "b"]).await;
+    let (server, provider) = (&gateway.server, gateway.provider);
+    let alice_id = server.user("alice").await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+    let bob_id = server.user("bob").await;
+    // Nothing is asked for who can use nothing.
+    let carol = server.connect("carol", false).await;
+    set_token(server, server.user("carol").await, provider, "sk-carol").await;
+    upstream.script_list(list(&["up/a"]));
+    assert_eq!(listed(&carol).await, [""; 0]);
+    assert!(upstream.take_seen().is_empty());
+    // The reply that is left is alice's.
+    upstream.script_list(list(&["up/other", "up/b"]));
+    for (client, id, token, name) in [
+        (&alice, alice_id, "sk-alice", "a"),
+        (&bob, bob_id, "sk-bob", "b"),
+    ] {
+        set_token(server, id, provider, token).await;
+        assert_eq!(listed(client).await, [name]);
+        let seen = upstream.take_seen();
+        assert_eq!(seen.len(), 1, "one list for both answers");
+        let expected = format!("authorization: Bearer {token}");
+        assert_eq!(credentials(&seen[0]), [expected]);
+    }
+    assert_eq!(listed(&alice).await, ["a"], "still her own list");
+
+    // The provider decides about a request; no list is looked at.
+    upstream.script(ok());
+    assert_eq!(text(chat(&alice, "b", "")).await.0, 200);
+    assert_eq!(upstream.take_seen().len(), 1);
+    let hidden = alice.request(Method::GET, "/v1/models/b");
+    assert_eq!(text(hidden).await.0, 200);
+
+    // What is no complete list hides nothing. Each token is new, so the endpoint is asked again.
+    let part = status(200).send(r#"{"data":[{"id":"up/a"}],"has_more":true}"#);
+    for (case, reply) in [
+        ("500", status(500)),
+        ("401", status(401)),
+        ("a part of the list", part),
+        (
+            "a broken body",
+            status(200).send(r#"{"data":[{"id":"up/a"}"#),
+        ),
+        ("a hang-up", Reply::default().disconnect()),
+    ] {
+        set_token(server, alice_id, provider, "sk-alice").await;
+        upstream.script_list(reply);
+        // It would count if the endpoint was asked twice.
+        upstream.script_list(list(&["up/a"]));
+        assert_eq!(listed(&alice).await, ["a", "b"], "{case}");
+        assert_eq!(upstream.take_seen().len(), 1, "{case}");
+        set_token(server, alice_id, provider, "sk-alice").await;
+        assert_eq!(listed(&alice).await, ["a"], "{case}: a new token");
+        upstream.take_seen();
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_fetch_replaces_neither_a_later_check_nor_the_list_of_a_new_token() {
+    let (gateway, upstream, alice) = token_gateway(&["a", "b"]).await;
+    let (server, provider) = (&gateway.server, gateway.provider);
+    let alice_id = server.user("alice").await;
+    let models = || alice.request(Method::GET, "/v1/models");
+    let gate = gate();
+    let slow = || Reply::default().wait(&gate);
+    let old = || slow().head(200, &[]).send(r#"{"data":[{"id":"up/a"}]}"#);
+
+    set_token(server, alice_id, provider, "sk-1").await;
+    upstream.script_list(old());
+    let first = spawn(models());
+    running(&upstream, 1).await;
+    upstream.script_list(list(&["up/b"]));
+    let path = format!("/gatekeeper/api/me/tokens/{provider}/check");
+    let check = alice.request(Method::POST, &path);
+    let outcome = text(check.header("x-gatekeeper-csrf", "1")).await;
+    assert_eq!(outcome, (200, r#"{"outcome":"accepted"}"#.to_owned()));
+    assert_eq!(listed(&alice).await, ["b"], "the list of the check");
+    gate.add_permits(1);
+    let (_, answer) = in_time("the listing", first).await.expect("ends");
+    assert!(answer.contains(r#""id":"b""#), "{answer}");
+    assert_eq!(listed(&alice).await, ["b"], "not the older one");
+
+    set_token(server, alice_id, provider, "sk-2").await;
+    upstream.script_list(old());
+    let first = spawn(models());
+    running(&upstream, 1).await;
+    set_token(server, alice_id, provider, "sk-3").await;
+    upstream.script_list(list(&["up/b"]));
+    assert_eq!(listed(&alice).await, ["b"], "asked with the new token");
+    gate.add_permits(1);
+    let (_, answer) = in_time("the listing", first).await.expect("ends");
+    assert!(answer.contains(r#""id":"a""#), "{answer}");
+    assert_eq!(listed(&alice).await, ["b"], "not of the old token");
+    assert_eq!(upstream.take_seen().len(), 4);
     gateway.stop().await;
 }
 

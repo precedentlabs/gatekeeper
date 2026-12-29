@@ -703,14 +703,13 @@ pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin
 // (discovery: None, 30 s; lists and Check: the token, 5 s); list also reports whether the answer was complete.
 
 // gatekeeper/src/discovery/user_lists.rs
-pub struct UserLists { /* moka::future::Cache<(token_id, endpoint_id), Listing>, 5 min, weighed by name bytes, 64 MiB */ }
-pub enum Listing { Names(..), Unknown }
+pub struct UserLists { /* moka::sync::Cache<(token_id, endpoint_id), _>, 5 min, weighed by its real size, 64 MiB; one permit per key for the running fetch */ }
 pub enum Outcome { Accepted, Refused, Unknown }       // snake_case
 pub async fn check(state: &Arc<AppState>, live: &Snapshot, user: i64, provider_id: i64) -> Result<Outcome, ApiError>;   // ≤ 8 at once, 5 s each; NotFound without a usable token
 // every fetch with a user's token takes a permit of AppState.user_lists_at_once (16, all users together) before its 5 s start
-impl UserLists { pub async fn shown(&self, state: &AppState, live: &Snapshot, user: i64) -> Shown; }
-pub struct Shown { .. }
-impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill
+pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> Shown<'a>;   // waits at most 5 s in total; a request already sent goes on and is kept for the next answer, one still waiting is not sent
+pub struct Shown<'a> { .. }
+impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill (the last two through api::shown_models)
 
 // gatekeeper/src/error.rs
 UserTokenRequired { provider: Box<str> }   // 403 user_token_required, Anthropic permission_error

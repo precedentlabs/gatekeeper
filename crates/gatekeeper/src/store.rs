@@ -378,6 +378,14 @@ pub mod testing {
         }
     }
 
+    /// Gives the user every model of the provider.
+    pub fn grant(user_id: i64, provider_id: i64) -> Policy {
+        let targets = [Target::User { user_id }, Target::Provider { provider_id }];
+        let mut policy = policy("all", &targets, &[(0, 1)]);
+        policy.blocks[1].settings.all_models = true;
+        policy
+    }
+
     /// Returns the policy as stored.
     pub async fn add_policy(db: &Db, policy: Policy) -> Result<Policy, ApiError> {
         write(db, move |t| {

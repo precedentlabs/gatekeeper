@@ -17,6 +17,7 @@ use crate::{
     config::Config,
     conns::Conns,
     db::Db,
+    discovery::user_lists::UserLists,
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
     seal::Cipher,
@@ -26,7 +27,8 @@ use crate::{
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
 /// Lists of models asked for with a user's token at once, of all users together: one user may start
-/// many checks at the same moment, and each answer holds up to 8 MiB and more once it is parsed.
+/// many checks and listings at the same moment, and each answer holds up to 8 MiB and more once it
+/// is parsed.
 const MAX_USER_LISTS: usize = 16;
 
 #[expect(clippy::disallowed_types, reason = "held while the database is read")]
@@ -40,8 +42,10 @@ pub struct AppState {
     /// A usage report holds a permit until it has left the blocking pool, which logins and
     /// [`Self::reload`] need too.
     pub reports: Arc<Semaphore>,
-    /// A request with a user's token for a list of models holds a permit until the list is parsed.
+    /// A request with a user's token for a list of models holds a permit until the list is kept.
     pub user_lists_at_once: Arc<Semaphore>,
+    /// Those lists, for the lists of models that `GateKeeper` shows.
+    pub user_lists: UserLists,
     pub cipher: Arc<Cipher>,
     /// Of the SSH host key; every invite carries it.
     pub host_fingerprint: Fingerprint,
@@ -81,6 +85,7 @@ impl AppState {
             conns: Arc::new(Conns::new(Timestamp::now())),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
             user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
+            user_lists: UserLists::default(),
             cipher: Arc::new(cipher),
             host_fingerprint,
             counters: Counters::default(),
@@ -169,7 +174,6 @@ fn upstream_client() -> anyhow::Result<reqwest::Client> {
 
 #[cfg(test)]
 mod tests {
-    use gk_policy::{Policy, Target};
     use tokio::time::Instant;
 
     use super::*;
@@ -183,7 +187,7 @@ mod tests {
             providers::OnNewHost,
             testing::{
                 ADMIN, NOW, add_endpoint, add_endpoint_with, add_model, add_policy, add_provider,
-                add_user, endpoint, model, policy, require_tokens, set_token, token_options, write,
+                add_user, endpoint, grant, model, require_tokens, set_token, token_options, write,
             },
         },
     };
@@ -196,13 +200,6 @@ mod tests {
         live.policy
             .can_use(user, model.id)
             .then(|| (route.upstream_name.to_string(), route.prices.output))
-    }
-
-    fn grant(user_id: i64, provider_id: i64) -> Policy {
-        let targets = [Target::User { user_id }, Target::Provider { provider_id }];
-        let mut policy = policy("all", &targets, &[(0, 1)]);
-        policy.blocks[1].settings.all_models = true;
-        policy
     }
 
     #[tokio::test]

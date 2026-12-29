@@ -34,7 +34,7 @@ const CODEX: &str = include_str!("../../../ui/shared/snippets/codex.toml");
 const CLAUDE_CODE: &str = include_str!("../../../ui/shared/snippets/claude-code.json");
 const OPENAI: &str = include_str!("../../../ui/shared/snippets/openai.sh");
 
-/// A model that the user has a path to, and no required token missing for.
+/// A model that the user has a path to and is shown.
 struct Listed<'a> {
     model: &'a catalog::Model,
     /// Those of its enabled endpoints.
@@ -54,29 +54,26 @@ async fn show(
     // The guard has let this `Host` through: it names the user's end of the tunnel.
     let host = headers.get(HOST).and_then(|host| host.to_str().ok());
     let origin = format!("http://{}", host.ok_or(ApiError::HostNotAllowed)?);
-    let now = Timestamp::now();
-    let live = state.live.load();
-    let published = api::by_id(&live.catalog);
-    let access = live.policy.describe(&state.counters, identity.user_id, now);
+    let live = state.live.load_full();
+    let user = identity.user_id;
     // Providers for which the user has to set a token first.
-    let mut missing = BTreeSet::new();
-    let mut models: Vec<_> = access
+    let without_token = live.catalog.models().filter(|model| {
+        live.policy.can_use(user, model.id) && live.user_token(user, model).is_err()
+    });
+    let missing = without_token.map(|model| &*model.provider).collect();
+    let models = api::shown_models(&state, &live, user).await;
+    let now = Timestamp::now();
+    let mut models: Vec<_> = models
         .into_iter()
-        .filter_map(|access| {
-            // A policy grants published models only.
-            let model = *published.get(&access.model)?;
-            if live.user_token(identity.user_id, model).is_err() {
-                missing.insert(&*model.provider);
-                return None;
-            }
+        .map(|(model, paths)| {
             let enabled = model.routes.iter().filter(|route| route.endpoint.enabled);
-            Some(Listed {
+            Listed {
                 model,
                 apis: enabled
                     .flat_map(|route| route.endpoint.apis.iter())
                     .collect(),
-                paths: access.paths,
-            })
+                paths,
+            }
         })
         .collect();
     models.sort_unstable_by_key(|listed| &*listed.model.public_name);
