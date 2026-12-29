@@ -7,6 +7,7 @@
     "./theme.css": "./src/theme.css",
     "./fixtures": "./fixtures/index.ts",
     "./components/*": "./src/components/*.tsx",
+    "./snippets/*": "./snippets/*",
     "./*": "./src/*.ts"
   },
   "scripts": {

@@ -10,7 +10,7 @@ use tauri::{
 };
 
 use crate::{
-    commands,
+    commands::{self, Address},
     connections::{Connection, Connections, Status, is_active},
     error::AppError,
     window,
@@ -161,6 +161,7 @@ fn menu(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
             &[
                 &toggle,
                 &item(&format!("copy:{id}"), "Copy URL")?,
+                &item(&format!("skill:{id}"), "Copy agent skill URL")?,
                 &item(&format!("open:{id}"), "Open dashboard")?,
             ],
         )?)?;
@@ -204,7 +205,8 @@ async fn run(app: &AppHandle, action: &str, id: String) -> Result<(), AppError> 
             connections.disconnect(&id).await;
             Ok(())
         }
-        "copy" => commands::copy_url(app.clone(), id).await,
+        "copy" => commands::copy_url(app.clone(), id, Address::Api).await,
+        "skill" => commands::copy_url(app.clone(), id, Address::Skill).await,
         _ => commands::open_dashboard(app.clone(), id).await,
     }
 }

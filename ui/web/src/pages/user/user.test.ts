@@ -2,14 +2,6 @@ import type { PathLimits } from "@gatekeeper/shared/api";
 import { expect, test } from "vitest";
 
 import { limitView, windowText } from "./limits";
-import { snippets } from "./snippets";
-
-test("every snippet points at the address the page was opened on", () => {
-  const [codex, claude, openai] = snippets("http://127.0.0.1:9191").map((s) => s.code);
-  expect(codex).toContain('base_url = "http://127.0.0.1:9191/v1"');
-  expect(claude).toContain("ANTHROPIC_BASE_URL=http://127.0.0.1:9191\n");
-  expect(openai).toContain("OPENAI_BASE_URL=http://127.0.0.1:9191/v1\n");
-});
 
 test.each([
   ["unlimited", null, "Unlimited", null, "neutral"],

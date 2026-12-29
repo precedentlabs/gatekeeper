@@ -124,7 +124,8 @@ export const backend = {
   deleteProfile: (id: string) => call<void>("delete_profile", { id }),
   passphraseStorage: (id: string) => call<PassphraseStorage>("passphrase_storage", { id }),
   disconnect: (id: string) => call<void>("disconnect", { id }),
-  copyUrl: (id: string) => call<void>("copy_url", { id }),
+  /** Puts the base URL for client programs, or the skill file's, on the clipboard. */
+  copyUrl: (id: string, address: "api" | "skill") => call<void>("copy_url", { id, address }),
   openDashboard: (id: string) => call<void>("open_dashboard", { id }),
   onStatus: async (listener: (status: Status) => void) => (await bridge).onStatus(listener),
   startsOnLogin: async () => (await bridge).autostart.isEnabled(),

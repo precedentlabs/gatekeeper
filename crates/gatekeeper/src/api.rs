@@ -335,7 +335,7 @@ fn attachment(
 }
 
 /// The published models by their id.
-fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
+pub(crate) fn by_id(catalog: &Catalog) -> HashMap<i64, &catalog::Model> {
     let models = catalog.models();
     models.map(|model| (model.id, &**model)).collect()
 }
