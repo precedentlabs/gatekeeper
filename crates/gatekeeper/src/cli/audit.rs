@@ -43,7 +43,12 @@ mod tests {
 
     use clap::Parser as _;
 
-    use crate::{cli::Cli, db::{Db, Schema}, server, store::testing::add_entries};
+    use crate::{
+        cli::Cli,
+        db::{Db, Schema},
+        server,
+        store::testing::add_entries,
+    };
 
     async fn verify(config: &Path) -> anyhow::Result<String> {
         let config = config.to_str().expect("a UTF-8 path");
