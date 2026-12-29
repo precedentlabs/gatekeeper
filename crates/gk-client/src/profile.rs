@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{self, ErrorKind},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -40,6 +40,17 @@ impl Profile {
     /// Admin connections get their own port, so both kinds can run side by side.
     pub const fn default_port(is_admin: bool) -> u16 {
         if is_admin { 8081 } else { 8080 }
+    }
+
+    /// How programs on this computer reach the tunnel that listens on `port`. The server answers
+    /// to local names only, so a listener on all addresses is named by its loopback address.
+    pub fn base_url(&self, port: u16) -> String {
+        let host = match self.bind_addr {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED) => Ipv6Addr::LOCALHOST.into(),
+            addr => addr,
+        };
+        format!("http://{}", SocketAddr::new(host, port))
     }
 }
 
@@ -222,6 +233,22 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn the_url_uses_a_name_the_server_accepts() {
+        for (addr, expected) in [
+            ("127.0.0.1", "http://127.0.0.1:9000"),
+            ("0.0.0.0", "http://127.0.0.1:9000"),
+            ("::", "http://[::1]:9000"),
+            ("192.168.1.5", "http://192.168.1.5:9000"),
+        ] {
+            let profile = Profile {
+                bind_addr: addr.parse().expect("an address"),
+                ..profile(Path::new("unused"), "a")
+            };
+            assert_eq!(profile.base_url(9000), expected, "{addr}");
+        }
     }
 
     #[test]

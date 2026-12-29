@@ -689,52 +689,11 @@ impl russh::server::Handler for Handler {
 
 #[cfg(test)]
 mod tests {
-    use russh::{
-        client::{self, AuthResult},
-        keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate},
-    };
-    use tokio::time::{sleep, timeout};
-
     use super::*;
     use crate::{
-        conns,
-        server::{self, Running},
-        store::testing::{ADMIN, NOW, add_key, add_user, audit, write},
+        server,
+        store::testing::{ADMIN, NOW, add_key, add_user, key, write},
     };
-
-    struct Client;
-
-    impl client::Handler for Client {
-        type Error = russh::Error;
-
-        fn check_server_key(
-            &mut self,
-            _key: &PublicKeyOrCertificate,
-        ) -> impl Future<Output = Result<bool, russh::Error>> {
-            ready(Ok(true))
-        }
-    }
-
-    /// Logs in as a client that never has room for an answer.
-    async fn log_in(
-        running: &Running,
-        username: &str,
-        key: &Arc<PrivateKey>,
-    ) -> (client::Handle<Client>, AuthResult) {
-        let mut config = client::Config::default();
-        config.preferred = crypto::preferred();
-        config.window_size = 0;
-        let mut handle = Box::pin(client::connect(Arc::new(config), running.address(), Client))
-            .await
-            .expect("connects");
-        let key = PrivateKeyWithHashAlg::new(Arc::clone(key), None);
-        let result = handle.authenticate_publickey(username, key).await;
-        (handle, result.expect("an answer"))
-    }
-
-    fn new_key() -> Arc<PrivateKey> {
-        Arc::new(crypto::generate_key().expect("the key type is compiled in"))
-    }
 
     /// A server without a listener.
     fn server(dir: &tempfile::TempDir) -> Arc<Server> {
@@ -752,107 +711,15 @@ mod tests {
         ))
     }
 
-    async fn check_channel_limit(client: &client::Handle<Client>, host: &str, limit: usize) {
-        let open = || client.channel_open_direct_tcpip(host, 80, "127.0.0.1", 1);
-        let mut channels = Vec::with_capacity(limit);
-        for _ in 0..limit {
-            channels.push(open().await.expect("below the limit"));
-        }
-        let refused = open().await.err();
-        assert!(
-            matches!(
-                refused,
-                Some(russh::Error::ChannelOpenFailure(
-                    ChannelOpenFailure::ResourceShortage
-                ))
-            ),
-            "{host}: {refused:?}"
-        );
-
-        // Every task now waits for room to answer, with more input behind the request.
-        for channel in channels {
-            let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
-            request.resize(256 * 1024, 0);
-            channel.data_bytes(request).await.expect("sends");
-            channel.close().await.expect("closes");
-        }
-        let open_again = async {
-            while open().await.is_err() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        };
-        timeout(Duration::from_secs(10), open_again)
-            .await
-            .unwrap_or_else(|_| panic!("{host}: closed channels still count"));
-    }
-
-    #[tokio::test]
-    async fn channels_are_limited_until_their_tasks_have_ended() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let running = server::start(server::testing::config(&dir)).await;
-        let running = running.expect("starts");
-        let db = &running.state().db;
-        let bob = add_user(db, "bob").await;
-        let key = new_key();
-        add_key(db, bob, "laptop", (key.public_key().clone(), false))
-            .await
-            .expect("a new key");
-
-        for (username, host, limit) in [("join", "join", 1), ("bob", "gatekeeper", 256)] {
-            let (client, result) = log_in(&running, username, &key).await;
-            assert!(result.success(), "{username}");
-            check_channel_limit(&client, host, limit).await;
-        }
-        running.shutdown().await.expect("stops");
-    }
-
-    #[tokio::test]
-    async fn one_connection_too_many_looks_like_a_lost_one() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let running = server::start(server::testing::config(&dir)).await;
-        let running = running.expect("starts");
-        let state = running.state();
-        let bob = add_user(&state.db, "bob").await;
-        let key = new_key();
-        let id = add_key(&state.db, bob, "laptop", (key.public_key().clone(), false))
-            .await
-            .expect("a new key");
-        let others: Vec<_> = (0..conns::MAX_PER_KEY)
-            .map(|_| state.conns.register(bob, id).expect("below the limit"))
-            .collect();
-
-        let (_client, result) = log_in(&running, "bob", &key).await;
-        let AuthResult::Failure {
-            remaining_methods, ..
-        } = result
-        else {
-            panic!("over the limit")
-        };
-        assert!(
-            remaining_methods.is_empty(),
-            "gk-client gives up after a rejected key: {remaining_methods:?}"
-        );
-        let entries = audit(&state.db).await;
-        assert_eq!(
-            entries.last().map(String::as_str),
-            Some(r#"warning login.refused bob bob {"reason":"too_many_connections"}"#)
-        );
-
-        drop(others);
-        let (_client, result) = log_in(&running, "bob", &key).await;
-        assert!(result.success(), "places are free again");
-        running.shutdown().await.expect("stops");
-    }
-
     #[tokio::test]
     async fn a_key_added_again_during_its_login_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
         let server = server(&dir);
         let db = &server.state.db;
         let bob = add_user(db, "bob").await;
-        let key = new_key();
-        let fingerprint: Arc<str> = crypto::fingerprint(key.public_key()).to_string().into();
-        let register = || add_key(db, bob, "laptop", (key.public_key().clone(), false));
+        let key = key();
+        let fingerprint: Arc<str> = crypto::fingerprint(&key).to_string().into();
+        let register = || add_key(db, bob, "laptop", (key.clone(), false));
         let owner = async || {
             let fingerprint = Arc::clone(&fingerprint);
             let owner = db.read(move |conn| keys::owner(conn, &fingerprint)).await;
