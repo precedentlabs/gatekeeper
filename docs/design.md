@@ -153,7 +153,7 @@ Routes: `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/me
 | `vllm`, `sglang`, `llamacpp` | none | bearer if a key is set, else none | all six: chat, completions, responses, messages, embeddings, rerank |
 | `custom` | none | chosen | chosen |
 
-`base_url` always includes `/v1`. For `anthropic`, add `anthropic-version: 2023-06-01` to discovery calls and to requests that lack it.
+`base_url` always includes `/v1`. A stored API key belongs to the scheme, host and port it was entered for: an update that changes one of them must send the key again (or `null`), else 400 `invalid_request`. Otherwise an admin session could send a write-only key to any address. For `anthropic`, add `anthropic-version: 2023-06-01` to discovery calls and to requests that lack it.
 
 **Discovery.** Every 5 minutes and on demand, `GET {base_url}/models` (with `?limit=1000` for `anthropic`, whose default page has 20 entries) per enabled endpoint, upserting `discovered_model`. A discovered model is never usable until an admin publishes it as a `model`. The publish form proposes the upstream name as `public_name`, or `<provider>/<name>` if that is taken.
 

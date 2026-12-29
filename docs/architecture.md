@@ -90,7 +90,7 @@ None. The pinned seams below take its place.
 | `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts; `network`, the source all per-IP limits count by (IPv6: per /64) |
 | `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
 | `seal.rs` | `master.key`, API-key encryption |
-| `store/{users,keys,invites,groups,providers,models,policies,usage}.rs` | SQL only, functions over `&Connection` |
+| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,name,column}.rs` | SQL only, functions over `&Connection` |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `discovery.rs` | 5-minute model polling |
 | `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
