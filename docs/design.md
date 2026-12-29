@@ -97,7 +97,7 @@ usage(id, ts, user_id, username, key_id, model_id, model_name, provider_name, en
 audit_event(id, ts, severity, kind, user_id, username, key_fingerprint, conn_id, ip, target, detail JSON, count, hash)   -- step 12; no foreign keys; never updated
 audit_anchor(id, hash)      -- one row: last entry removed by retention
 export_cursor(stream, last_id)
-setting(key PRIMARY KEY, value JSON)   -- set in the web UI: public_address, audit_retention_days, usage_retention_days
+setting(key PRIMARY KEY, value JSON)   -- set in the web UI: public_address, audit_retention_days, usage_retention_days; and last_purge, when retention last ran
 ```
 
 Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL` means not priced, `0` means free. Money is integer nano-USD. No table or log line ever contains prompt or response text.
@@ -114,8 +114,8 @@ Prices are integer micro-USD per 1M tokens, set by an admin in the web UI; `NULL
 | `gatekeeper serve --config F` | Runs the server |
 | `gatekeeper invite NAME [--admin] --config F` | New invite on the server host; recovery path for a lost admin key |
 | `gatekeeper audit verify --config F` | Checks the audit log's hash chain; names the first broken entry and exits non-zero |
-| `gatekeeper join INVITE [--profile P]` | Creates a key, registers it, saves a profile |
-| `gatekeeper connect [--profile P]` | Runs the tunnel in the foreground; needed for headless machines and tests |
+| `gatekeeper join INVITE [--profile P] [--dir D]` | Creates a key, registers it, saves a connection called P (default: the server's host, with `-admin` for an admin key) in D (default: `gatekeeper` in the user's configuration folder) |
+| `gatekeeper connect [--profile P] [--dir D]` | Runs the tunnel in the foreground, for headless machines and tests; P is needed when there are several connections. Without a terminal, both read the passphrase as one line of standard input |
 
 **Invite:** `gk1_` + base64url of JSON `{h: host, p: port, f: host-key SHA-512 fingerprint, u: username, c: 32 random bytes, a: is_admin}`. The server stores only SHA-384 of the code. Valid once, for 72 h.
 
@@ -296,7 +296,7 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Edit connection:** name, server address, user name, key file, local address, port, connect on start, remember passphrase (OS keychain through `keyring`; hidden for admin connections). Binding to a non-loopback address needs confirmation: "Anyone who can reach this address can use your models."
 - **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
 - Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
-- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `join`, `connect`, `disconnect`; event `tunnel-status`.
+- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite`, `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url`, `open_dashboard`; event `tunnel-status`.
 - If the keychain is unavailable, ask for the passphrase on each connect.
 
 ### 11. README
@@ -340,7 +340,7 @@ GateKeeper is a door into company systems, so it records who came in, from where
 - **Tamper evidence:** `hash` = SHA-384 over the previous entry's hash and this entry's canonical JSON. `gatekeeper audit verify` walks the chain from the anchor. Retention removes the oldest entries, moves the anchor and writes an `audit.purged` entry with the number, time range and new anchor; `verify` also fails when the anchor has no matching purge entry. The chain proves edits and gaps; someone who controls the server could rebuild it or cut off its end, which only an exported copy reveals.
 - **Export:** a JSON lines file for log collectors, one line per audit entry (with its hash) and per request, stream name in `stream`. A background task follows the tables with a stored cursor, so a restart loses nothing and at most repeats the last lines; it rotates at `audit_file_max_mib` and keeps `audit_file_keep` files. A full disk stops the export, logs an error and never blocks requests; it catches up later.
 - **Security page:** warnings of the last 7 days first, then the filterable log with download. **Access review page:** for every user: enabled, groups, keys (admin, created, last used, unused for 90 days), last login, and every reachable model with the policy and block that grants it, limits, windows and class; CSV for ISO 27001 or SOC 2 reviews. CSV cells that start with `=`, `+`, `-`, `@`, tab or carriage return are prefixed with `'`.
-- **Retention** is set on the Settings page (the Security page shows the current periods and links there), in days, separately for audit entries and request records (default 365 each) and purged daily. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
+- **Retention** is set on the Settings page (the Security page shows the current periods and links there), in days, separately for audit entries and request records (default 365 each) and purged daily, 24 hours after the last purge, also across restarts. Saving a shorter period asks for confirmation and names how many entries the next purge will remove; nothing is deleted before that purge, so a mistake can be undone. The change is audited like every admin change, with severity warning when a period gets shorter.
 - IP addresses and usage per person are personal data: only admin keys see them.
 
 ## Architecture and resolved details

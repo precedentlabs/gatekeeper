@@ -86,7 +86,7 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 
 **Dependencies:**
 - **Always the newest stable release, checked online, never from memory.** Rust: `cargo add <crate>`, declared once in `[workspace.dependencies]` and inherited with `{ workspace = true }`. npm: `npm install --save-exact --ignore-scripts <pkg>@latest`. No alpha, beta, rc or dev releases. If an upgrade breaks the build, fix our code instead of pinning back.
-- **Licences:** GateKeeper is sold under a commercial licence too, so a dependency must be permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0) or MPL-2.0. GPL, AGPL and LGPL-only code never enters, not even copied snippets.
+- **Licences:** GateKeeper is sold under a commercial licence too, so a dependency must be permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, Boost) or MPL-2.0. GPL, AGPL and LGPL-only code never enters, not even copied snippets.
 - Prefer a crate already in the workspace (or already in `Cargo.lock`) over a second one doing the same job.
 
 **Rust — errors:**

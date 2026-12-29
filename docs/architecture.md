@@ -45,6 +45,7 @@ None. The pinned seams below take its place.
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
 | `join.rs` | Body and answer of `POST /join` |
+| `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log |
 | `private_file.rs` | Create a file with mode 0600 on Unix. Used by the server and the client |
 | `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
 
@@ -75,7 +76,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
-| `cli.rs`, `cli/{init,serve,invite,join,connect}.rs` | Commands; the only stdout |
+| `cli.rs`, `cli/{init,serve,invite,audit,join,connect}.rs` | Commands; the only stdout |
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
 | `db.rs`, `schema.sql` | Writer thread, readers, the whole v1 schema |
@@ -92,6 +93,8 @@ None. The pinned seams below take its place.
 | `store/{users,keys,invites,groups,providers,models,policies,usage}.rs` | SQL only, functions over `&Connection` |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `discovery.rs` | 5-minute model polling |
+| `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
+| `retention.rs` | Daily purge in batches |
 | `proxy.rs` | `/v1` routes and orchestration |
 | `proxy/body.rs` | Top-level rewrite |
 | `proxy/headers.rs` | Request/response header filters |
@@ -115,7 +118,7 @@ None. The pinned seams below take its place.
 | `web/src/charts/` | Usage range picker, series, axis ticks, charts and totals |
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
 | `desktop/src/` | Connections, add, edit |
-| `desktop/src-tauri/src/{main,commands,tray,window,secrets}.rs` | Commands, tray, close behaviour, keychain |
+| `desktop/src-tauri/src/{main,commands,connections,error,tray,window,secrets}.rs` | Commands, tunnels and profiles, tray, close behaviour, keychain |
 | `e2e/` | Playwright, seeded data, screenshots |
 
 ---
@@ -575,7 +578,7 @@ pub struct Actor<'a> { pub user_id: Option<i64>, pub username: Option<&'a str>, 
                        pub conn_id: Option<u64>, pub ip: Option<IpAddr> }          // From<&Identity>
 /// Inside the caller's transaction: a change and its entry commit together or not at all.
 pub fn append(t: &Transaction<'_>, now: Timestamp, e: &Event<'_>) -> rusqlite::Result<i64>;
-pub fn verify(c: &Connection) -> rusqlite::Result<Result<u64, Broken>>;            // entries checked | first broken id
+pub fn verify(c: &Connection) -> rusqlite::Result<Result<u64, Broken>>;            // entries checked | the first broken entry, or an anchor without its purge entry
 pub const REASON: &str = "reason";                                                 // key flood control groups refusals by
 pub struct Record { /* one row; its JSON is exactly what the hash covers */ }      // COLUMNS, from_row
 impl Audit {                                                                       // in AppState
