@@ -674,6 +674,13 @@ export const golden = {
   audit_page: {
     events: [
       auditEvent(
+        1051,
+        0.25,
+        "token.changed",
+        { object: "token", old: null, new: { token: "set" } },
+        { ...alice, severity: "warning", target: "bob/openai" },
+      ),
+      auditEvent(
         1050,
         0.2,
         "login.accepted",

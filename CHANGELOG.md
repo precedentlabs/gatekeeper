@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Scripts and instructions to run the server on FreeBSD in a Bastille jail (`deploy/freebsd`).
+- **Per-user provider tokens:** an admin can mark a provider "Per-user token required". Requests to it then carry each user's own token instead of the shared API key, so that a system such as LiteLLM can track usage and set limits per person. Users set and check their token on the Models page, admins on the Users page; users without a token do not see the provider's models.
 
 ## [0.1.0] - 2026-12-29
 

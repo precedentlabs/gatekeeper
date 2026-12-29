@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import type { AuditEvent, AuditKind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
+import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -53,6 +54,7 @@ const MORNING = { days: ["mon", "tue", "wed", "thu", "fri"], from: "07:00", to: 
 const SUPPORT = { ...INHERIT_ALL, kind: "group", name: "Support" };
 
 const bob = { username: "bob", ip: "10.0.0.2" };
+const alice = { username: "alice" };
 
 test("every kind of the fixtures reads as a sentence", () => {
   const expected: Record<AuditKind, string> = {
@@ -60,6 +62,7 @@ test("every kind of the fixtures reads as a sentence", () => {
     "connection.closed":
       "bob disconnected from 10.20.0.31 after 2 h 5 min (14.3 MB received, 2.1 MB sent): the client stopped answering",
     "admin.changed": "alice created admin key “bob/bob-admin”",
+    "token.changed": "alice created token “bob/openai”",
     "access.refused": "Refused bob from 10.20.0.31 the model “gpt-5”: not allowed for this user",
     "login.burst": "10 refused sign-ins within 10 minutes from 203.0.113.77",
     "login.refused": "Refused a sign-in as “root” from 203.0.113.77: the key is not registered",
@@ -377,6 +380,92 @@ test.each([
     "The server host deleted user “eve”",
   ],
   [
+    "an endpoint created on a new host",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: null, new: { api_key: "changed", user_tokens: "deleted" } },
+    }),
+    "alice created endpoint “openai/b” with an API key, user tokens of the provider deleted, because the host is new",
+  ],
+  [
+    "an endpoint created on a new host that keeps the tokens",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: null, new: { user_tokens: "sent to a new host" } },
+    }),
+    "alice created endpoint “openai/b”, user tokens of the provider sent to the new host",
+  ],
+  [
+    "an endpoint created with tokens a newer server treats otherwise",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: null, new: { user_tokens: "shredded" } },
+    }),
+    "alice created endpoint “openai/b”, user tokens of the provider shredded",
+  ],
+  [
+    "an endpoint moved to a new host",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: { weight: 1 }, new: { weight: 2, user_tokens: "deleted" } },
+    }),
+    "alice changed endpoint “openai/b”: weight 1 → 2, user tokens of the provider deleted, because the host is new",
+  ],
+  [
+    "an endpoint moved to a new host with the tokens",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: {}, new: { user_tokens: "sent to a new host" } },
+    }),
+    "alice changed endpoint “openai/b”: user tokens of the provider sent to the new host",
+  ],
+  [
+    "a move with tokens a newer server treats otherwise",
+    event("admin.changed", {
+      ...alice,
+      target: "openai/b",
+      detail: { object: "endpoint", old: {}, new: { user_tokens: "toString" } },
+    }),
+    "alice changed endpoint “openai/b”: user tokens of the provider toString",
+  ],
+  [
+    "a replaced token",
+    event("token.changed", {
+      ...bob,
+      target: "bob/openai",
+      detail: { object: "token", old: {}, new: { token: "changed" } },
+    }),
+    "bob changed token “bob/openai”: token replaced",
+  ],
+  [
+    "a removed token",
+    event("token.changed", {
+      ...bob,
+      target: "bob/openai",
+      detail: { object: "token", old: { token: "set" }, new: null },
+    }),
+    "bob deleted token “bob/openai”",
+  ],
+  [
+    "a provider name that poses as the rest of a token sentence",
+    event("token.changed", {
+      ...bob,
+      target: "bob/openai”: token replaced",
+      detail: { object: "token", old: null, new: { token: "set" } },
+    }),
+    String.raw`bob created token “bob/openai\u201d: token replaced”`,
+  ],
+  [
+    "a request without the user's token",
+    event("access.refused", { ...bob, target: "m", detail: { reason: "no_token" } }),
+    "Refused bob from 10.0.0.2 the model “m”: the user's own token is missing",
+  ],
+  [
     "absent numbers",
     event("connection.closed", { ...bob, detail: { reason: "client" } }),
     "bob disconnected from 10.0.0.2 after ? (? received, ? sent): closed by the client",
@@ -575,4 +664,21 @@ test("the access review shows hostile names as text and searches what a row hold
   expect(container.textContent).toContain("Showing 1 of 3 users");
   expect(screen.queryByText(HOSTILE)).toBeNull();
   expect(screen.getByRole("button", { name: "Keys and models of bob" })).toBeDefined();
+});
+
+test("the access review marks a model without a token and filters for such users", async () => {
+  const [alice, bobRow, ...others] = golden.access_review.users;
+  const [first, ...rest] = bobRow!.models;
+  const missing = { ...bobRow!, models: [{ ...first!, token_missing: true }, ...rest] };
+  const users = [alice!, missing, ...others];
+  vi.stubGlobal("fetch", async () => Response.json({ ...golden.access_review, users }));
+  const user = userEvent.setup();
+  const { container } = page(<AccessReview />);
+
+  expect(await screen.findAllByText("token missing")).toHaveLength(1);
+  await user.click(screen.getByRole("combobox", { name: "Show" }));
+  await user.click(screen.getByRole("option", { name: "With a missing token" }));
+  expect(container.textContent).toContain("Showing 1 of 3 users");
+  screen.getByRole("button", { name: `Keys and models of ${missing.username}` });
+  expect(screen.getAllByText("token missing")).toHaveLength(1);
 });

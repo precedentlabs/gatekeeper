@@ -291,11 +291,15 @@ export type MergedDetail = { reason: string; since: number };
 /** The merged entry that all further sources of a kind share once too many are being counted. */
 export type TooManySources = { reason: "too_many_sources"; since: number };
 
+/** The changed fields: `old` is `null` for a creation, `new` for a deletion. */
+type Changes = { old: Record<string, unknown> | null; new: Record<string, unknown> | null };
+
 /**
  * `detail` of each event kind. Time, actor, key fingerprint, connection id and IP are fields of the
  * event itself. `target` names what the event is about: the attempted username of `login.refused`,
  * the username of a `login.burst` counted by username, the invited user of `invite.*`, the changed
- * object of `admin.changed` and the requested model of `access.refused`; otherwise it is `null`.
+ * object of `admin.changed`, the `<username>/<provider>` of `token.changed` and the requested model
+ * of `access.refused`; otherwise it is `null`.
  */
 export type AuditDetails = {
   "login.accepted": { client_version: string; is_admin: boolean; new_ip: boolean };
@@ -330,20 +334,23 @@ export type AuditDetails = {
   "guard.blocked":
     { reason: "host" | "origin" | "csrf"; value?: string; since?: number } | TooManySources;
   "admin.denied": { method: string; path: string } | MergedDetail;
-  /**
-   * The changed fields. `old` is `null` for a creation, `new` for a deletion. An API key appears
-   * only as `api_key: "changed"` in `new`.
-   */
-  "admin.changed": {
+  /** An API key appears only as `api_key: "changed"` in `new`. */
+  "admin.changed": Changes & {
     object:
       "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting";
-    old: Record<string, unknown> | null;
-    new: Record<string, unknown> | null;
   };
+  /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
+  "token.changed": Changes & { object: "token" };
   "access.refused":
     | {
         reason:
-          "unknown_model" | "not_allowed" | "outside_window" | "rate" | "streams" | "endpoint_busy";
+          | "unknown_model"
+          | "not_allowed"
+          | "outside_window"
+          | "rate"
+          | "streams"
+          | "endpoint_busy"
+          | "no_token";
         since?: number;
       }
     | TooManySources;

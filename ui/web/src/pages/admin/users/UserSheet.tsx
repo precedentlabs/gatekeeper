@@ -26,6 +26,7 @@ import {
 import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
+import { TokenList } from "../../../tokens/TokenList";
 
 type UserSheetProps = {
   user: User;
@@ -211,6 +212,7 @@ export function UserSheet({ user, groups, onInvite, onClose }: UserSheetProps) {
           </div>
         </section>
         <Keys userId={user.id} />
+        <TokenList base={`admin/users/${user.id}`} own={false} />
         <div className="border-t pt-4">
           <ConfirmButton
             label="Delete user"

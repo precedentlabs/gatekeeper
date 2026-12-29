@@ -43,6 +43,10 @@ const SHOW: Record<string, { label: string; match: (user: AccessUser) => boolean
   admin: { label: "With an admin key", match: (user) => user.keys.some((key) => key.is_admin) },
   stale: { label: "With an unused key", match: (user) => user.keys.some((key) => key.stale) },
   disabled: { label: "Disabled", match: (user) => !user.enabled },
+  token: {
+    label: "With a missing token",
+    match: (user) => user.models.some((model) => model.token_missing),
+  },
 };
 
 /** Everything a row and its details say about a user, to search in. */
@@ -115,6 +119,11 @@ function Models({ models }: { models: AccessModel[] }) {
             <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
               <span className="font-medium">{model.public_name}</span>
               <span className="block text-label text-muted">{model.provider}</span>
+              {model.token_missing && (
+                <Badge look="tag" tone="warning">
+                  token missing
+                </Badge>
+              )}
             </TableCell>
             <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
               {model.policy} <Badge>{model.via === "user" ? "own block" : "group"}</Badge>

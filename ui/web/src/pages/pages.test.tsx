@@ -16,6 +16,7 @@ afterEach(() => {
   cleanup();
   queryClient.clear();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -40,6 +41,29 @@ test("an open Models page drops a path that is gone, also one of two of the same
   get.mockResolvedValue(model([{ ...path, policy: "Other", qos: "normal" }]));
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(rows()).toEqual(["OtherUnlimitedUnlimitedOpenNormal"]);
+});
+
+const token = { provider_id: 1, provider: "openai", has_access: true };
+
+test.each([
+  ["one is missing", [{ ...token, set_at: null }], "No model can be used yet. Set the token above."],
+  [
+    "all are set",
+    [{ ...token, set_at: 1_798_455_600_000 }],
+    "No policy gives you access to a model yet. Ask an admin.",
+  ],
+  ["their list cannot be read", null, "No model can be used yet."],
+])("without a model the Models page says what would help: %s", async (_, tokens, text) => {
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (!url.endsWith("tokens")) return Response.json([]);
+    if (tokens) return Response.json(tokens);
+    return Response.json({ error: { message: "Broken." } }, { status: 400 });
+  });
+  open(<Models />);
+  await screen.findByText(tokens ? "openai" : "Broken.");
+  await screen.findByText(text);
+  const headings = screen.getAllByRole("heading").map((heading) => heading.textContent);
+  expect(headings).toEqual(["Models", "Provider tokens"]);
 });
 
 test("Connect offers the agent setup first, and each text is copied in one click", async () => {

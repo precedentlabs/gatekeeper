@@ -90,6 +90,49 @@ test("closing returns the focus to the opener, also after one dialog hands over"
   await waitFor(() => expect(document.activeElement).toBe(opener));
 });
 
+test("a deleted opener leaves the focus to the focusable element around it", async () => {
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [deleted, setDeleted] = useState(false);
+    return (
+      <>
+        <div role="group" aria-label="Row" tabIndex={-1}>
+          {!deleted && (
+            <button type="button" onClick={() => setOpen(true)}>
+              Remove
+            </button>
+          )}
+        </div>
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle>Remove</DialogTitle>
+            <button
+              type="button"
+              onClick={() => {
+                setDeleted(true);
+                setOpen(false);
+              }}
+            >
+              Confirm
+            </button>
+          </DialogContent>
+        </Dialog>
+      </>
+    );
+  }
+  const user = userEvent.setup();
+  render(<Host />);
+  const opener = screen.getByRole("button", { name: "Remove" });
+
+  await user.click(opener);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+
+  await user.click(opener);
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("group")));
+});
+
 test("a click beside a form leaves it open, Escape closes it", async () => {
   const onClose = vi.fn();
   // Radix blocks pointer events on the page behind a dialog.

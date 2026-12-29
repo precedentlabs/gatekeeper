@@ -7,8 +7,9 @@ import { Button } from "./button";
 
 /*
  * Radix returns the focus to a `Dialog.Trigger`. These dialogs open from state and have none, so
- * each remembers what had the focus. One opened from another dialog also keeps that panel, for when
- * the focused element is deleted, and that dialog's own way back, for when it has handed over.
+ * each remembers what had the focus and, for when that element is deleted, the focusable element
+ * around it, such as a row. One opened from another dialog also keeps that panel, and that dialog's
+ * own way back, for when it has handed over.
  */
 
 /** Where the focus may return to, the nearest first. */
@@ -21,8 +22,10 @@ function pathFromFocus(): HTMLElement[] {
   const menu = focused?.closest("[role=menu]");
   if (menu) focused = document.getElementById(menu.getAttribute("aria-labelledby")!);
   if (!(focused instanceof HTMLElement)) return [];
+  const around = focused.parentElement?.closest<HTMLElement>("[tabindex]");
+  const near = around ? [focused, around] : [focused];
   const panel = focused.closest<HTMLElement>("[role=dialog], [role=alertdialog]");
-  return panel ? [focused, panel, ...(panelPaths.get(panel) ?? [])] : [focused];
+  return panel ? [...near, panel, ...(panelPaths.get(panel) ?? [])] : near;
 }
 
 export function Dialog(props: ComponentProps<typeof Primitive.Root>) {
