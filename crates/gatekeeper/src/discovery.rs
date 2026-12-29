@@ -153,7 +153,7 @@ fn request(state: &AppState, endpoint: &Endpoint) -> reqwest::RequestBuilder {
     state
         .upstream
         .get(url)
-        .headers(headers::to_upstream(&HeaderMap::new(), endpoint))
+        .headers(headers::to_upstream(&HeaderMap::new(), endpoint, None))
         .timeout(TIMEOUT)
 }
 
@@ -218,8 +218,8 @@ mod tests {
         catalog::AuthStyle,
         server::testing::state,
         store::{
-            providers::{ApiKeyUpdate, EndpointUpdate},
-            testing::{ADMIN, NOW, add_model, add_provider, endpoint, write},
+            providers::{ApiKeyUpdate, EndpointUpdate, OnNewHost},
+            testing::{ADMIN, NOW, add_model, add_provider, endpoint, require_tokens, write},
         },
     };
 
@@ -437,6 +437,8 @@ mod tests {
         let provider = provider.await.map(|endpoint| endpoint.provider_id);
         let provider = provider.unwrap_or_else(|error| panic!("{error:?}"));
         add_model(&state.db, provider, "own", &[gpu]).await;
+        // Its key is still what the server itself asks with.
+        require_tokens(&state.db, provider, OnNewHost::Delete).await;
         upstream.says(200, r#"{"data":[{"id":"new"}]}"#);
         let stop = CancellationToken::new();
         let running = tokio::spawn(run(Arc::clone(&state), stop.clone()));
@@ -451,5 +453,9 @@ mod tests {
         let live = state.live.load();
         let models: Vec<_> = live.catalog.models().map(|m| &*m.public_name).collect();
         assert_eq!(models, ["own"]);
+        test(&state, gpu).await.expect("a stored endpoint");
+        let requests = &upstream.0.lock().requests;
+        assert!(requests.len() >= 2, "{requests:?}");
+        assert!(requests.iter().all(|r| r == "GET /v1/models Bearer sk-1"));
     }
 }

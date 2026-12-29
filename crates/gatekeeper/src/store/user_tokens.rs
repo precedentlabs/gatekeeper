@@ -1,5 +1,9 @@
 //! Each user's own token for a provider that requires one, sealed like an API key.
 
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use foldhash::HashMap;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde_json::json;
@@ -7,6 +11,7 @@ use serde_json::json;
 use super::{Change, must_exist, secret};
 use crate::{
     audit::{Actor, Kind},
+    catalog::UserToken,
     error::ApiError,
     seal::{Cipher, Owner},
 };
@@ -32,23 +37,20 @@ pub fn list(
         user_id,
     )?;
     let mut tokens = conn.prepare_cached(
-        "SELECT provider.id, provider.name, token_enc, set_at FROM provider \
+        "SELECT provider.id, provider.name, token_enc, set_at, user_token.id FROM provider \
          LEFT JOIN user_token ON provider_id = provider.id AND user_id = ?1 \
          WHERE per_user_token ORDER BY provider.name",
     )?;
     let rows = tokens.query_map([user_id], |row| {
         let provider_id = row.get(0)?;
-        let sealed: Option<String> = row.get(2)?;
-        let is_usable = sealed.is_some_and(|sealed| {
-            let owner = Owner::UserToken {
-                user_id,
-                provider_id,
-            };
-            let opened = cipher.open(owner, &sealed);
-            opened
-                .inspect_err(|error| tracing::error!(error = format!("{error:#}"), "token ignored"))
-                .is_ok()
-        });
+        let owner = Owner::UserToken {
+            user_id,
+            provider_id,
+        };
+        let is_usable = match row.get::<_, Option<String>>(2)? {
+            Some(sealed) => usable(cipher, owner, row.get(4)?, &sealed).is_some(),
+            None => false,
+        };
         Ok(StoredToken {
             provider_id,
             provider: row.get(1)?,
@@ -56,6 +58,38 @@ pub fn list(
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The usable tokens of the providers with the switch on, by user and provider.
+pub fn all(
+    conn: &Connection,
+    cipher: &Cipher,
+) -> rusqlite::Result<HashMap<(i64, i64), Arc<UserToken>>> {
+    let mut tokens = conn.prepare_cached(
+        "SELECT user_token.id, user_id, provider_id, token_enc FROM user_token \
+         JOIN provider ON provider.id = provider_id WHERE per_user_token",
+    )?;
+    let rows = tokens.query_map([], |row| {
+        let (user_id, provider_id) = (row.get(1)?, row.get(2)?);
+        let owner = Owner::UserToken {
+            user_id,
+            provider_id,
+        };
+        let token = usable(cipher, owner, row.get(0)?, &row.get::<_, String>(3)?);
+        Ok(token.map(|token| ((user_id, provider_id), Arc::new(token))))
+    })?;
+    rows.filter_map(Result::transpose).collect()
+}
+
+/// The token of row `id`. One that cannot be opened is logged, by the ids of its owner only, and
+/// counts as not set.
+fn usable(cipher: &Cipher, owner: Owner, id: i64, sealed: &str) -> Option<UserToken> {
+    let token = cipher.open(owner, sealed).and_then(|token| {
+        UserToken::new(id, &token).with_context(|| format!("the {owner} is not valid"))
+    });
+    token
+        .inspect_err(|error| tracing::error!(error = format!("{error:#}"), "token ignored"))
+        .ok()
 }
 
 /// Holds a secret, so it has no `Debug`.

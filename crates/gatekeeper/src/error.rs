@@ -26,6 +26,10 @@ pub enum ApiError {
     ModelNotFound,
     #[error("{}", denial_message(.0))]
     Denied(Denial),
+    #[error(
+        "The provider {provider} needs your own token. Set it on the Models page of GateKeeper."
+    )]
+    UserTokenRequired { provider: Box<str> },
     #[error("This model does not support this API.")]
     UnsupportedApi,
     #[error("This endpoint is not supported.")]
@@ -163,6 +167,7 @@ impl ApiError {
             Self::Denied(Denial::Rate { .. }) => {
                 (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
             }
+            Self::UserTokenRequired { .. } => (StatusCode::FORBIDDEN, "user_token_required"),
             Self::UnsupportedApi => (StatusCode::BAD_REQUEST, "unsupported_api"),
             Self::UnsupportedEndpoint => (StatusCode::NOT_FOUND, "unsupported_endpoint"),
             Self::WebSocketRefused => (StatusCode::UPGRADE_REQUIRED, "unsupported_endpoint"),
@@ -336,6 +341,12 @@ mod tests {
         use ApiError as E;
         let closed = E::Denied(Denial::OutsideWindow { opens: None });
         for (error, expected) in [
+            (
+                E::UserTokenRequired {
+                    provider: "p".into(),
+                },
+                "403 user_token_required invalid_request_error permission_error -",
+            ),
             (
                 E::ModelNotFound,
                 "404 model_not_found invalid_request_error not_found_error -",

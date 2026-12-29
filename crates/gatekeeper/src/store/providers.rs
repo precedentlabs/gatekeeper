@@ -13,9 +13,8 @@ use serde_json::{Value, json};
 use super::{Change, column, must_exist, name, name_is_free, policies, secret};
 use crate::{
     audit::Actor,
-    catalog::{self, ApiSet, AuthStyle, Kind},
+    catalog::{self, ApiSet, AuthStyle, Credential, Kind},
     error::ApiError,
-    proxy::headers,
     seal::{Cipher, Owner},
 };
 
@@ -318,11 +317,32 @@ pub fn endpoint(conn: &Connection, id: i64) -> Result<Endpoint, ApiError> {
     .ok_or(ApiError::NotFound)
 }
 
-/// Every endpoint, with its credential.
+/// Every endpoint with its own API key, also of a provider that requires user tokens: for what the
+/// server itself asks.
 pub fn upstreams(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Vec<catalog::Endpoint>> {
-    conn.prepare_cached(&format!("SELECT {} FROM endpoint", Endpoint::COLUMNS))?
-        .query_map([], |row| Ok(upstream_from_row(row, cipher)?.0))?
-        .collect()
+    all_upstreams(conn, cipher, false)
+}
+
+/// Every endpoint as users' requests reach it: without its own API key when its provider requires
+/// user tokens.
+pub fn served(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Vec<catalog::Endpoint>> {
+    all_upstreams(conn, cipher, true)
+}
+
+fn all_upstreams(
+    conn: &Connection,
+    cipher: &Cipher,
+    for_users: bool,
+) -> rusqlite::Result<Vec<catalog::Endpoint>> {
+    let columns = Endpoint::COLUMNS;
+    conn.prepare_cached(&format!(
+        "SELECT {columns}, ?1 AND (SELECT per_user_token FROM provider \
+         WHERE provider.id = provider_id) AS is_per_user FROM endpoint"
+    ))?
+    .query_map([for_users], |row| {
+        Ok(upstream_from_row(row, cipher, row.get("is_per_user")?)?.0)
+    })?
+    .collect()
 }
 
 /// The endpoint with its credential, for an admin who asks about it: an API key that cannot be
@@ -337,7 +357,7 @@ pub fn upstream(
             "SELECT {} FROM endpoint WHERE id = ?1",
             Endpoint::COLUMNS
         ))?
-        .query_row([id], |row| upstream_from_row(row, cipher))
+        .query_row([id], |row| upstream_from_row(row, cipher, false))
         .optional()?
         .ok_or(ApiError::NotFound)?;
     if is_key_usable {
@@ -348,23 +368,33 @@ pub fn upstream(
 }
 
 /// Also returns whether the API key, if there is one, can be used. An endpoint whose key cannot be
-/// opened, as after a change of `master.key`, is disabled: an error would keep every other change
-/// from taking effect until an admin has entered the key again.
+/// opened, as after a change of `master.key`, is returned disabled: an error would keep every other
+/// change from taking effect until an admin has entered the key again. With `is_per_user` the
+/// endpoint gets user tokens: its key is not even opened and cannot disable it.
 fn upstream_from_row(
     row: &Row<'_>,
     cipher: &Cipher,
+    is_per_user: bool,
 ) -> rusqlite::Result<(catalog::Endpoint, bool)> {
     let endpoint = Endpoint::from_row(row)?;
-    let sealed: Option<String> = row.get(5)?;
-    let credential = sealed.map_or(Ok(None), |sealed| {
-        let api_key = cipher.open(Owner::Endpoint(endpoint.id), &sealed)?;
-        headers::credential(endpoint.auth_style, &api_key).context("the API key is not valid")
-    });
+    let style = endpoint.auth_style;
+    let credential = match row.get::<_, Option<String>>(5)? {
+        _ if is_per_user => Ok(Credential::PerUser(style)),
+        None => Ok(Credential::None),
+        Some(sealed) => cipher
+            .open(Owner::Endpoint(endpoint.id), &sealed)
+            .and_then(|key| catalog::credential(style, &key).context("the API key is not valid"))
+            .map(|header| {
+                header.map_or(Credential::None, |(name, value)| {
+                    Credential::Shared(name, value)
+                })
+            }),
+    };
     let is_usable = credential.is_ok();
     let credential = credential.unwrap_or_else(|error| {
         let error = format!("{error:#}");
-        tracing::error!(endpoint = endpoint.id, error, "endpoint disabled");
-        None
+        tracing::error!(endpoint = endpoint.id, error, "API key cannot be used");
+        Credential::None
     });
     let upstream = catalog::Endpoint {
         id: endpoint.id,
@@ -691,16 +721,20 @@ mod tests {
         .await
     }
 
-    /// The credential that requests carry, and whether the endpoint is used.
+    /// The credential that discovery sends, and whether the endpoint is used.
     async fn sent(state: &AppState, id: i64) -> (Option<String>, bool) {
         let cipher = std::sync::Arc::clone(&state.cipher);
         let all = state.db.read(move |conn| upstreams(conn, &cipher)).await;
         let mut all = all.expect("a valid query").into_iter();
         let endpoint = all.find(|endpoint| endpoint.id == id).expect("stored");
-        let credential = endpoint.credential.map(|(name, value)| {
-            assert_eq!(name, AUTHORIZATION);
-            value.to_str().expect("text").to_owned()
-        });
+        let credential = match endpoint.credential {
+            Credential::None => None,
+            Credential::Shared(name, value) => {
+                assert_eq!(name, AUTHORIZATION);
+                Some(value.to_str().expect("text").to_owned())
+            }
+            Credential::PerUser(_) => panic!("discovery has no user"),
+        };
         (credential, endpoint.enabled)
     }
 

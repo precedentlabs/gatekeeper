@@ -605,7 +605,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        catalog::{self, ApiSet, Kind, Route},
+        catalog::{self, ApiSet, Credential, Kind, Route},
         prices::Prices,
     };
 
@@ -647,7 +647,7 @@ mod tests {
                 name: "e".into(),
                 kind: Kind::Vllm,
                 base_url: "http://upstream/v1".parse().expect("a URL"),
-                credential: None,
+                credential: Credential::None,
                 apis: ApiSet::from(vec![Api::Chat]),
                 priority: server.priority,
                 weight: server.weight,
@@ -664,6 +664,7 @@ mod tests {
             display_name: "m".into(),
             description: "".into(),
             provider: "p".into(),
+            per_user_token: false,
             routes: routes.collect(),
         };
         std::iter::once(model).collect()

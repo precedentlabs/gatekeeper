@@ -1,5 +1,5 @@
-//! Who may continue a stored response. All users share the upstream's key, so the upstream itself
-//! would let anyone go on with anyone's conversation.
+//! Who may continue a stored response. Unless their provider requires user tokens, all users share
+//! the upstream's key, so the upstream itself would let anyone go on with anyone's conversation.
 
 use std::{borrow::Cow, time::Duration};
 

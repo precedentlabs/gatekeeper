@@ -1,4 +1,5 @@
-//! `GET /v1/models`: what the user has a path to, also outside the time windows.
+//! `GET /v1/models`: what the user has a path to and no required token missing for, also outside
+//! the time windows.
 
 use std::sync::Arc;
 
@@ -47,10 +48,11 @@ pub(super) async fn list(
     Extension(identity): Extension<Identity>,
 ) -> Response {
     let live = state.live.load();
+    let user = identity.user_id;
     let mut data: Vec<_> = live
         .catalog
         .models()
-        .filter(|model| live.policy.can_use(identity.user_id, model.id))
+        .filter(|model| live.policy.can_use(user, model.id) && live.user_token(user, model).is_ok())
         .map(|model| Listed::new(model))
         .collect();
     data.sort_unstable_by_key(|model| model.id);
@@ -68,6 +70,6 @@ pub(super) async fn get(
 ) -> Result<Response, ApiError> {
     let Path(name) = name.map_err(|_| ApiError::ModelNotFound)?; // it is not UTF-8
     let live = state.live.load();
-    let model = find_model(&state, &live, &identity, &name)?;
+    let (model, _) = find_model(&state, &live, &identity, &name)?;
     Ok(Json(Listed::new(model)).into_response())
 }

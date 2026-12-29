@@ -13,7 +13,8 @@ use gatekeeper::{
         models::{self, ModelUpdate, ServedBy},
         policies,
         prices::{self, PriceRow},
-        providers::{self, ApiKeyUpdate, EndpointUpdate},
+        providers::{self, ApiKeyUpdate, EndpointUpdate, OnNewHost, TokenOptions},
+        user_tokens::{self, NewToken},
     },
 };
 use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
@@ -254,6 +255,37 @@ pub fn row(row: &Value) -> String {
         row["tok_out"],
         row["cost_nusd"]
     )
+}
+
+/// Turns the per-user token switch of the provider on or off.
+pub async fn require_tokens(server: &Server, provider_id: i64, per_user_token: bool) {
+    let options = TokenOptions {
+        per_user_token,
+        tokens_on_new_host: Some(OnNewHost::Delete),
+    };
+    server
+        .write(move |t| {
+            let (now, actor) = (Timestamp::now(), Actor::default());
+            providers::set_token_options(t, now, actor, provider_id, options)
+        })
+        .await;
+    server.state().reload().await.expect("reloads");
+}
+
+/// Gives the user a token of their own for the provider.
+pub async fn set_token(server: &Server, user_id: i64, provider_id: i64, token: &'static str) {
+    let cipher = Arc::clone(&server.state().cipher);
+    server
+        .write(move |t| {
+            let new = NewToken {
+                user_id,
+                provider_id,
+                token,
+            };
+            user_tokens::set(t, Timestamp::now(), Actor::default(), &cipher, &new)
+        })
+        .await;
+    server.state().reload().await.expect("reloads");
 }
 
 pub fn settings(change: impl FnOnce(&mut BlockSettings)) -> BlockSettings {

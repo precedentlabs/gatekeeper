@@ -16,7 +16,7 @@ use super::{
     session_key::SessionKey,
 };
 use crate::{
-    catalog::{Model, Route},
+    catalog::{Model, Route, UserToken},
     error::ApiError,
     state::AppState,
 };
@@ -29,6 +29,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// A checked request.
 pub(super) struct Outgoing<'a> {
     pub(super) model: &'a Model,
+    /// The user's own, if the provider of the model requires one.
+    pub(super) token: Option<&'a UserToken>,
     pub(super) operation: &'static Operation,
     pub(super) user: i64,
     pub(super) query: Option<&'a str>,
@@ -123,7 +125,11 @@ async fn reach(
         let outgoing = state
             .upstream
             .post(url.clone())
-            .headers(headers::to_upstream(request.headers, endpoint))
+            .headers(headers::to_upstream(
+                request.headers,
+                endpoint,
+                request.token,
+            ))
             .header(CONTENT_TYPE, "application/json")
             .body(body.clone());
         meter.set_sent(true);

@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use arc_swap::ArcSwap;
+use foldhash::HashMap;
 use gk_policy::{Compiled, Counters, Engine, PolicySet};
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -12,14 +13,14 @@ use tokio::sync::Semaphore;
 
 use crate::{
     audit::Audit,
-    catalog::Catalog,
+    catalog::{Catalog, Model, UserToken},
     config::Config,
     conns::Conns,
     db::Db,
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
     seal::Cipher,
-    store::{groups, models, policies, providers},
+    store::{groups, models, policies, providers, user_tokens},
 };
 
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
@@ -51,10 +52,12 @@ pub struct AppState {
     reload: ReloadLock,
 }
 
-/// Policies and models of one state of the database.
+/// Policies, models and user tokens of one state of the database.
 pub struct Snapshot {
     pub policy: Compiled,
     pub catalog: Catalog,
+    /// By user and provider; only of providers that require them.
+    pub tokens: HashMap<(i64, i64), Arc<UserToken>>,
 }
 
 impl AppState {
@@ -81,14 +84,15 @@ impl AppState {
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
                 catalog: Catalog::default(),
+                tokens: HashMap::default(),
             }),
             reload: ReloadLock::default(),
         })
     }
 
-    /// Puts the stored policies, groups, models, endpoints and prices into force. Call it after
-    /// every commit that changes one of them. After an error the previous state stays in force;
-    /// discovery calls it again every few minutes, so a committed change is not lost.
+    /// Puts the stored policies, groups, models, endpoints, prices and user tokens into force. Call
+    /// it after every commit that changes one of them. After an error the previous state stays in
+    /// force; discovery calls it again every few minutes, so a committed change is not lost.
     pub async fn reload(&self) -> Result<(), ApiError> {
         let _turn = self.reload.lock().await;
         let cipher = Arc::clone(&self.cipher);
@@ -105,7 +109,7 @@ impl AppState {
 
 impl Snapshot {
     fn read(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Self> {
-        let catalog = models::catalog(conn, providers::upstreams(conn, cipher)?)?;
+        let catalog = models::catalog(conn, providers::served(conn, cipher)?)?;
         let groups = groups::list(conn)?.into_iter();
         let policies = PolicySet {
             policies: policies::list(conn)?,
@@ -118,6 +122,24 @@ impl Snapshot {
         Ok(Self {
             policy: Engine::compile(&policies),
             catalog,
+            tokens: user_tokens::all(conn, cipher)?,
+        })
+    }
+
+    /// The user's token for the provider of `model`: `None` when it requires none, an error when it
+    /// is missing. The one place that decides this; whether the user may use the model at all has
+    /// to be known before.
+    pub fn user_token(
+        &self,
+        user: i64,
+        model: &Model,
+    ) -> Result<Option<&Arc<UserToken>>, ApiError> {
+        if !model.per_user_token {
+            return Ok(None);
+        }
+        let token = self.tokens.get(&(user, model.provider_id));
+        token.map(Some).ok_or_else(|| ApiError::UserTokenRequired {
+            provider: model.provider.clone(),
         })
     }
 }
@@ -140,15 +162,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        catalog::Api,
+        catalog::{Api, AuthStyle, Credential},
         prices::Prices,
         proxy::balance::Want,
         server::testing::state,
         store::{
             prices::{self, PriceRow},
+            providers::OnNewHost,
             testing::{
-                ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, model,
-                policy, write,
+                ADMIN, NOW, add_endpoint, add_endpoint_with, add_model, add_policy, add_provider,
+                add_user, endpoint, model, policy, require_tokens, set_token, token_options, write,
             },
         },
     };
@@ -263,5 +286,68 @@ mod tests {
         );
         // A request that started before keeps what it was admitted with.
         assert_eq!(published.routes[0].prices.output, None);
+    }
+
+    /// Whether the endpoint is in use and takes user tokens, and what each user would send.
+    fn sent(state: &AppState, users: [i64; 3]) -> (bool, bool, [Result<String, String>; 3]) {
+        let live = state.live.load();
+        let model = live.catalog.by_name("qwen").expect("published");
+        let endpoint = &model.routes[0].endpoint;
+        let is_per_user = matches!(endpoint.credential, Credential::PerUser(AuthStyle::Bearer));
+        let tokens = users.map(|user| match live.user_token(user, model) {
+            Ok(token) => Ok(token.and_then(|t| t.header(AuthStyle::Bearer)).map_or_else(
+                || "none".to_owned(),
+                |(_, value)| value.to_str().expect("text").to_owned(),
+            )),
+            Err(error) => Err(error.to_string()),
+        });
+        (endpoint.enabled, is_per_user, tokens)
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_user_tokens_needs_no_key_of_its_own_but_each_user_a_usable_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let (db, cipher) = (&state.db, &state.cipher);
+        let local = add_provider(db, "local").await;
+        let mut gpu = endpoint("gpu");
+        gpu.auth_style = AuthStyle::Bearer;
+        let gpu = add_endpoint_with(db, local, gpu).await;
+        add_model(db, local, "qwen", &[gpu]).await;
+        let users = [
+            add_user(db, "alice").await,
+            add_user(db, "bob").await,
+            add_user(db, "carol").await,
+        ];
+        let [alice, bob, _] = users;
+        require_tokens(db, local, OnNewHost::Delete).await;
+        for user in [alice, bob] {
+            let set = set_token(db, cipher, ADMIN, (user, local), "sk-user").await;
+            set.expect("the switch is on");
+        }
+        write(db, move |t| {
+            t.execute("UPDATE endpoint SET api_key_enc = 'v1:damaged'", [])?;
+            t.execute(
+                "UPDATE user_token SET token_enc = 'v1:damaged' WHERE user_id = ?1",
+                [bob],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("valid statements");
+        state.reload().await.expect("reloads");
+        let missing = "The provider local needs your own token. Set it on the Models page of \
+                       GateKeeper.";
+        let missing = || Err(missing.to_owned());
+        let expected = [Ok("Bearer sk-user".to_owned()), missing(), missing()];
+        assert_eq!(sent(&state, users), (true, true, expected));
+
+        // Without the switch the endpoint's own key counts again, and that one is damaged.
+        write(db, token_options(local, false, Some(OnNewHost::Delete)))
+            .await
+            .expect("off with the choice");
+        state.reload().await.expect("reloads");
+        let none = [(); 3].map(|()| Ok("none".to_owned()));
+        assert_eq!(sent(&state, users), (false, false, none));
     }
 }

@@ -1,7 +1,7 @@
 //! `/gatekeeper/skill.md`: a skill file from which a coding agent sets itself up, written for the
 //! user who reads it (design step 13).
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, fmt::Write as _, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Router,
@@ -34,7 +34,7 @@ const CODEX: &str = include_str!("../../../ui/shared/snippets/codex.toml");
 const CLAUDE_CODE: &str = include_str!("../../../ui/shared/snippets/claude-code.json");
 const OPENAI: &str = include_str!("../../../ui/shared/snippets/openai.sh");
 
-/// A model that the user has a path to.
+/// A model that the user has a path to, and no required token missing for.
 struct Listed<'a> {
     model: &'a catalog::Model,
     /// Those of its enabled endpoints.
@@ -58,11 +58,17 @@ async fn show(
     let live = state.live.load();
     let published = api::by_id(&live.catalog);
     let access = live.policy.describe(&state.counters, identity.user_id, now);
+    // Providers for which the user has to set a token first.
+    let mut missing = BTreeSet::new();
     let mut models: Vec<_> = access
         .into_iter()
         .filter_map(|access| {
             // A policy grants published models only.
             let model = *published.get(&access.model)?;
+            if live.user_token(identity.user_id, model).is_err() {
+                missing.insert(&*model.provider);
+                return None;
+            }
             let enabled = model.routes.iter().filter(|route| route.endpoint.enabled);
             Some(Listed {
                 model,
@@ -80,10 +86,10 @@ async fn show(
         (CACHE_CONTROL, "no-store"),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
-    Ok((head, render(&origin, now, &models)).into_response())
+    Ok((head, render(&origin, now, &models, &missing)).into_response())
 }
 
-fn render(origin: &str, now: Timestamp, models: &[Listed<'_>]) -> String {
+fn render(origin: &str, now: Timestamp, models: &[Listed<'_>], missing: &BTreeSet<&str>) -> String {
     // A JSON string is a double-quoted YAML string.
     let description = Value::from(format!(
         "Set up or use the GateKeeper LLM gateway at {origin} in Codex, Claude Code, OpenCode or \
@@ -93,6 +99,12 @@ fn render(origin: &str, now: Timestamp, models: &[Listed<'_>]) -> String {
     .to_string();
     let time = now.strftime("%Y-%m-%d %H:%M UTC").to_string();
     let rows = model_rows(models);
+    let mut providers = String::new();
+    for provider in missing {
+        providers.push_str("| ");
+        push_cell(&mut providers, provider);
+        providers.push_str(" |\n");
+    }
     let errors = error_rows();
     let opencode_models = models
         .iter()
@@ -123,7 +135,8 @@ fn render(origin: &str, now: Timestamp, models: &[Listed<'_>]) -> String {
     for (condition, section) in sections.filter_map(|part| part.split_once(" -->\n")) {
         let example = match condition {
             "always" => None,
-            "none" if models.is_empty() => None,
+            "none" if models.is_empty() && missing.is_empty() => None,
+            "tokens" if !missing.is_empty() => None,
             "models" if !models.is_empty() => None,
             _ => match examples.iter().find(|(name, _)| *name == condition) {
                 Some(&(_, Some(example))) => Some(example),
@@ -142,6 +155,7 @@ fn render(origin: &str, now: Timestamp, models: &[Listed<'_>]) -> String {
                 ("description", &description),
                 ("time", &time),
                 ("models", &rows),
+                ("providers", &providers),
                 ("errors", &errors),
                 ("model", &model),
                 ("opencode_model", &opencode_model),
@@ -256,6 +270,13 @@ fn error_rows() -> String {
             ApiError::ModelNotFound,
             "Send a name from the table, exactly. Access may have changed: fetch this file again, \
              else ask the admin.",
+        ),
+        (
+            ApiError::UserTokenRequired {
+                provider: "".into(),
+            },
+            "Ask the user to set their own token for the provider that the message names, on the \
+             Models page of GateKeeper. Never ask for the token in the chat.",
         ),
         (
             ApiError::Denied(Denial::OutsideWindow { opens: None }),

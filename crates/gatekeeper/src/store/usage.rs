@@ -136,6 +136,7 @@ pub mod testing {
                 display_name: "".into(),
                 description: "".into(),
                 provider: "p".into(),
+                per_user_token: false,
                 routes: Vec::new(),
             }),
             endpoint: None,

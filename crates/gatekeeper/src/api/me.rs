@@ -89,7 +89,8 @@ async fn me(
     }))
 }
 
-/// Answers from the models and policies that are in force, as the proxy sees them.
+/// Answers from the models and policies that are in force, as the proxy sees them, without models
+/// for which a required token is missing.
 async fn models(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
@@ -102,6 +103,7 @@ async fn models(
     let models = access.into_iter().filter_map(|access| {
         // A policy grants published models only.
         let model = published.get(&access.model)?;
+        live.user_token(identity.user_id, model).ok()?;
         Some(MyModel {
             id: model.id,
             public_name: &model.public_name,

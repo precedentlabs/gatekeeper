@@ -45,7 +45,7 @@ use self::{
 };
 use crate::{
     audit::{Event, Kind, REASON, Severity},
-    catalog::{Api, Model, Route},
+    catalog::{Api, Model, Route, UserToken},
     error::{ApiError, Dialect},
     ssh::Identity,
     state::{AppState, Snapshot},
@@ -158,7 +158,8 @@ async fn relay(
     // The last wait before the clock is read.
     let place = state.proxy.records.reserve().await?;
     let live = state.live.load_full();
-    let model = Arc::clone(find_model(state, &live, &identity, body.model())?);
+    let (model, token) = find_model(state, &live, &identity, body.model())?;
+    let (model, token) = (Arc::clone(model), token.cloned());
     let speaks = |route: &Route| route.endpoint.apis.contains(operation.api);
     if !model.routes.iter().any(speaks) {
         return Err(ApiError::UnsupportedApi);
@@ -200,6 +201,7 @@ async fn relay(
     );
     let outgoing = Outgoing {
         model: &model,
+        token: token.as_deref(),
         operation,
         user,
         query: head.uri.query(),
@@ -229,15 +231,21 @@ fn off_runtime<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
     }
 }
 
-/// The published model if the user has any path to it. Both refusals look the same to the client.
+/// The published model if the user has any path to it, with the user's token if its provider
+/// requires one. Both refusals without a path look the same to the client, whether or not a token
+/// is missing too.
 fn find_model<'a>(
     state: &AppState,
     live: &'a Snapshot,
     identity: &Identity,
     name: &str,
-) -> Result<&'a Arc<Model>, ApiError> {
+) -> Result<(&'a Arc<Model>, Option<&'a Arc<UserToken>>), ApiError> {
+    let user = identity.user_id;
     let error = match live.catalog.by_name(name) {
-        Some(model) if live.policy.can_use(identity.user_id, model.id) => return Ok(model),
+        Some(model) if live.policy.can_use(user, model.id) => match live.user_token(user, model) {
+            Ok(token) => return Ok((model, token)),
+            Err(error) => error,
+        },
         Some(_) => ApiError::Denied(Denial::NoAccess),
         None => ApiError::ModelNotFound,
     };
@@ -253,6 +261,7 @@ fn refuse(state: &AppState, identity: &Identity, model: &str, error: ApiError) -
         ApiError::Denied(Denial::Rate { .. }) => "rate",
         ApiError::Denied(Denial::Concurrency) => "streams",
         ApiError::EndpointBusy => "endpoint_busy",
+        ApiError::UserTokenRequired { .. } => "no_token",
         _ => return error,
     };
     state.audit.note(&Event {

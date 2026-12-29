@@ -691,7 +691,7 @@ impl UserToken { pub fn header(&self, style: AuthStyle) -> Option<(HeaderName, H
 // gatekeeper/src/proxy/headers.rs: the only place that puts a credential on a request
 pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint, token: Option<&UserToken>) -> HeaderMap;
 // Shared → the endpoint's key; PerUser + token → the token; PerUser without token, None → no credential
-// proxy::find_model returns (model, token); upstream::Outgoing keeps the Arc<UserToken>, because relay drops the snapshot before sending.
+// proxy::find_model returns (model, token); relay keeps the Arc<UserToken>, because it drops the snapshot before sending; upstream::Outgoing borrows it.
 
 // gatekeeper/src/api.rs
 pub trait Right { fn check(t: &Transaction<'_>, id: &Identity) -> Result<(), ApiError>; }

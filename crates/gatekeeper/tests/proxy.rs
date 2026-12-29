@@ -6,7 +6,7 @@ use early::{EVENT, End, USAGE, ended};
 use futures_util::future::join_all;
 use gatekeeper::{
     audit::{Actor, Kind},
-    catalog::Api,
+    catalog::{Api, AuthStyle},
     server::database_path,
     store::{
         groups::{self, GroupUpdate},
@@ -17,11 +17,11 @@ use gk_policy::{BlockSettings, Counting, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
-        Busy, Gateway, OK, STREAM, chat, max, ok, one_slot, row, running, settings, spawn, status,
-        text,
+        Busy, Gateway, OK, STREAM, chat, max, ok, one_slot, require_tokens, row, running,
+        set_token, settings, spawn, status, text,
     },
     in_time, refusal, until,
-    upstream::{Reply, Upstream, gate},
+    upstream::{Reply, Seen, Upstream, gate},
 };
 use http::{
     Method,
@@ -277,6 +277,112 @@ async fn a_request_passes_with_only_the_endpoints_credential_and_is_recorded() {
         "bytes_in": body.len(), "bytes_out": answer.len(),
     });
     assert_eq!(usage, expected);
+    gateway.stop().await;
+}
+
+/// The credentials that arrived with a request, however many and in whatever header.
+fn credentials(seen: &Seen) -> Vec<String> {
+    let headers = seen.headers.iter().filter_map(|(name, value)| {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        let is_credential = name == AUTHORIZATION || value.contains("sk-") || value == "mine";
+        is_credential.then(|| format!("{name}: {value}"))
+    });
+    headers.collect()
+}
+
+#[tokio::test]
+async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none() {
+    let gateway = Gateway::start().await;
+    let (first, second) = (Upstream::start().await, Upstream::start().await);
+    let a = gateway.endpoint("a", first.address, |_| {}).await;
+    let b = gateway
+        .endpoint("b", second.address, |endpoint| {
+            endpoint.priority = 1;
+            endpoint.auth_style = AuthStyle::XApiKey;
+        })
+        .await;
+    gateway.model("m", &[a, b]).await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+    let carol = gateway.server.connect("carol", false).await;
+    let provider = gateway.provider;
+    require_tokens(&gateway.server, provider, true).await;
+    let alice_id = gateway.server.user("alice").await;
+    set_token(&gateway.server, alice_id, provider, "sk-alice").await;
+
+    let post = |client: &Client, path: &str| {
+        client
+            .request(Method::POST, &format!("/v1/{path}"))
+            .header(AUTHORIZATION, "Bearer mine")
+            .header("x-api-key", "mine")
+            .body(r#"{"model":"m"}"#)
+    };
+    for path in ["chat/completions", "messages/count_tokens"] {
+        first.script(ok());
+        assert_eq!(text(post(&alice, path)).await.0, 200, "{path}");
+        let seen = first.take_seen().remove(0);
+        assert_eq!(credentials(&seen), ["authorization: Bearer sk-alice"]);
+    }
+    first.script(status(503));
+    first.script(status(503));
+    second.script(ok());
+    assert_eq!(text(post(&alice, "chat/completions")).await.0, 200);
+    for seen in first.take_seen() {
+        assert_eq!(credentials(&seen), ["authorization: Bearer sk-alice"]);
+    }
+    let seen = second.take_seen().remove(0);
+    assert_eq!(credentials(&seen), ["x-api-key: sk-alice"]);
+
+    let required = (403, "user_token_required".to_owned());
+    assert_eq!(refusal(post(&bob, "chat/completions")).await, required);
+    let (code, body) = text(post(&bob, "messages")).await;
+    let expected = json!({"type": "error", "error": {
+        "type": "permission_error",
+        "message": "The provider pool needs your own token. Set it on the Models page of GateKeeper.",
+    }});
+    let body: Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!((code, body), (403, expected));
+    let get = |client: &Client| client.request(Method::GET, "/v1/models/m");
+    assert_eq!(refusal(get(&bob)).await, required);
+    // Without a policy path the model does not exist, whatever its provider requires.
+    let unknown = (404, "model_not_found".to_owned());
+    assert_eq!(refusal(post(&carol, "chat/completions")).await, unknown);
+    assert_eq!(refusal(get(&carol)).await, unknown);
+    assert_eq!((first.take_seen().len(), second.take_seen().len()), (0, 0));
+    let refused = gateway.server.audit(Kind::AccessRefused).await;
+    let refused: Vec<_> = refused
+        .iter()
+        .map(|entry| (entry.username.as_deref(), detail(entry)["reason"].clone()))
+        .collect();
+    let expected = [
+        (Some("bob"), json!("no_token")),
+        (Some("carol"), json!("not_allowed")),
+    ];
+    assert_eq!(refused, expected);
+
+    let listed = async |client: &Client| {
+        let (_, v1) = text(client.request(Method::GET, "/v1/models")).await;
+        let (_, me) = text(client.request(Method::GET, "/gatekeeper/api/me/models")).await;
+        let v1: Value = serde_json::from_str(&v1).expect("JSON");
+        let me: Value = serde_json::from_str(&me).expect("JSON");
+        let count = |list: &Value| list.as_array().expect("a list").len();
+        (count(&v1["data"]), count(&me))
+    };
+    assert_eq!(listed(&alice).await, (1, 1));
+    assert_eq!(listed(&bob).await, (0, 0));
+
+    require_tokens(&gateway.server, provider, false).await;
+    for client in [&alice, &bob] {
+        assert_eq!(listed(client).await, (1, 1));
+        first.script(ok());
+        assert_eq!(text(post(client, "chat/completions")).await.0, 200);
+        let seen = first.take_seen().remove(0);
+        assert_eq!(credentials(&seen), ["authorization: Bearer sk-own"]);
+    }
+    // Records are stored in order, so one of a refused request would be among them.
+    let usage = gateway.usage(5).await;
+    let users: Vec<_> = usage.iter().map(|row| row["username"].clone()).collect();
+    assert_eq!(users, ["alice", "alice", "alice", "alice", "bob"]);
     gateway.stop().await;
 }
 
