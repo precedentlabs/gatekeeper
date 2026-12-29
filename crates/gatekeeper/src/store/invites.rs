@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 use russh::keys::{PublicKey, ssh_key::Fingerprint};
 use serde_json::{Map, Value};
 
-use super::{keys, settings, users};
+use super::{keys, settings, severity, users};
 use crate::{
     audit::{self, Actor, Event, Kind},
     config::Config,
@@ -163,7 +163,7 @@ fn append(
 ) -> rusqlite::Result<()> {
     let event = Event {
         kind,
-        severity: keys::severity(is_admin),
+        severity: severity(is_admin),
         actor,
         target: Some(username.into()),
         detail: Map::from_iter([("is_admin".to_owned(), Value::Bool(is_admin))]),

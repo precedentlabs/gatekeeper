@@ -3,6 +3,7 @@
 use std::hash::BuildHasher;
 
 use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
+use jiff::tz::TimeZone;
 use uuid::Uuid;
 
 use crate::document::{Block, Policy, Target};
@@ -11,7 +12,8 @@ use crate::document::{Block, Policy, Target};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{rule}")]
 pub struct GraphError {
-    /// `None` only for a link between two blocks that are both missing.
+    /// `None` if no block is at fault: for the time zone and for a link between two blocks that are
+    /// both missing.
     pub block: Option<Uuid>,
     pub rule: GraphRule,
 }
@@ -19,6 +21,11 @@ pub struct GraphError {
 /// The text is shown to the admin who saves the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GraphRule {
+    #[error("the time zone is unknown")]
+    Timezone,
+    /// [`validate`] does not know what exists; the server checks this.
+    #[error("a block names a user, group, provider or model that does not exist")]
+    MissingTarget,
     #[error("two blocks have the same id")]
     RepeatedBlock,
     #[error("a user or group can appear only once in a policy")]
@@ -42,6 +49,10 @@ pub fn validate<S: BuildHasher>(
     policy: &Policy,
     model_provider: &std::collections::HashMap<i64, i64, S>,
 ) -> Result<(), GraphError> {
+    // "Etc/Unknown" is a name for "could not be determined"; jiff takes it for UTC.
+    if !TimeZone::get(&policy.timezone).is_ok_and(|zone| !zone.is_unknown()) {
+        return broken(None, GraphRule::Timezone);
+    }
     let mut blocks = HashMap::with_capacity(policy.blocks.len());
     let mut subjects = HashSet::new();
     for block in &policy.blocks {
@@ -261,6 +272,20 @@ pub mod tests {
         ];
         for (case, targets, edges, expected) in cases {
             assert_eq!(check(&policy(targets, edges)), Err(expected), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_time_zone_is_known() {
+        for (timezone, expected) in [
+            ("Europe/Berlin", Ok(())),
+            ("Europe/Atlantis", Err((None, GraphRule::Timezone))),
+            ("Etc/Unknown", Err((None, GraphRule::Timezone))),
+            ("", Err((None, GraphRule::Timezone))),
+        ] {
+            let mut policy = policy(&[ALICE], &[]);
+            timezone.clone_into(&mut policy.timezone);
+            assert_eq!(check(&policy), expected, "{timezone}");
         }
     }
 

@@ -9,11 +9,11 @@ use russh::keys::PublicKey;
 use serde_json::{Value, json};
 
 use super::{
-    Change, keep_an_admin,
+    Change, keep_an_admin, name,
     users::{self, User},
 };
 use crate::{
-    audit::{Actor, Kind, Severity, is_unsafe_to_display},
+    audit::{Actor, Kind},
     error::ApiError,
 };
 
@@ -146,14 +146,9 @@ pub fn add(
 ) -> Result<i64, ApiError> {
     let user = users::get(transaction, user_id)?;
     let (id, name) = insert(transaction, now, user_id, key)?;
-    let change = Change {
-        severity: severity(key.is_admin),
-        object: "key",
-        target: &target(&user, name),
-        old: Value::Null,
-        new: audited(name, key.is_admin),
-    };
-    change.append(transaction, now, actor)?;
+    Change::created("key", &target(&user, name), audited(name, key.is_admin))
+        .warning_if(key.is_admin)
+        .append(transaction, now, actor)?;
     Ok(id)
 }
 
@@ -164,7 +159,7 @@ pub(super) fn insert<'a>(
     user_id: i64,
     key: &NewKey<'a>,
 ) -> Result<(i64, &'a str), ApiError> {
-    let name = valid_name(key.name)?;
+    let name = name::valid(key.name)?;
     if key.public_key.algorithm() != crypto::KEY_ALGORITHM {
         return Err(ApiError::UnsupportedKeyType);
     }
@@ -199,21 +194,17 @@ pub fn update(
     let old = get(transaction, id)?;
     let user = users::get(transaction, old.user_id)?;
     let is_admin = update.is_admin;
-    let name = valid_name(&update.name)?;
+    let name = name::valid(&update.name)?;
     keep_an_admin(transaction, || {
         transaction
             .prepare_cached("UPDATE user_key SET name = ?2, is_admin = ?3 WHERE id = ?1")?
             .execute(params![id, name, is_admin])
     })?;
-    let change = Change {
-        severity: severity(is_admin && !old.is_admin),
-        object: "key",
-        target: &target(&user, &old.name),
-        old: audited(&old.name, old.is_admin),
-        new: audited(name, is_admin),
-    };
-    change.append(transaction, now, actor)?;
-    Ok(())
+    let old_fields = audited(&old.name, old.is_admin);
+    let new = audited(name, is_admin);
+    Change::edited("key", &target(&user, &old.name), old_fields, new)
+        .warning_if(is_admin && !old.is_admin)
+        .append(transaction, now, actor)
 }
 
 /// Commit, then call `Conns::close_key`.
@@ -230,15 +221,8 @@ pub fn delete(
             .prepare_cached("DELETE FROM user_key WHERE id = ?1")?
             .execute([id])
     })?;
-    let change = Change {
-        severity: Severity::Info,
-        object: "key",
-        target: &target(&user, &old.name),
-        old: audited(&old.name, old.is_admin),
-        new: Value::Null,
-    };
-    change.append(transaction, now, actor)?;
-    Ok(())
+    let old_fields = audited(&old.name, old.is_admin);
+    Change::deleted("key", &target(&user, &old.name), old_fields).append(transaction, now, actor)
 }
 
 /// Names a key in the audit log. Users pick the names of their keys, so one alone says little.
@@ -249,26 +233,6 @@ fn target(user: &User, name: &str) -> String {
 /// The fields of a key that the audit log shows.
 fn audited(name: &str, is_admin: bool) -> Value {
     json!({ "name": name, "is_admin": is_admin })
-}
-
-/// Severity of giving out admin rights, or of doing something else.
-pub(super) const fn severity(gives_admin: bool) -> Severity {
-    if gives_admin {
-        Severity::Warning
-    } else {
-        Severity::Info
-    }
-}
-
-/// The name without surrounding white space.
-fn valid_name(name: &str) -> Result<&str, ApiError> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 100 || name.contains(is_unsafe_to_display) {
-        return Err(ApiError::InvalidRequest(
-            "A key name has 1 to 100 characters and no control or text direction characters.",
-        ));
-    }
-    Ok(name)
 }
 
 #[cfg(test)]

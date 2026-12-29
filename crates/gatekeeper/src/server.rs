@@ -4,15 +4,12 @@ use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use gk_proto::{crypto, private_file};
-use jiff::Timestamp;
 use russh::keys::{PrivateKey, ssh_key::LineEnding};
 use tokio::{net::TcpListener, task::spawn_blocking, time::interval};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    audit::Audit,
     config::Config,
-    conns::Conns,
     db::Db,
     join, router,
     seal::Cipher,
@@ -84,6 +81,7 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
 /// [`start`] for tests that cannot wait for the real time limits.
 pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Running> {
     let (state, host_key) = spawn_blocking(|| load(config)).await??;
+    state.reload().await.context("reading the policies")?;
     let listen = state.config.listen;
     let listener = TcpListener::bind(listen)
         .await
@@ -112,14 +110,9 @@ pub async fn start_with(config: Config, timing: Timing) -> anyhow::Result<Runnin
 fn load(config: Config) -> anyhow::Result<(Arc<AppState>, PrivateKey)> {
     let db = Arc::new(database(&config)?);
     let host_key = host_key(&config)?;
-    let state = AppState {
-        cipher: Cipher::load(&master_key_path(&config))?,
-        config,
-        audit: Audit::new(Arc::clone(&db)),
-        db,
-        conns: Arc::new(Conns::new(Timestamp::now())),
-        host_fingerprint: crypto::fingerprint(host_key.public_key()),
-    };
+    let cipher = Cipher::load(&master_key_path(&config))?;
+    let host_fingerprint = crypto::fingerprint(host_key.public_key());
+    let state = AppState::new(config, db, cipher, host_fingerprint)?;
     Ok((Arc::new(state), host_key))
 }
 

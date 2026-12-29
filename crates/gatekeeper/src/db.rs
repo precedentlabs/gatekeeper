@@ -272,24 +272,38 @@ mod tests {
         assert_eq!(groups(&db).await, ["c"]);
     }
 
+    /// The ids of two rows that `add` inserts, with all of them deleted in between.
+    fn ids_around_a_delete(
+        transaction: &Transaction<'_>,
+        add: &str,
+        clear: &str,
+    ) -> rusqlite::Result<(i64, i64)> {
+        transaction.execute(add, ["old"])?;
+        let old = transaction.last_insert_rowid();
+        transaction.execute(clear, [])?;
+        transaction.execute(add, ["new"])?;
+        Ok((old, transaction.last_insert_rowid()))
+    }
+
     #[tokio::test]
-    async fn foreign_keys_are_enforced_and_user_ids_are_never_reused() {
+    async fn foreign_keys_are_enforced_and_ids_are_never_reused() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = Db::open(&dir.path().join("db")).expect("opens");
         db.write(|transaction| transaction.execute("INSERT INTO grp_member VALUES (1, 1)", []))
             .await
             .expect_err("neither the group nor the user exists");
-        let ids = db
-            .write(|transaction| {
-                transaction.execute(ADD_USER, ["old"])?;
-                let old = transaction.last_insert_rowid();
-                transaction.execute("DELETE FROM user", [])?;
-                transaction.execute(ADD_USER, ["new"])?;
-                Ok::<_, rusqlite::Error>((old, transaction.last_insert_rowid()))
-            })
-            .await
-            .expect("valid statements");
-        assert_ne!(ids.0, ids.1);
+        for (add, clear) in [
+            (ADD_USER, "DELETE FROM user"),
+            (ADD_GROUP, "DELETE FROM grp"),
+            (
+                "INSERT INTO provider (name) VALUES (?1)",
+                "DELETE FROM provider",
+            ),
+        ] {
+            let ids = db.write(move |transaction| ids_around_a_delete(transaction, add, clear));
+            let (old, new) = ids.await.expect("valid statements");
+            assert_ne!(old, new, "{add}");
+        }
     }
 
     #[tokio::test]
