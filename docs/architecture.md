@@ -89,10 +89,10 @@ None. The pinned seams below take its place.
 | `join.rs` | Join router |
 | `attempts.rs` | Bounded attempt limit per key: join attempts, login bursts; `network`, the source all per-IP limits count by (IPv6: per /64) |
 | `server.rs` | `create`, `start`, `Running`: builds both routers, owns every task and the shutdown order |
-| `seal.rs` | `master.key`, API-key encryption |
-| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column}.rs` | SQL only, functions over `&Connection` |
+| `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
+| `store/{users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `catalog.rs` | In-memory models, endpoints, prices |
-| `discovery.rs` | 5-minute model polling |
+| `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
 | `export.rs` | Audit and request log as a JSON lines file, stored cursor, rotation |
 | `retention.rs` | Daily purge in batches |
 | `skill.rs`, `skill.md` | The skill file for AI agents and its template |
@@ -109,7 +109,7 @@ None. The pinned seams below take its place.
 | `proxy/uploads.rs` | Memory budget for request bodies, per user |
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
-| `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings}.rs` | Management routes and their JSON types |
+| `api.rs`, `api/{me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens}.rs` | Management routes and their JSON types |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
@@ -182,13 +182,15 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
     pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
-pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog }
+pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
+    pub tokens: HashMap<(i64, i64), Arc<UserToken>> }   // (user_id, provider_id), only providers with the switch on
+impl Snapshot { pub fn user_token(&self, user: i64, model: &Model) -> Result<Option<&Arc<UserToken>>, ApiError>; } // the one decider; section 8
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 
 pub fn routes() -> axum::Router<Arc<AppState>>;   // exposed by proxy, api and web; api takes the state for its admin layer
 ```
 
-The spec's `ArcSwap<Compiled>` becomes one swap holding policy and catalog. A model change then cannot be half visible. The `reload` lock keeps an older read from overwriting a newer one.
+The spec's `ArcSwap<Compiled>` becomes one swap holding policy, catalog and user tokens. A model or token change then cannot be half visible. The `reload` lock keeps an older read from overwriting a newer one.
 
 ```rust
 // gk-policy: document (serde; DB, API and engine)
@@ -237,11 +239,12 @@ impl Permit { pub fn qos(&self) -> Qos; }
 // gatekeeper: catalog, balance
 pub enum Api { Chat, Completions, Responses, Messages, Embeddings, Rerank }
 pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub base_url: Url,
-    pub credential: Option<(HeaderName, HeaderValue)>, pub apis: ApiSet,
+    pub credential: Credential, pub apis: ApiSet,
     pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug
+pub enum Credential { None, Shared(HeaderName, HeaderValue), PerUser(AuthStyle) }   // no Debug; section 8
 pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str>, pub prices: Prices }
 pub struct Model { pub id: i64, pub provider_id: i64, pub public_name: Box<str>, pub display_name: Box<str>,
-    pub description: Box<str>, pub provider: Box<str>, pub routes: Vec<Route> }
+    pub description: Box<str>, pub provider: Box<str>, pub per_user_token: bool, pub routes: Vec<Route> }
 impl Catalog { pub fn by_name(&self, n: &str) -> Option<&Arc<Model>>; pub fn models(&self) -> impl Iterator<Item = &Arc<Model>>; }
 
 pub struct Want<'a> { pub user: i64, pub model: &'a Model, pub api: Api,
@@ -266,9 +269,9 @@ pub struct Completion { /* what one `usage` row is written from */ }
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     HostNotAllowed, OriginNotAllowed, CsrfRequired,
-    ModelNotFound, Denied(Denial), UnsupportedApi, UnsupportedEndpoint, NoEndpoint,
+    ModelNotFound, Denied(Denial), UserTokenRequired { provider: Box<str> }, UnsupportedApi, UnsupportedEndpoint, NoEndpoint,
     InvalidRequest(&'static str), TooLarge, UnsupportedParameter(&'static str), PreviousResponseNotFound,
-    InvalidInvite, JoinRateLimited, AdminKeyRequired, NotFound, NameTaken,
+    InvalidInvite, JoinRateLimited, TooManyChanges, AdminKeyRequired, NotFound, NameTaken,
     InvalidPolicy(GraphError), PolicyChanged, LastAdminKey, UnsupportedKeyType,
     Internal(#[source] anyhow::Error),          // detail is logged, never rendered
 }
@@ -326,7 +329,7 @@ type AccessReview = { generated_at: number; users: { user_id: number; username: 
                     groups: string[]; last_login: number|null;
                     keys: { name: string; fingerprint: string; is_admin: boolean; created_at: number; last_used_at: number|null; stale: boolean }[];
                     models: { public_name: string; provider: string; via: 'user'|'group'; policy: string; block_id: string;
-                              rpm: number|null; concurrency: number|null; windows: string; qos: Qos }[] }[] }
+                              rpm: number|null; concurrency: number|null; windows: string; qos: Qos; token_missing: boolean }[] }[] }
 type UsageBucket = { ts: number; key: string|null; requests: number; tok_in: number; tok_cache_read: number;
                      tok_cache_write: number; tok_out: number; cost_nusd: number }
 type User = { id: number; username: string; display_name: string; enabled: boolean; created_at: number; group_ids: number[] }
@@ -336,7 +339,7 @@ type Group = { id: number; name: string; user_ids: number[] }
 type Endpoint = { id: number; provider_id: number; name: string; kind: Kind; base_url: string; has_api_key: boolean;
                   auth_style: 'bearer'|'x-api-key'|'none'; apis: Api[]; priority: number; weight: number; enabled: boolean;
                   health: 'healthy'|'unhealthy'; discovered: { upstream_name: string; last_seen: number }[] }
-type Provider = { id: number; name: string; endpoints: Endpoint[] }
+type Provider = { id: number; name: string; endpoints: Endpoint[] }     // section 8 adds the token fields
 type Model = { id: number; provider_id: number; public_name: string; display_name: string; description: string; published: boolean;
                endpoints: { endpoint_id: number; upstream_name: string; price_in: number|null; price_cache_read: number|null;
                             price_cache_write: number|null; price_out: number|null }[] }
@@ -353,11 +356,11 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | 2 | `guard.rs` | Host, Origin |
 | 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
 | 4 | `proxy/body.rs` | Parse the top level once into `IndexMap<String, Box<RawValue>>`; take `model`, `stream`, `stream_options` |
-| 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. No route speaks the API → 400 |
+| 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
 | 7 | `proxy/meter.rs` | Build `Meter`, which takes the `Permit`. From here every exit records |
 | 8 | `proxy/session_key.rs`, `balance.rs` | `pick` → `Pick`; its `Lease` moves into `Meter` |
-| 9 | `proxy/body.rs`, `headers.rs` | Render the body for this route's upstream name; filter headers; add the credential |
+| 9 | `proxy/body.rs`, `headers.rs` | Render the body for this route's upstream name; filter headers; add the credential (`to_upstream`: the endpoint's key, or the user's token for `PerUser`) |
 | 10 | `proxy/upstream.rs` | Send. Connect error or 502/503/504: wait 250 ms, retry once, `report(down)`, pick again with `tried`; at most 3 endpoints. The old lease drops on switch. 429/529 passes through if `was_pinned`, else tries another endpoint; the last such response is returned if none is left |
 | 11 | `proxy/upstream.rs` | Headers received: `report(up)`. No failover after this point |
 | 12 | `proxy/meter.rs` | `MeteredBody { upstream, meter }` forwards `Bytes` and feeds the parser. It frames events only when the usage event must be hidden |
@@ -597,7 +600,7 @@ impl Audit {                                                                    
 }
 ```
 
-`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as `<model> at <endpoint>`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as `<model> at <endpoint>`), a user token as `<username>/<provider>` (`token.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
 
 | Kind | `detail` |
 |---|---|
@@ -612,8 +615,9 @@ impl Audit {                                                                    
 | `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?` |
 | `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
 | `admin.denied` | `method`, `path` |
-| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"` |
-| `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy` |
+| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
+| `token.changed` | `object`: `token`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null`; written by `store::Change` with its `kind` |
+| `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy`, `no_token` |
 | `audit.purged` | `entries`, `from`, `to` (ms), `anchor` (id of the last removed entry) |
 | any refusal merged by flood control | only `reason` and `since` (ms); no target or connection id. `reason` is `too_many_sources` when sources beyond the bound share one count |
 
@@ -638,3 +642,95 @@ type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boo
 // UsageBucket gains: queued_ms: number (sum)
 // ApiErrorBody.error gains: model_id?: number; endpoint_id?: number
 ```
+
+---
+
+# 8. Amendment: per-user provider tokens
+
+Decision text: `docs/design.md` steps 2 (Per-user tokens, New host), 3 (headers, discovery, `/v1/models`, errors), 7, 8, 12 and 13. Where this section differs from sections 1-7, this section applies.
+
+```rust
+// gatekeeper/src/migration_2.sql: provider.per_user_token, provider.tokens_on_new_host, table user_token (AUTOINCREMENT)
+// gatekeeper/src/db.rs: MIGRATIONS = [schema.sql, migration_2.sql]; schema.sql stays the v0.1.0 schema
+
+// gatekeeper/src/seal.rs
+pub enum Owner { Endpoint(i64), UserToken { user_id: i64, provider_id: i64 } }
+// associated data: Endpoint = the 8 bytes of the id (as before); UserToken = b"user-token" ++ user_id.to_be_bytes() ++ provider_id.to_be_bytes()
+impl Cipher { pub fn seal(&self, owner: Owner, plain: &str) -> anyhow::Result<String>; pub fn open(&self, owner: Owner, sealed: &str) -> anyhow::Result<String>; }
+
+// gatekeeper/src/store/secret.rs: the one rule for API keys and tokens
+pub(super) fn valid(text: &str) -> Result<&str, ApiError>;   // trimmed, not empty, ≤ 8,192 bytes, valid header value
+
+// gatekeeper/src/store/providers.rs
+#[serde(rename_all = "snake_case")] pub enum OnNewHost { Delete, Keep }      // stored by name
+// Provider gains: per_user_token: bool, tokens_on_new_host: Option<OnNewHost>
+pub fn set_token_options(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, id: i64,
+                         required: bool, on_new_host: Option<OnNewHost>) -> Result<(), ApiError>;
+fn origin(url: &str) -> Option<url::Origin>;   // shared by the same-origin key rule and the new-host rule in `write_endpoint`
+
+// gatekeeper/src/store/user_tokens.rs
+pub struct StoredToken { pub provider_id: i64, pub provider: String, pub set_at: Option<i64> }
+pub fn list(c: &Connection, cipher: &Cipher, user_id: i64) -> Result<Vec<StoredToken>, ApiError>;
+pub fn set(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, cipher: &Cipher,
+           user_id: i64, provider_id: i64, token: &str) -> Result<(), ApiError>;   // DELETE + INSERT, never an upsert
+pub fn remove(t: &Transaction<'_>, now: Timestamp, actor: Actor<'_>, user_id: i64, provider_id: i64) -> Result<(), ApiError>;
+pub fn all(c: &Connection, cipher: &Cipher) -> rusqlite::Result<HashMap<(i64, i64), Arc<UserToken>>>;   // for Snapshot::read
+
+// gatekeeper/src/store.rs: Change gains `kind: Kind` (default AdminChanged); one appender for admin.changed and token.changed
+// gatekeeper/src/audit.rs: Kind::TokenChanged = "token.changed", not a refusal
+
+// gatekeeper/src/catalog.rs: owns the credential kinds; `credential(style, key)` moves here from proxy/headers.rs
+pub enum Credential { None, Shared(HeaderName, HeaderValue), PerUser(AuthStyle) }
+pub struct UserToken { pub id: i64, /* sensitive header values for bearer and x-api-key */ }   // no Debug
+impl UserToken { pub fn header(&self, style: AuthStyle) -> Option<(HeaderName, HeaderValue)>; }
+// Snapshot endpoints of a provider with the switch on carry PerUser(auth_style) and never open the shared key;
+// discovery and Test keep Shared for every provider.
+
+// gatekeeper/src/proxy/headers.rs: the only place that puts a credential on a request
+pub fn to_upstream(client: &HeaderMap, endpoint: &Endpoint, token: Option<&UserToken>) -> HeaderMap;
+// Shared → the endpoint's key; PerUser + token → the token; PerUser without token, None → no credential
+// proxy::find_model returns (model, token); upstream::Outgoing keeps the Arc<UserToken>, because relay drops the snapshot before sending.
+
+// gatekeeper/src/api.rs
+pub trait Right { fn check(t: &Transaction<'_>, id: &Identity) -> Result<(), ApiError>; }
+pub struct Admin; pub struct Own;          // Admin = today's still_admin; Own: key exists, user enabled, else NotFound
+pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin; only /me handlers say Commit<Own>
+// AppState gains: attempts for /me changes (Attempts<i64>, 20 per user and minute, a route_layer on non-GET /me), user_lists
+
+// gatekeeper/src/discovery.rs: request and list take the user token (Option<&UserToken>) and the timeout
+// (discovery: None, 30 s; lists and Check: the token, 5 s); list also reports whether the answer was complete.
+
+// gatekeeper/src/discovery/user_lists.rs
+pub struct UserLists { /* moka::future::Cache<(token_id, endpoint_id), Listing>, 5 min, weighed by name bytes, 64 MiB */ }
+pub enum Listing { Names(..), Unknown }
+pub enum Outcome { Accepted, Refused, Unknown }       // snake_case
+pub async fn check(state: &AppState, live: &Snapshot, user: i64, provider_id: i64) -> Outcome;   // ≤ 8 at once, 5 s each
+impl UserLists { pub async fn shown(&self, state: &AppState, live: &Snapshot, user: i64) -> Shown; }
+pub struct Shown { .. }
+impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill
+
+// gatekeeper/src/error.rs
+UserTokenRequired { provider: Box<str> }   // 403 user_token_required, Anthropic permission_error
+TooManyChanges                             // 429 too_many_changes, retry-after: 60
+```
+
+- `api/tokens.rs` serves `/me/tokens…` and `/admin/users/{id}/tokens…` over one set of functions; the user id comes from `Identity` under `/me` and from the path under `/admin`. `TokenInput` has no `Debug`.
+- Requests, `GET /v1/models/{id}`, the access review and `tokens_missing` use only the synchronous `Snapshot::user_token`; only `Shown` looks at per-token lists.
+- The new field `AppState.user_lists` adds the edge state → discovery beside the existing discovery → state, the same kind as state ↔ proxy.
+
+```ts
+// Provider gains:  per_user_token: boolean; tokens_on_new_host: 'delete' | 'keep' | null;
+//                  tokens_missing: { user_id: number; username: string }[]
+type ProviderInput = Pick<Provider, 'name' | 'per_user_token' | 'tokens_on_new_host'>    // all required
+type ProviderToken = { provider_id: number; provider: string; has_access: boolean; set_at: number | null }
+type TokenInput = { token: string }
+type TokenCheck = { outcome: 'accepted' | 'refused' | 'unknown' }
+// AccessReview model rows gain: token_missing: boolean
+```
+
+| Route | Answer |
+|---|---|
+| `GET /me/tokens`, `GET /admin/users/{id}/tokens` | `ProviderToken[]` by provider name; providers with the switch on; for `/me` only those with `has_access` or a stored token |
+| `PUT …/tokens/{provider_id}` with `TokenInput` | the `ProviderToken`; 404 for an unknown user or provider, a switch that is off, and for `/me` a provider without access |
+| `DELETE …/tokens/{provider_id}` | 204; 404 without a stored token |
+| `POST …/tokens/{provider_id}/check` | `TokenCheck`; 404 without a usable token |
