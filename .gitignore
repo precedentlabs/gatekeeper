@@ -1,6 +1,7 @@
 target/
 node_modules/
 dist/
+.nucleus/
 .precedent/
 ui/e2e/test-results/
 ui/desktop/src-tauri/gen/
