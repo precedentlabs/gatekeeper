@@ -10,7 +10,6 @@ use std::{
 use gk_proto::private_file;
 use russh::keys::ssh_key::Fingerprint;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{ClientError, keys::file_error};
 
@@ -37,11 +36,6 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Admin connections get their own port, so both kinds can run side by side.
-    pub const fn default_port(is_admin: bool) -> u16 {
-        if is_admin { 8081 } else { 8080 }
-    }
-
     /// How programs on this computer reach the tunnel that listens on `port`. The server answers
     /// to local names only, so a listener on all addresses is named by its loopback address.
     pub fn base_url(&self, port: u16) -> String {
@@ -108,6 +102,15 @@ impl Profiles {
 
     pub fn list(&self) -> &[Profile] {
         &self.file.profiles
+    }
+
+    /// The local port to suggest for a new connection: the first from 8080 on that no saved
+    /// connection has, for an admin connection from 8081, so both kinds can run side by side.
+    pub fn free_port(&self, is_admin: bool) -> u16 {
+        let first = if is_admin { 8081 } else { 8080 };
+        (first..=u16::MAX)
+            .find(|port| self.list().iter().all(|profile| profile.bind_port != *port))
+            .unwrap_or(first)
     }
 
     /// Adds `profile`, or replaces the one with its id.
@@ -183,19 +186,12 @@ impl File {
         .map_err(file_error(&path))
     }
 
-    /// Replaces the file in one step, so a crash leaves the old or the new one.
     fn write(&self, dir: &Path) -> Result<(), ClientError> {
         let path = dir.join(FILE_NAME);
-        let new = dir.join(format!("{FILE_NAME}.{}", Uuid::new_v4()));
-        let write = || {
-            let text = toml::to_string(self).map_err(io::Error::other)?;
-            private_file::create(&new, text.as_bytes())?;
-            fs::rename(&new, &path).inspect_err(|_| {
-                // The rename error is the one to report.
-                let _ = fs::remove_file(&new);
-            })
-        };
-        write().map_err(file_error(&path))
+        toml::to_string(self)
+            .map_err(io::Error::other)
+            .and_then(|text| private_file::replace(&path, text.as_bytes()))
+            .map_err(file_error(&path))
     }
 }
 

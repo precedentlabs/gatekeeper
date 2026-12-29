@@ -57,7 +57,7 @@ impl Args {
             name: &name,
             key_name: &computer.to_string_lossy(),
             bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: None,
+            bind_port: profiles.free_port(invite.is_admin),
         };
         let profile = Box::pin(join(&invite, new, Some(&passphrase))).await?;
         profiles.save(profile).context(

@@ -2,6 +2,7 @@
 //! desktop app both drive it.
 
 pub mod backoff;
+pub mod http;
 pub mod join;
 pub mod keys;
 pub mod profile;
@@ -33,12 +34,12 @@ pub enum ClientError {
     Timeout,
     #[error("connection failed: {0}")]
     Connection(#[from] Box<russh::Error>),
-    #[error("the join request failed: {0}")]
+    #[error("the request to the server failed: {0}")]
     Http(#[from] hyper::Error),
     /// The server's own error code and message, for example `invalid_invite`.
     #[error("{message}")]
-    InviteRefused { code: String, message: String },
-    #[error("the server gave an unexpected answer to the invite")]
+    Refused { code: String, message: String },
+    #[error("the server gave an unexpected answer")]
     UnexpectedReply,
 }
 

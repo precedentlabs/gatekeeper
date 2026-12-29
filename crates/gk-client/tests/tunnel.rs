@@ -713,7 +713,7 @@ fn new_profile(dir: &tempfile::TempDir) -> NewProfile<'_> {
         name: "Work",
         key_name: "laptop",
         bind_addr: Ipv4Addr::LOCALHOST.into(),
-        bind_port: None,
+        bind_port: 8080,
     }
 }
 
@@ -728,7 +728,7 @@ fn answer(status: &str, body: &str) -> String {
 async fn join_registers_a_key_that_then_connects() {
     let server = TestServer::start(Mode::Serve).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    for (is_admin, passphrase, port) in [(false, None, 8080), (true, Some("secret"), 8081)] {
+    for (is_admin, passphrase) in [(false, None), (true, Some("secret"))] {
         *server.answer.lock() = answer(
             "200 OK",
             &format!(r#"{{"username":"alice","is_admin":{is_admin}}}"#),
@@ -750,7 +750,7 @@ async fn join_registers_a_key_that_then_connects() {
         assert_eq!(profile.username, "alice");
         assert_eq!(profile.host_fingerprint, server.fingerprint);
         assert_eq!(profile.server_port, server.addr.port());
-        assert_eq!((profile.is_admin, profile.bind_port), (is_admin, port));
+        assert_eq!(profile.is_admin, is_admin);
 
         let mut profiles = Profiles::open(dir.path()).expect("readable");
         profiles.save(profile.clone()).expect("saved");
@@ -802,7 +802,7 @@ async fn a_failed_join_leaves_no_key() {
     );
     let refused = join(&invite(&server, false), new_profile(&dir), None).await;
     assert!(
-        matches!(&refused, Err(ClientError::InviteRefused { code, message })
+        matches!(&refused, Err(ClientError::Refused { code, message })
             if code == "invalid_invite" && message == "Ask for a new invite"),
         "{:?}",
         refused.err()

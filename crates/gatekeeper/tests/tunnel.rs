@@ -23,6 +23,7 @@ use gk_client::{
     ClientError,
     join::{NewProfile, join},
     keys::load_key,
+    profile::Profiles,
     session::Algorithms,
     tunnel::{Tunnel, TunnelState},
 };
@@ -454,7 +455,7 @@ async fn an_invite_registers_one_key_of_its_kind() {
             name: "Work",
             key_name: "laptop",
             bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: Some(0),
+            bind_port: 0,
         };
         Box::pin(join(invite, new, passphrase)).await
     };
@@ -470,7 +471,7 @@ async fn an_invite_registers_one_key_of_its_kind() {
     let everyday = join(&invite, None).await.expect("the code is unused");
     let admin = server.invite("bob", true).await;
     let admin = join(&admin, passphrase).await.expect("a new invite");
-    let Err(ClientError::InviteRefused { code, .. }) = join(&invite, None).await else {
+    let Err(ClientError::Refused { code, .. }) = join(&invite, None).await else {
         panic!("an invite works once")
     };
     assert_eq!(code, "invalid_invite");
@@ -1053,6 +1054,17 @@ async fn the_command_line_leads_from_init_to_a_request() {
             "{output}"
         );
     }
+
+    // Next to the two saved connections, a further one gets a port of its own. It is the fifth
+    // and last join that the server allows in a minute.
+    std::fs::create_dir(folder.join("third")).expect("created");
+    let saved = folder.join("client/client.toml");
+    std::fs::copy(saved, folder.join("third/client.toml")).expect("copied");
+    let code = invite(&["invite", "root"]).await;
+    let args = ["join", &code, "--dir", "third", "--profile", "third"];
+    run(&args, folder, "").await.expect("joins");
+    let third = Profiles::open(&folder.join("third")).expect("saved");
+    assert_eq!(third.list()[2].bind_port, 8082);
 
     Box::pin(check_connect(folder)).await;
 

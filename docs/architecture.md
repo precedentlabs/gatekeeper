@@ -44,9 +44,11 @@ None. The pinned seams below take its place.
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
+| `login.rs` | `<realm>/<name>`: `SERVICE`, `parse`, `format` |
 | `join.rs` | Body and answer of `POST /join` |
+| `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` |
 | `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log |
-| `private_file.rs` | Create a file with mode 0600 on Unix. Used by the server and the client |
+| `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
 | `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
 
 **`crates/gk-policy/src/`**
@@ -68,6 +70,7 @@ None. The pinned seams below take its place.
 | `profile.rs` | `client.toml` read/write |
 | `keys.rs` | Generate, encrypt, load |
 | `session.rs` | One authenticated russh connection |
+| `http.rs` | One HTTP request on an own channel of a `Session` and its decoded answer |
 | `tunnel.rs` | Listener, reconnect loop, status |
 | `backoff.rs` | Delay sequence |
 | `join.rs` | Join exchange |
@@ -146,7 +149,7 @@ pub fn code_hash(code: &[u8; 32]) -> [u8; 48];
 pub fn is_valid_address(host: &str, port: u16) -> bool;                 // invite.rs; also for `public_address`
 pub struct JoinRequest { pub code: [u8; 32], pub key_name: String }     // join.rs, body of POST /join; no Debug
 pub struct JoinReply { pub username: String, pub is_admin: bool }
-pub mod private_file { pub fn create(..); pub fn read(path: &Path) -> io::Result<..>; } // read refuses a file others can access (Unix)
+pub mod private_file { pub fn create(..); pub fn replace(path: &Path, contents: &[u8]) -> io::Result<()>; pub fn read(path: &Path) -> io::Result<..>; } // read refuses a file others can access (Unix)
 ```
 
 ```rust
@@ -308,7 +311,7 @@ impl Tunnel {
     pub async fn stop(self);
 }
 pub struct NewProfile<'a> { pub dir: &'a Path, pub name: &'a str, pub key_name: &'a str,
-    pub bind_addr: IpAddr, pub bind_port: Option<u16> }          // None: 8080, admin 8081
+    pub bind_addr: IpAddr, pub bind_port: u16 }
 /// Creates and registers the key; the caller saves the returned profile.
 pub async fn join(invite: &Invite, new: NewProfile<'_>, passphrase: Option<&str>) -> Result<Profile, ClientError>;
 // paths: gk_client::{profile::{Profile, Profiles, default_dir}, keys::load_key, tunnel::Tunnel, join::join}; Tunnel::start needs a Tokio runtime

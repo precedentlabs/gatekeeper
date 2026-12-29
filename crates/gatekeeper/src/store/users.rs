@@ -10,10 +10,6 @@ use serde_json::{Value, json};
 use super::{Change, keep_an_admin, name, name_is_free, policies};
 use crate::{audit::Actor, error::ApiError};
 
-/// The rule of [`username::is_valid`], for people.
-pub const USERNAME_RULE: &str = "A username has 1 to 32 characters: a-z, 0-9, dot, hyphen and \
-                                 underscore. The name join is reserved.";
-
 #[derive(Serialize)]
 pub struct User {
     pub id: i64,
@@ -81,7 +77,7 @@ pub fn create(
     display_name: &str,
 ) -> Result<i64, ApiError> {
     if !username::is_valid(username) {
-        return Err(ApiError::InvalidRequest(USERNAME_RULE));
+        return Err(ApiError::InvalidRequest(username::RULE));
     }
     let display_name = name::display(display_name)?;
     name_is_free(
@@ -204,7 +200,7 @@ mod tests {
         let invalid = write(&db, |t| create(t, NOW, ADMIN, "Bob", "")).await;
         assert!(matches!(
             invalid,
-            Err(ApiError::InvalidRequest(USERNAME_RULE))
+            Err(ApiError::InvalidRequest(username::RULE))
         ));
         let updated = write(&db, |t| update(t, NOW, ADMIN, 99, &change("", true))).await;
         assert!(matches!(updated, Err(ApiError::NotFound)));

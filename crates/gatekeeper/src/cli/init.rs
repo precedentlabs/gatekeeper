@@ -35,7 +35,7 @@ fn parse_username(name: &str) -> Result<String, &'static str> {
     if username::is_valid(name) {
         Ok(name.to_owned())
     } else {
-        Err(users::USERNAME_RULE)
+        Err(username::RULE)
     }
 }
 

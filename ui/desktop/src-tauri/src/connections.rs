@@ -224,14 +224,12 @@ impl Connections {
 
     pub async fn preview(&self, invite: &Secret) -> Result<InvitePreview, AppError> {
         let invite = Invite::decode(invite.as_str())?;
-        let profiles = self.profiles().await?;
-        let is_free = |port: &u16| profiles.iter().all(|profile| profile.bind_port != *port);
-        let default_port = Profile::default_port(invite.is_admin);
+        let dir = self.dir.clone();
+        let is_admin = invite.is_admin;
+        let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
             bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: (default_port..=u16::MAX)
-                .find(is_free)
-                .unwrap_or(default_port),
+            bind_port,
             server_host: invite.host,
             server_port: invite.port,
             username: invite.username,
@@ -252,7 +250,7 @@ impl Connections {
             name: valid_name(&new.name)?,
             key_name: &computer.to_string_lossy(),
             bind_addr: listen_address(&new.bind_addr, None, new.address_confirmed)?,
-            bind_port: Some(valid_port(new.bind_port)?),
+            bind_port: valid_port(new.bind_port)?,
         };
         // A damaged file has to show before the invite is used up.
         self.profiles().await?;
@@ -437,9 +435,7 @@ impl ProfileEdit {
         }
         let username = self.username.trim();
         if !username::is_valid(username) {
-            return Err(AppError::Invalid(
-                "A user name has up to 32 lower-case letters, digits, dots, dashes or underscores.",
-            ));
+            return Err(AppError::Invalid(username::RULE));
         }
         let saved = Some(old.bind_addr);
         Ok(Profile {
