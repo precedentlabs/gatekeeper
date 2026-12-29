@@ -422,9 +422,9 @@ mod tests {
         let (log, _logging) = Log::capture();
         let answer = test(&state, gpu).await.expect("a stored endpoint");
         assert_eq!(answer.status, None);
-        // The log tells an admin why.
+        // The log tells an admin why. The system refuses the connection, or at times drops it.
         let log = log.text();
-        assert!(log.contains("tcp connect error"), "{log}");
+        assert!(log.contains("client error (Connect)"), "{log}");
     }
 
     #[tokio::test]
