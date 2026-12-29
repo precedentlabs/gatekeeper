@@ -1,0 +1,41 @@
+[
+  {
+    "id": "0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0001:user:1:budget",
+    "source": "policy",
+    "name": "engineering",
+    "kind": "budget",
+    "shared": false,
+    "limit": 50000000,
+    "used": 41200000,
+    "month": "2026-12",
+    "resets_at": 1798758000000,
+    "warn_percent": 80,
+    "state": "warning"
+  },
+  {
+    "id": "assignment:1:budget",
+    "source": "assignment",
+    "name": "openai",
+    "kind": "budget",
+    "shared": true,
+    "limit": 2000000000,
+    "used": 103141620,
+    "month": "2026-12",
+    "resets_at": 1798761600000,
+    "warn_percent": 80,
+    "state": "ok"
+  },
+  {
+    "id": "assignment:1:tokens_out",
+    "source": "assignment",
+    "name": "openai",
+    "kind": "tokens_out",
+    "shared": true,
+    "limit": 5000000,
+    "used": 5000412,
+    "month": "2026-12",
+    "resets_at": 1798761600000,
+    "warn_percent": 80,
+    "state": "used_up"
+  }
+]

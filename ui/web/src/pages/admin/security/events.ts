@@ -23,6 +23,7 @@ export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
     warning: "Admin keys, API keys and settings changed",
   },
   "token.changed": { label: "User tokens changed", warning: "Tokens of other users changed" },
+  "admin.opened": { label: "Admin pages opened by service admins" },
   "invite.refused": { label: "Refused invites" },
   "invite.used": { label: "Invites used", warning: "Admin invites used" },
   "invite.created": { label: "Invites created", warning: "Admin invites created" },
@@ -30,6 +31,8 @@ export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
   "tunnel.refused": { label: "Refused tunnel targets" },
   "guard.blocked": { label: "Blocked web requests" },
   "access.refused": { label: "Refused model requests" },
+  "limit.used_up": { label: "Monthly limits used up" },
+  "limit.warning": { label: "Monthly limits at their warning level" },
   "login.preauth_dropped": { label: "Dropped before sign-in" },
   "connection.closed": { label: "Closed connections" },
   "audit.purged": { label: "Audit log purges" },
@@ -71,6 +74,11 @@ const REFUSED: Words<"login.refused", "reason"> = {
   wrong_user: "the key belongs to another user",
   user_disabled: "the user is disabled",
   too_many_connections: "the key has too many open connections",
+  unknown_tenant: "the organization does not exist",
+  tenant_suspended: "the organization is suspended",
+  tenant_ended: "the organization's end date has passed",
+  access_ended: "the user's access has ended",
+  tenant_connections: "the organization has too many open connections",
 };
 
 const DROPPED: Words<"login.preauth_dropped", "reason"> = {
@@ -85,6 +93,9 @@ const CLOSED: Words<"connection.closed", "reason"> = {
   disabled: "the user was disabled",
   key_removed: "the key was removed or changed",
   shutdown: "the server shut down",
+  tenant_suspended: "the organization was suspended",
+  tenant_ended: "the organization's end date passed",
+  access_ended: "the user's access ended",
 };
 
 const INVITE: Words<"invite.refused", "reason"> = {
@@ -93,6 +104,13 @@ const INVITE: Words<"invite.refused", "reason"> = {
   expired: "expired",
   user_disabled: REFUSED.user_disabled,
   rate_limited: "too many attempts",
+  unknown_tenant: REFUSED.unknown_tenant,
+  tenant_suspended: REFUSED.tenant_suspended,
+  tenant_ended: REFUSED.tenant_ended,
+  full: "all seats are used",
+  closed: "the code was closed",
+  name_taken: "the username is taken",
+  quota: "the organization has as many users as it may have",
 };
 
 const ACCESS: Words<"access.refused", "reason"> = {
@@ -103,6 +121,7 @@ const ACCESS: Words<"access.refused", "reason"> = {
   streams: "too many requests running",
   endpoint_busy: "all endpoints busy",
   no_token: "the user's own token is missing",
+  monthly_limit: "a monthly limit is used up",
 };
 
 const GUARD: Words<"guard.blocked", "reason"> = {
@@ -126,6 +145,17 @@ const MERGED: Partial<
   "guard.blocked": ["blocked web request", "blocked web requests", GUARD],
   "admin.denied": ["refused admin request", "refused admin requests"],
   "access.refused": ["refused model request", "refused model requests", ACCESS],
+};
+
+const LIMIT: Words<"limit.warning", "limit"> = {
+  budget: "budget",
+  tokens_in: "input token limit",
+  tokens_out: "output token limit",
+};
+
+const SOURCE: Words<"limit.warning", "source"> = {
+  policy: "policy block",
+  assignment: "provider",
 };
 
 const clock = new Intl.DateTimeFormat("en-US", {
@@ -382,6 +412,21 @@ export function sentence(event: AuditEvent): string {
       return changed(event, who ?? "The server host");
     case "access.refused":
       return `Refused ${who}${from} the model ${quote(target)}: ${word(ACCESS, detail.reason)}`;
+    case "admin.opened":
+      return `${who} opened the admin pages${from}`;
+    case "limit.warning":
+    case "limit.used_up": {
+      const isBudget = detail.limit === "budget";
+      const format = isBudget ? (n: number) => `$${formatMicroUsd(n)}` : formatCount;
+      const used = number(detail.used, format);
+      const amount = number(detail.amount, format);
+      const state = kind === "limit.used_up" ? "is used up" : "has reached its warning level";
+      const isShared = detail.shared !== false;
+      const all = detail.source === "assignment" ? "The organization's" : "The group's";
+      const owner = isShared ? all : `${who}'s`;
+      const cause = isShared && who !== null ? ` after a request${by}` : "";
+      return `${owner} monthly ${word(LIMIT, detail.limit)} of the ${word(SOURCE, detail.source)} ${quote(target)} ${state}${cause}: ${used} of ${amount}${isBudget ? "" : " tokens"} used in ${show(detail.month)}`;
+    }
     case "audit.purged":
       return `Retention removed ${number(detail.entries, formatCount)} audit entries, up to #${number(detail.anchor, String)}, dated ${number(detail.from, formatDate)} to ${number(detail.to, formatDate)}`;
   }

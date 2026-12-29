@@ -66,6 +66,17 @@ pub enum ApiError {
     PolicyChanged,
     #[error("The last admin key cannot be removed.")]
     LastAdminKey,
+    #[error("This needs a service admin.")]
+    ServiceAdminRequired,
+    /// Names the quota: `users` or `own providers`.
+    #[error("The organization's quota of {0} is reached.")]
+    QuotaReached(&'static str),
+    #[error("Suspend the organization before you delete it.")]
+    TenantActive,
+    #[error("The last organization cannot be deleted.")]
+    LastTenant,
+    #[error("A global model can be published only with all four prices.")]
+    PricesMissing,
     #[error("Only ssh-mldsa87-p384 keys are supported.")]
     UnsupportedKeyType,
     #[error("The prices of model {model_id} at endpoint {endpoint_id} are not valid.")]
@@ -190,6 +201,11 @@ impl ApiError {
             Self::InvalidPolicy(_) => (StatusCode::BAD_REQUEST, "invalid_policy"),
             Self::PolicyChanged => (StatusCode::CONFLICT, "policy_changed"),
             Self::LastAdminKey => (StatusCode::CONFLICT, "last_admin_key"),
+            Self::ServiceAdminRequired => (StatusCode::FORBIDDEN, "service_admin_required"),
+            Self::QuotaReached(_) => (StatusCode::CONFLICT, "quota_reached"),
+            Self::TenantActive => (StatusCode::CONFLICT, "tenant_active"),
+            Self::LastTenant => (StatusCode::CONFLICT, "last_tenant"),
+            Self::PricesMissing => (StatusCode::CONFLICT, "prices_missing"),
             Self::UnsupportedKeyType => (StatusCode::BAD_REQUEST, "unsupported_key_type"),
             Self::InvalidPrice { .. } => (StatusCode::BAD_REQUEST, "invalid_price"),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
@@ -480,6 +496,26 @@ mod tests {
                 BAD_PRICE,
                 "400 invalid_price invalid_request_error invalid_request_error -",
             ),
+            (
+                E::ServiceAdminRequired,
+                "403 service_admin_required invalid_request_error permission_error -",
+            ),
+            (
+                E::QuotaReached("users"),
+                "409 quota_reached invalid_request_error invalid_request_error -",
+            ),
+            (
+                E::TenantActive,
+                "409 tenant_active invalid_request_error invalid_request_error -",
+            ),
+            (
+                E::LastTenant,
+                "409 last_tenant invalid_request_error invalid_request_error -",
+            ),
+            (
+                E::PricesMissing,
+                "409 prices_missing invalid_request_error invalid_request_error -",
+            ),
             (internal, "500 internal_error server_error api_error -"),
         ] {
             assert_eq!(summary(&error).await, expected);
@@ -509,6 +545,16 @@ mod tests {
                 &BAD_PRICE,
                 Dialect::OpenAi,
                 r#"{"error":{"message":"The prices of model 3 at endpoint 4 are not valid.","type":"invalid_request_error","param":null,"code":"invalid_price","model_id":3,"endpoint_id":4}}"#,
+            ),
+            (
+                &ApiError::ServiceAdminRequired,
+                Dialect::Anthropic,
+                r#"{"type":"error","error":{"type":"permission_error","message":"This needs a service admin."}}"#,
+            ),
+            (
+                &ApiError::QuotaReached("own providers"),
+                Dialect::OpenAi,
+                r#"{"error":{"message":"The organization's quota of own providers is reached.","type":"invalid_request_error","param":null,"code":"quota_reached"}}"#,
             ),
         ] {
             assert_eq!(answer(error, dialect).await.2, expected);

@@ -56,7 +56,35 @@ const SUPPORT = { ...INHERIT_ALL, kind: "group", name: "Support" };
 const bob = { username: "bob", ip: "10.0.0.2" };
 const alice = { username: "alice" };
 
-test("every kind of the fixtures reads as a sentence", () => {
+/** One event of each kind that the audit fixtures do not have. */
+const NOT_IN_FIXTURES = [
+  event("admin.opened", { username: "service/ann", ip: "10.0.0.9" }),
+  event("limit.warning", {
+    username: "bob",
+    target: "Engineering",
+    detail: {
+      limit: "tokens_in",
+      source: "policy",
+      shared: true,
+      amount: 2_000_000,
+      used: 1_600_000,
+      month: "2026-12",
+    },
+  }),
+  event("limit.used_up", {
+    target: "openai",
+    detail: {
+      limit: "budget",
+      source: "assignment",
+      shared: true,
+      amount: 2_000_000_000,
+      used: 2_000_412_500,
+      month: "2026-12",
+    },
+  }),
+];
+
+test("every kind reads as a sentence", () => {
   const expected: Record<AuditKind, string> = {
     "login.accepted": "alice signed in with an admin key from 10.20.0.14",
     "connection.closed":
@@ -77,11 +105,47 @@ test("every kind of the fixtures reads as a sentence", () => {
     "invite.refused": "Refused the invite for “bob” from 192.0.2.8: already used",
     "audit.purged":
       "Retention removed 412 audit entries, up to #618, dated Dec 28, 2025 to Dec 29, 2025",
+    "admin.opened": "service/ann opened the admin pages from 10.0.0.9",
+    "limit.warning":
+      "The group's monthly input token limit of the policy block “Engineering” has reached its warning level after a request by bob: 1,600,000 of 2,000,000 tokens used in 2026-12",
+    "limit.used_up":
+      "The organization's monthly budget of the provider “openai” is used up: $2000.4125 of $2000 used in 2026-12",
   };
+  const events = [...golden.audit_page.events, ...NOT_IN_FIXTURES];
   for (const kind of Object.keys(KINDS)) {
-    const single = golden.audit_page.events.find((e) => e.kind === kind && e.count === 1);
+    const single = events.find((e) => e.kind === kind && e.count === 1);
     expect(single && sentence(single), kind).toBe(expected[kind as AuditKind]);
   }
+});
+
+/** The sentence up to the reason, for the kinds that have reasons of tenants. */
+const BEFORE_REASON = {
+  "login.refused": "Refused a sign-in as “x” from 10.0.0.2",
+  "connection.closed": "bob disconnected from 10.0.0.2 after ? (? received, ? sent)",
+  "invite.refused": "Refused the invite for “x” from 10.0.0.2",
+  "access.refused": "Refused bob from 10.0.0.2 the model “x”",
+};
+
+test.each<[keyof typeof BEFORE_REASON, string, string]>([
+  ["login.refused", "unknown_tenant", "the organization does not exist"],
+  ["login.refused", "tenant_suspended", "the organization is suspended"],
+  ["login.refused", "tenant_ended", "the organization's end date has passed"],
+  ["login.refused", "access_ended", "the user's access has ended"],
+  ["login.refused", "tenant_connections", "the organization has too many open connections"],
+  ["connection.closed", "tenant_suspended", "the organization was suspended"],
+  ["connection.closed", "tenant_ended", "the organization's end date passed"],
+  ["connection.closed", "access_ended", "the user's access ended"],
+  ["invite.refused", "unknown_tenant", "the organization does not exist"],
+  ["invite.refused", "tenant_suspended", "the organization is suspended"],
+  ["invite.refused", "tenant_ended", "the organization's end date has passed"],
+  ["invite.refused", "full", "all seats are used"],
+  ["invite.refused", "closed", "the code was closed"],
+  ["invite.refused", "name_taken", "the username is taken"],
+  ["invite.refused", "quota", "the organization has as many users as it may have"],
+  ["access.refused", "monthly_limit", "a monthly limit is used up"],
+])("%s for the reason %s", (kind, reason, words) => {
+  const input = event(kind, { ...bob, target: "x", detail: { reason } });
+  expect(sentence(input)).toBe(`${BEFORE_REASON[kind]}: ${words}`);
 });
 
 const since = new Date(2026, 11, 28, 14, 2).getTime();
@@ -464,6 +528,22 @@ test.each([
     "a request without the user's token",
     event("access.refused", { ...bob, target: "m", detail: { reason: "no_token" } }),
     "Refused bob from 10.0.0.2 the model “m”: the user's own token is missing",
+  ],
+  [
+    "a limit that only the actor has used up",
+    event("limit.used_up", {
+      ...bob,
+      target: "engineering",
+      detail: {
+        limit: "budget",
+        source: "policy",
+        shared: false,
+        amount: 50_000_000,
+        used: 50_000_000,
+        month: "2026-12",
+      },
+    }),
+    "bob's monthly budget of the policy block “engineering” is used up: $50 of $50 used in 2026-12",
   ],
   [
     "absent numbers",

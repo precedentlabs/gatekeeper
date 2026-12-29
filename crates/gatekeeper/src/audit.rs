@@ -43,6 +43,9 @@ pub enum Kind {
     TokenChanged,
     AccessRefused,
     AuditPurged,
+    AdminOpened,
+    LimitWarning,
+    LimitUsedUp,
 }
 
 impl Kind {
@@ -63,6 +66,9 @@ impl Kind {
             Self::TokenChanged => "token.changed",
             Self::AccessRefused => "access.refused",
             Self::AuditPurged => "audit.purged",
+            Self::AdminOpened => "admin.opened",
+            Self::LimitWarning => "limit.warning",
+            Self::LimitUsedUp => "limit.used_up",
         }
     }
 
@@ -605,6 +611,9 @@ mod tests {
             (Kind::TokenChanged, 3),
             (Kind::AccessRefused, 1),
             (Kind::AuditPurged, 3),
+            (Kind::AdminOpened, 3),
+            (Kind::LimitWarning, 3),
+            (Kind::LimitUsedUp, 3),
         ] {
             let event = refusal(kind, [192, 0, 2, 1].into());
             let records = written(|audit| (0..3).for_each(|_| audit.note_at(NOW, &event)));
