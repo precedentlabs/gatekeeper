@@ -553,10 +553,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = testing::open(&dir);
         let (ends, held): (Vec<_>, Vec<_>) = (0..16).map(|_| mpsc::channel::<()>()).unzip();
+        let (started, is_started) = mpsc::channel();
         let mut reads = Vec::new();
         for held in held {
+            let started = started.clone();
             // Until its end is dropped.
-            let read = move |_: &Connection| Ok::<_, rusqlite::Error>(held.recv().is_err());
+            let hold = move || started.send(()).is_ok() && held.recv().is_err();
+            let read = move |_: &Connection| Ok::<_, rusqlite::Error>(hold());
             reads.push(Box::pin(db.read(read)));
         }
         for read in &mut reads {
@@ -565,6 +568,11 @@ mod tests {
         let mut next = pin!(groups(&db));
         assert!(next.as_mut().now_or_never().is_none());
         assert_eq!(db.reads.available_permits(), 0);
+        // One that starts after another has ended would use its connection.
+        for _ in 0..16 {
+            let is_started = is_started.recv_timeout(Duration::from_secs(10));
+            is_started.expect("sixteen run at once");
+        }
         drop(ends);
         next.await;
         for read in reads {
