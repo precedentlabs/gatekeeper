@@ -6,7 +6,7 @@ use std::{borrow::Cow, time::Duration};
 use moka::sync::Cache;
 use serde::Deserialize;
 
-use super::body::Body;
+use super::body::{Body, Field};
 use crate::{
     catalog::{Model, Route},
     error::ApiError,
@@ -76,17 +76,17 @@ impl Responses {
 /// The response that a request continues. Refuses other ways to use what is stored upstream.
 pub(super) fn previous_id<'a>(body: &Body<'a>) -> Result<Option<Cow<'a, str>>, ApiError> {
     let given = |field| {
-        let value = body.get(field)?.get();
+        let value = body.get(field)?;
         (value != "null").then_some(value)
     };
     // Whatever is not plainly off, because a server may read `"true"` or 1 as on.
-    if given("background").is_some_and(|value| value != "false") {
+    if given(Field::Background).is_some_and(|value| value != "false") {
         return Err(ApiError::UnsupportedParameter("background"));
     }
-    if given("conversation").is_some() {
+    if given(Field::Conversation).is_some() {
         return Err(ApiError::UnsupportedParameter("conversation"));
     }
-    given("previous_response_id")
+    given(Field::PreviousResponseId)
         .map(|id| serde_json::from_str(id).map_err(|_| ApiError::PreviousResponseNotFound))
         .transpose()
 }
@@ -153,9 +153,8 @@ mod tests {
                 Err("unsupported_parameter"),
             ),
         ] {
-            let json = format!(r#"{{"model":"m",{fields}}}"#);
-            let body =
-                Body::parse(json.as_bytes(), Api::Responses).unwrap_or_else(|e| panic!("{e}"));
+            let json = bytes::Bytes::from(format!(r#"{{"model":"m",{fields}}}"#));
+            let body = Body::parse(&json, Api::Responses).unwrap_or_else(|e| panic!("{e}"));
             let previous = previous_id(&body);
             let previous = previous.as_ref().map(Option::as_deref);
             assert_eq!(

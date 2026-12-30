@@ -14,7 +14,7 @@ use serde::{
 };
 use serde_json::value::RawValue;
 
-use super::body::Body;
+use super::body::{Body, Field};
 use crate::catalog::Api;
 
 /// Sent by Claude Code, Codex and `OpenCode`; the first one present wins.
@@ -43,7 +43,7 @@ impl SessionKey {
             .map(HeaderValue::as_bytes)
             .find(|name| !name.is_empty())
             .or_else(|| {
-                let key = body.get("prompt_cache_key")?.get();
+                let key = body.get(Field::PromptCacheKey)?;
                 (key.starts_with('"') && key != r#""""#).then_some(key.as_bytes())
             })
             .map(Self::named)
@@ -62,16 +62,18 @@ impl SessionKey {
     /// other, and without decoding, so a lone surrogate does no harm.
     fn of_opening(body: &Body<'_>) -> Option<Self> {
         let mut hash = Context::new(&SHA256);
-        for field in ["system", "instructions"] {
+        for field in [Field::System, Field::Instructions] {
             if let Some(content) = body.get(field) {
                 hash_texts(&mut hash, content);
             }
         }
-        let messages = body.get("messages").or_else(|| body.get("input"))?;
+        let messages = body
+            .get(Field::Messages)
+            .or_else(|| body.get(Field::Input))?;
         // Got to a user message with text. Without text, unrelated conversations would look the
         // same.
         let mut found = false;
-        let mut message = |role: &str, content: Option<&RawValue>| {
+        let mut message = |role: &str, content: Option<&str>| {
             hash.update(role.as_bytes());
             let has_text = content.is_some_and(|content| hash_texts(&mut hash, content));
             found = role == USER && has_text;
@@ -81,13 +83,14 @@ impl SessionKey {
                 Continue(())
             }
         };
-        if messages.get().starts_with('"') {
+        if messages.starts_with('"') {
             _ = message(USER, Some(messages));
         } else {
             // Items of the Responses API that are not messages have no role.
             for_each(messages, |next: Message<'_>| {
+                let content = next.content.map(RawValue::get);
                 next.role
-                    .map_or(Continue(()), |role| message(role.get(), next.content))
+                    .map_or(Continue(()), |role| message(role.get(), content))
             });
         }
         found.then(|| Self::finish(hash))
@@ -111,7 +114,7 @@ struct Message<'a> {
 }
 
 /// Hashes a text or the texts of a list of parts. Returns whether there was any.
-fn hash_texts(hash: &mut Context, content: &RawValue) -> bool {
+fn hash_texts(hash: &mut Context, content: &str) -> bool {
     #[derive(Deserialize)]
     struct Part<'a> {
         #[serde(borrow)]
@@ -119,15 +122,15 @@ fn hash_texts(hash: &mut Context, content: &RawValue) -> bool {
     }
 
     let mut any = false;
-    let mut add = |text: &RawValue| {
-        if text.get().starts_with('"') {
-            hash.update(text.get().as_bytes());
+    let mut add = |text: &str| {
+        if text.starts_with('"') {
+            hash.update(text.as_bytes());
             any = true;
         }
     };
-    if content.get().starts_with('[') {
+    if content.starts_with('[') {
         for_each(content, |part: Part<'_>| {
-            part.text.into_iter().for_each(&mut add);
+            part.text.map(RawValue::get).into_iter().for_each(&mut add);
             Continue(())
         });
     } else {
@@ -138,7 +141,7 @@ fn hash_texts(hash: &mut Context, content: &RawValue) -> bool {
 
 /// Calls `item` for the items of a JSON list one at a time, so that none is kept, until it breaks or
 /// an item is not a `T`.
-fn for_each<'a, T: Deserialize<'a>>(list: &'a RawValue, item: impl FnMut(T) -> ControlFlow<()>) {
+fn for_each<'a, T: Deserialize<'a>>(list: &'a str, item: impl FnMut(T) -> ControlFlow<()>) {
     struct Items<T, F>(F, PhantomData<T>);
 
     impl<'de, T: Deserialize<'de>, F: FnMut(T) -> ControlFlow<()>> Visitor<'de> for Items<T, F> {
@@ -157,7 +160,7 @@ fn for_each<'a, T: Deserialize<'a>>(list: &'a RawValue, item: impl FnMut(T) -> C
     }
 
     // An error tells only that the list was not read to its end.
-    _ = serde_json::Deserializer::from_str(list.get()).deserialize_seq(Items(item, PhantomData));
+    _ = serde_json::Deserializer::from_str(list).deserialize_seq(Items(item, PhantomData));
 }
 
 #[cfg(test)]
@@ -178,9 +181,8 @@ mod tests {
     }
 
     fn find(api: Api, headers: &HeaderMap, fields: &str) -> Option<[u8; 32]> {
-        let json = format!(r#"{{"model":"m",{fields}}}"#);
-        let body =
-            Body::parse(json.as_bytes(), api).unwrap_or_else(|error| panic!("{json}: {error}"));
+        let json = bytes::Bytes::from(format!(r#"{{"model":"m",{fields}}}"#));
+        let body = Body::parse(&json, api).unwrap_or_else(|error| panic!("{json:?}: {error}"));
         SessionKey::find(api, headers, &body).map(|key| key.0)
     }
 

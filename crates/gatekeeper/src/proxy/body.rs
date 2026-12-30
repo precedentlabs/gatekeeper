@@ -1,8 +1,10 @@
-//! The request body, of which only the top level is parsed. What lies below is read, where a decision
-//! needs it, without building it.
+//! The request body, validated in one iterative RFC 8259 pass without building nested values.
 //!
-//! What goes upstream is written from that same map. A second `model` key therefore cannot pass the
-//! access check with another value than the one sent, and nested values keep their exact bytes. A key
+//! Duplicate-free bodies with plain decided keys are forwarded directly (returning the received
+//! bytes unchanged when neither `model` nor `stream_options.include_usage` changes, or splicing
+//! only those edits). Bodies with duplicate keys or escaped decided keys fall back to
+//! deduplicated `IndexMap` re-serialisation, so a second `model` key can never pass the access
+//! check with another value than the one sent. Nested values keep their exact bytes, and a key
 //! that the server behind the endpoint could read as another one is refused.
 //!
 //! A `model` further down is refused too, but not searched for in schemas, arguments and metadata:
@@ -11,6 +13,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
+use foldhash::{HashSet, HashSetExt as _};
 use indexmap::IndexMap;
 use serde::{Deserialize as _, Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::value::RawValue;
@@ -22,6 +25,7 @@ use crate::{catalog::Api, error::ApiError};
 const MAX_DEPTH: u32 = 128;
 /// Far more than any API has. Each field costs memory many times its few bytes.
 const MAX_FIELDS: u32 = 1000;
+const INLINE_KEYS: usize = 16;
 
 const MODEL: &str = "model";
 const STREAM: &str = "stream";
@@ -74,57 +78,144 @@ const REFUSED: [&str; 8] = [
     "request_id",
 ];
 
+const APPEND_OPTIONS: &[u8] = br#","stream_options":{"include_usage":true}"#;
+const REPLACE_OPTIONS: &[u8] = br#"{"include_usage":true}"#;
+const INSERT_INCLUDE: &[u8] = br#","include_usage":true"#;
+
+const NOT_AN_OBJECT: ApiError =
+    ApiError::InvalidRequest("The request body is not a valid JSON object.");
+const BAD_NAME: ApiError = ApiError::InvalidRequest(
+    "A field name is not ASCII or differs from a known field only in case.",
+);
+const TOO_MANY_FIELDS: ApiError = ApiError::InvalidRequest("The request body has too many fields.");
+const TOO_DEEP: ApiError = ApiError::InvalidRequest("The request body is nested too deeply.");
+const INVALID_MODEL: ApiError =
+    ApiError::InvalidRequest("The field model is missing or not a string.");
+const INVALID_STREAM: ApiError =
+    ApiError::InvalidRequest("The field stream must be true or false.");
+const INVALID_OPTIONS: ApiError =
+    ApiError::InvalidRequest("The field stream_options is not valid.");
+
 type Fields<'a> = IndexMap<String, &'a RawValue>;
+
+/// Top-level fields callers inspect after [`Body::parse`].
+#[derive(Clone, Copy)]
+pub enum Field {
+    PromptCacheKey,
+    System,
+    Instructions,
+    Messages,
+    Input,
+    Background,
+    Conversation,
+    PreviousResponseId,
+}
+
+impl Field {
+    const ALL: [Self; 8] = [
+        Self::PromptCacheKey,
+        Self::System,
+        Self::Instructions,
+        Self::Messages,
+        Self::Input,
+        Self::Background,
+        Self::Conversation,
+        Self::PreviousResponseId,
+    ];
+    const COUNT: usize = Self::ALL.len();
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn is_decided(self) -> bool {
+        matches!(
+            self,
+            Self::Background | Self::Conversation | Self::PreviousResponseId
+        )
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::PromptCacheKey => "prompt_cache_key",
+            Self::System => "system",
+            Self::Instructions => "instructions",
+            Self::Messages => "messages",
+            Self::Input => "input",
+            Self::Background => "background",
+            Self::Conversation => "conversation",
+            Self::PreviousResponseId => "previous_response_id",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.name() == name)
+    }
+}
 
 /// A request body that borrows its values from the received bytes.
 pub struct Body<'a> {
-    fields: Fields<'a>,
-    model: String,
+    repr: Repr<'a>,
+    model: Cow<'a, str>,
     stream: bool,
-    /// Replaces the client's `stream_options`, which do not ask for usage.
-    stream_options: Option<Fields<'a>>,
+    hides_usage: bool,
+}
+
+enum Repr<'a> {
+    Raw {
+        raw: &'a Bytes,
+        fields: [Option<&'a str>; Field::COUNT],
+        model_span: (usize, usize),
+        stream_patch: Option<Edit>,
+    },
+    Deduplicated {
+        fields: Fields<'a>,
+        /// Replaces the client's `stream_options`, which do not ask for usage or need deduping.
+        stream_options: Option<Fields<'a>>,
+    },
 }
 
 impl<'a> Body<'a> {
-    pub fn parse(body: &'a [u8], api: Api) -> Result<Self, ApiError> {
-        const NOT_AN_OBJECT: ApiError =
-            ApiError::InvalidRequest("The request body is not a valid JSON object.");
+    pub fn parse(body: &'a Bytes, api: Api) -> Result<Self, ApiError> {
         let json = std::str::from_utf8(body).map_err(|_| NOT_AN_OBJECT)?;
-        scan(json)?;
-        let mut fields: Fields<'a> = serde_json::from_str(json).map_err(|_| NOT_AN_OBJECT)?;
-        check_names(&fields, &DECIDED)?;
-        let refused = |name: &String| {
-            REFUSED
-                .into_iter()
-                .find(|refused| name.eq_ignore_ascii_case(refused))
-        };
-        if let Some(field) = fields.keys().find_map(refused) {
+        let mut parser = Parser::new(json);
+        parser.run()?;
+        if parser.first_bad_name {
+            return Err(BAD_NAME);
+        }
+        if let Some(field) = parser.first_refused {
             return Err(ApiError::UnsupportedParameter(field));
         }
+        let check_options = matches!(api, Api::Chat | Api::Completions);
+        if parser.needs_dedup {
+            return parse_deduplicated(json, check_options, &parser.options);
+        }
 
-        let model = fields
-            .get(MODEL)
-            .and_then(|model| serde_json::from_str(model.get()).ok())
-            .ok_or(ApiError::InvalidRequest(
-                "The field model is missing or not a string.",
-            ))?;
-        let stream = is_true(fields.get(STREAM).copied()).ok_or(ApiError::InvalidRequest(
-            "The field stream must be true or false.",
-        ))?;
-        let stream_options = if stream && matches!(api, Api::Chat | Api::Completions) {
-            // Keeps its place if the client sent it.
-            let options = *fields
-                .entry(STREAM_OPTIONS.to_owned())
-                .or_insert(RawValue::NULL);
-            with_usage(options)?
+        let (m_start, m_end, model_escaped) = parser.model.ok_or(INVALID_MODEL)?;
+        let model_raw = json.get(m_start..m_end).ok_or(INVALID_MODEL)?;
+        let model = decode_strict_key(model_raw, model_escaped, INVALID_MODEL)?;
+        let stream = is_true(parser.stream).ok_or(INVALID_STREAM)?;
+        let stream_patch = if stream && check_options {
+            match parser.options.resolve(json, parser.root_close)? {
+                OptionsOutcome::Deduplicate => {
+                    return parse_deduplicated(json, check_options, &parser.options);
+                }
+                OptionsOutcome::Patch(patch) => patch,
+            }
         } else {
             None
         };
+        let hides_usage = stream_patch.is_some();
         Ok(Self {
-            fields,
+            repr: Repr::Raw {
+                raw: body,
+                fields: parser.fields,
+                model_span: (m_start, m_end),
+                stream_patch,
+            },
             model,
             stream,
-            stream_options,
+            hides_usage,
         })
     }
 
@@ -139,43 +230,198 @@ impl<'a> Body<'a> {
 
     /// Whether the stream will carry a usage event the client did not ask for.
     pub const fn hides_usage(&self) -> bool {
-        self.stream_options.is_some()
+        self.hides_usage
     }
 
-    /// The client's value of a top-level field.
-    pub fn get(&self, field: &str) -> Option<&'a RawValue> {
-        self.fields.get(field).copied()
+    /// The client's raw JSON value of a top-level field.
+    pub fn get(&self, field: Field) -> Option<&'a str> {
+        match &self.repr {
+            Repr::Raw { fields, .. } => fields.get(field.index()).copied().flatten(),
+            Repr::Deduplicated { fields, .. } => fields.get(field.name()).map(|value| value.get()),
+        }
+    }
+
+    /// Whether [`Self::render`] returns the received bytes unmodified.
+    pub fn is_unchanged(&self, upstream_name: &str) -> bool {
+        matches!(
+            &self.repr,
+            Repr::Raw {
+                stream_patch: None,
+                ..
+            } if matches!(&self.model, Cow::Borrowed(model) if *model == upstream_name)
+        )
     }
 
     /// The body for an endpoint that knows the model as `upstream_name`.
     pub fn render(&self, upstream_name: &str) -> Result<Bytes, ApiError> {
-        const ADDED: usize = r#","stream_options":{"include_usage":true}"#.len();
-        let values: usize = self
-            .fields
-            .iter()
-            .map(|(name, value)| name.len() + value.get().len() + r#""":,"#.len())
-            .sum();
-        let mut json = Vec::with_capacity(values + upstream_name.len() + ADDED);
-        let body = Rendered {
-            body: self,
-            upstream_name,
-        };
-        serde_json::to_writer(&mut json, &body).map_err(anyhow::Error::from)?;
-        Ok(json.into())
+        match &self.repr {
+            Repr::Raw {
+                raw,
+                model_span: (m_start, m_end),
+                stream_patch,
+                ..
+            } => {
+                // `decode_strict_key` returns `Cow::Owned` iff the received `model` had escapes.
+                let model_edit = (matches!(&self.model, Cow::Owned(_))
+                    || self.model != upstream_name)
+                    .then_some(Edit::Model(*m_start, *m_end));
+                let edits = match (model_edit, *stream_patch) {
+                    (None, None) => return Ok(Bytes::clone(raw)),
+                    (Some(a), None) | (None, Some(a)) => [Some(a), None],
+                    (Some(a), Some(b)) if a.start() <= b.start() => [Some(a), Some(b)],
+                    (Some(a), Some(b)) => [Some(b), Some(a)],
+                };
+                splice_raw(raw, upstream_name, &edits)
+            }
+            Repr::Deduplicated {
+                fields,
+                stream_options,
+            } => render_deduplicated(fields, stream_options.as_ref(), upstream_name),
+        }
     }
 }
 
+/// Cold fallback for bodies with duplicate keys or escaped decided keys.
+fn parse_deduplicated<'a>(
+    json: &'a str,
+    check_options: bool,
+    options_state: &OptionsState<'_>,
+) -> Result<Body<'a>, ApiError> {
+    let mut fields: Fields<'a> = serde_json::from_str(json).map_err(|_| NOT_AN_OBJECT)?;
+    let model = fields
+        .get(MODEL)
+        .and_then(|model| serde_json::from_str::<String>(model.get()).ok())
+        .ok_or(INVALID_MODEL)?;
+    let stream = is_true(fields.get(STREAM).map(|value| value.get())).ok_or(INVALID_STREAM)?;
+    let (stream_options, hides_usage) = if stream && check_options {
+        options_state.check_errors()?;
+        // Keeps its place if the client sent it.
+        let options = *fields
+            .entry(STREAM_OPTIONS.to_owned())
+            .or_insert(RawValue::NULL);
+        with_usage(options, options_state.needs_dedup)?
+    } else {
+        (None, false)
+    };
+    Ok(Body {
+        repr: Repr::Deduplicated {
+            fields,
+            stream_options,
+        },
+        model: Cow::Owned(model),
+        stream,
+        hides_usage,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Model(usize, usize),
+    Insert(usize, &'static [u8]),
+    Replace(usize, usize, &'static [u8]),
+}
+
+impl Edit {
+    const fn start(self) -> usize {
+        match self {
+            Self::Model(start, _) | Self::Replace(start, _, _) => start,
+            Self::Insert(at, _) => at,
+        }
+    }
+
+    const fn end(self) -> usize {
+        match self {
+            Self::Model(_, end) | Self::Replace(_, end, _) => end,
+            Self::Insert(at, _) => at,
+        }
+    }
+
+    fn delta(self, upstream_name: &str) -> isize {
+        let added = match self {
+            Self::Model(..) => upstream_name.len().saturating_add(2),
+            Self::Insert(_, bytes) | Self::Replace(_, _, bytes) => bytes.len(),
+        };
+        let removed = self.end().saturating_sub(self.start());
+        isize::try_from(added).unwrap_or(isize::MAX)
+            - isize::try_from(removed).unwrap_or(isize::MAX)
+    }
+}
+
+fn splice_raw(
+    raw: &[u8],
+    upstream_name: &str,
+    edits: &[Option<Edit>; 2],
+) -> Result<Bytes, ApiError> {
+    let mut cap = raw.len();
+    for edit in edits.iter().flatten() {
+        let delta = edit.delta(upstream_name);
+        cap = cap.saturating_add_signed(delta);
+    }
+    let mut out = Vec::with_capacity(cap);
+    let mut cursor = 0;
+    for edit in edits.iter().flatten() {
+        let prefix = raw
+            .get(cursor..edit.start())
+            .ok_or_else(|| anyhow::anyhow!("invalid body splice"))?;
+        out.extend_from_slice(prefix);
+        match *edit {
+            Edit::Model(..) => write_json_string(&mut out, upstream_name)?,
+            Edit::Insert(_, bytes) | Edit::Replace(_, _, bytes) => out.extend_from_slice(bytes),
+        }
+        cursor = edit.end();
+    }
+    let tail = raw
+        .get(cursor..)
+        .ok_or_else(|| anyhow::anyhow!("invalid body splice"))?;
+    out.extend_from_slice(tail);
+    Ok(out.into())
+}
+
+fn write_json_string(out: &mut Vec<u8>, value: &str) -> Result<(), ApiError> {
+    if value
+        .bytes()
+        .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+    {
+        serde_json::to_writer(out, value).map_err(anyhow::Error::from)?;
+    } else {
+        out.push(b'"');
+        out.extend_from_slice(value.as_bytes());
+        out.push(b'"');
+    }
+    Ok(())
+}
+
+fn render_deduplicated(
+    fields: &Fields<'_>,
+    stream_options: Option<&Fields<'_>>,
+    upstream_name: &str,
+) -> Result<Bytes, ApiError> {
+    const ADDED: usize = r#","stream_options":{"include_usage":true}"#.len();
+    let values: usize = fields
+        .iter()
+        .map(|(name, value)| name.len() + value.get().len() + r#""":,"#.len())
+        .sum();
+    let mut json = Vec::with_capacity(values + upstream_name.len() + ADDED);
+    let body = Rendered {
+        fields,
+        stream_options,
+        upstream_name,
+    };
+    serde_json::to_writer(&mut json, &body).map_err(anyhow::Error::from)?;
+    Ok(json.into())
+}
+
 struct Rendered<'a> {
-    body: &'a Body<'a>,
+    fields: &'a Fields<'a>,
+    stream_options: Option<&'a Fields<'a>>,
     upstream_name: &'a str,
 }
 
 impl Serialize for Rendered<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let fields = &self.body.fields;
-        let mut map = serializer.serialize_map(Some(fields.len()))?;
-        for (name, value) in fields {
-            match (name.as_str(), &self.body.stream_options) {
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (name, value) in self.fields {
+            match (name.as_str(), self.stream_options) {
                 (MODEL, _) => map.serialize_entry(name, self.upstream_name)?,
                 (STREAM_OPTIONS, Some(options)) => map.serialize_entry(name, options)?,
                 _ => map.serialize_entry(name, value)?,
@@ -185,98 +431,535 @@ impl Serialize for Rendered<'_> {
     }
 }
 
-/// `options` with usage switched on, or `None` if they already ask for it.
-fn with_usage(options: &RawValue) -> Result<Option<Fields<'_>>, ApiError> {
-    const INVALID: ApiError = ApiError::InvalidRequest("The field stream_options is not valid.");
-    scan(options.get())?;
+/// `options` with usage switched on (or deduplicated if duplicate/escaped keys were present),
+/// paired with whether the stream will carry a usage event the client did not ask for.
+fn with_usage(
+    options: &RawValue,
+    needs_rewrite: bool,
+) -> Result<(Option<Fields<'_>>, bool), ApiError> {
     let mut options = Option::<Fields<'_>>::deserialize(options)
-        .map_err(|_| INVALID)?
+        .map_err(|_| INVALID_OPTIONS)?
         .unwrap_or_default();
-    check_names(&options, &[INCLUDE_USAGE])?;
-    if is_true(options.get(INCLUDE_USAGE).copied()).ok_or(INVALID)? {
-        return Ok(None);
+    if is_true(options.get(INCLUDE_USAGE).map(|value| value.get())).ok_or(INVALID_OPTIONS)? {
+        return Ok((needs_rewrite.then_some(options), false));
     }
     options.insert(INCLUDE_USAGE.to_owned(), RawValue::TRUE);
-    Ok(Some(options))
+    Ok((Some(options), true))
 }
 
-/// A missing flag or `null` is false; `None` if the value is not a flag at all. An upstream could
-/// read `"true"` as true, so guessing would lose the usage of that request.
-fn is_true(flag: Option<&RawValue>) -> Option<bool> {
-    match flag.map(RawValue::get) {
-        Some("true") => Some(true),
-        Some("false" | "null") | None => Some(false),
-        Some(_) => None,
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum OptionsKind {
+    #[default]
+    None,
+    Null,
+    Object,
+    Other,
+}
+
+enum OptionsOutcome {
+    Patch(Option<Edit>),
+    Deduplicate,
+}
+
+/// Summary of the last top-level `stream_options` value, collected during [`Parser::run`].
+#[derive(Default)]
+struct OptionsState<'a> {
+    seen: SeenKeys<'a>,
+    count: u32,
+    kind: OptionsKind,
+    span: Option<(usize, usize)>,
+    val_start: usize,
+    pending_include_usage: bool,
+    too_many: bool,
+    invalid: bool,
+    bad_name: bool,
+    needs_dedup: bool,
+    include_usage: Option<(usize, usize)>,
+    last_end: Option<usize>,
+}
+
+impl OptionsState<'_> {
+    fn reset(&mut self) {
+        *self = Self::default();
     }
-}
 
-/// Refuses, before anything is built from it, an object that is nested too deeply, has too many
-/// fields or names a second model. Whether it is valid JSON is left to the parser.
-///
-/// A provider's own tools name the model they run, wherever a request can define or set up a tool. So
-/// no object inside `json` may have a `model`, except in [`FREE_FORM`] values and in a past call, and
-/// none may be a tool of `OpenRouter`.
-fn scan(json: &str) -> Result<(), ApiError> {
-    let mut depth = 0;
-    let mut fields = 1;
-    let mut objects = OpenObjects::default();
-    // The level that a value being passed over is in.
-    let mut free_in = None;
-    let mut last_string = "";
-    let mut value = Value::Searched;
-    let bytes = json.as_bytes();
-    let mut pos = 0;
-    while let Some(&byte) = bytes.get(pos) {
-        pos += 1;
-        match byte {
-            b'"' => {
-                let from = pos - 1;
-                skip_string(bytes, &mut pos);
-                last_string = json.get(from..pos).unwrap_or_default();
-                if let Value::Type { unique } = value {
-                    objects.add_type(last_string, unique)?;
-                }
-            }
-            // Only a key is followed by a colon.
-            b':' if free_in.is_none() => {
-                value = objects.add_key(&unescaped(last_string), depth);
-            }
-            b'[' | b'{' if depth == MAX_DEPTH => {
-                return Err(ApiError::InvalidRequest(
-                    "The request body is nested too deeply.",
-                ));
-            }
-            b'[' | b'{' => {
-                objects.open(depth);
-                if matches!(value, Value::Free) || matches!(value, Value::Input) && byte == b'{' {
-                    free_in = Some(depth);
-                }
-                value = Value::Searched;
-                depth += 1;
-            }
-            b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                if objects.has_model & !objects.is_past_call & (1 << depth) != 0 {
-                    return Err(ApiError::UnsupportedParameter(NESTED_MODEL));
-                }
-                free_in = free_in.filter(|&level| level != depth);
-            }
-            b',' if depth == 1 && fields == MAX_FIELDS => {
-                return Err(ApiError::InvalidRequest(
-                    "The request body has too many fields.",
-                ));
-            }
-            b',' => {
-                value = Value::Searched;
-                fields += u32::from(depth == 1);
-            }
-            _ => {}
+    const fn record_open(&mut self, byte: u8) {
+        self.kind = if byte == b'{' {
+            OptionsKind::Object
+        } else {
+            OptionsKind::Other
+        };
+    }
+
+    fn record_span(&mut self, start: usize, end: usize, raw: Option<&str>) {
+        self.span = Some((start, end));
+        if self.kind == OptionsKind::None {
+            self.kind = if raw == Some("null") {
+                OptionsKind::Null
+            } else {
+                OptionsKind::Other
+            };
         }
     }
-    Ok(())
+
+    const fn record_value(&mut self, start: usize, end: usize) {
+        if self.pending_include_usage {
+            self.include_usage = Some((start, end));
+            self.pending_include_usage = false;
+        }
+        self.last_end = Some(end);
+    }
+
+    const fn check_errors(&self) -> Result<(), ApiError> {
+        if self.too_many {
+            return Err(TOO_MANY_FIELDS);
+        }
+        if self.invalid {
+            return Err(INVALID_OPTIONS);
+        }
+        if self.bad_name {
+            return Err(BAD_NAME);
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, json: &str, root_close: usize) -> Result<OptionsOutcome, ApiError> {
+        let Some((s_start, s_end)) = self.span else {
+            return Ok(OptionsOutcome::Patch(Some(Edit::Insert(
+                root_close,
+                APPEND_OPTIONS,
+            ))));
+        };
+        if self.kind == OptionsKind::Null {
+            return Ok(OptionsOutcome::Patch(Some(Edit::Replace(
+                s_start,
+                s_end,
+                REPLACE_OPTIONS,
+            ))));
+        }
+        if self.kind != OptionsKind::Object {
+            return Err(INVALID_OPTIONS);
+        }
+        self.check_errors()?;
+        if self.needs_dedup {
+            return Ok(OptionsOutcome::Deduplicate);
+        }
+        let Some(last_end) = self.last_end else {
+            return Ok(OptionsOutcome::Patch(Some(Edit::Replace(
+                s_start,
+                s_end,
+                REPLACE_OPTIONS,
+            ))));
+        };
+        let Some((v_start, v_end)) = self.include_usage else {
+            return Ok(OptionsOutcome::Patch(Some(Edit::Insert(
+                last_end,
+                INSERT_INCLUDE,
+            ))));
+        };
+        match is_true(json.get(v_start..v_end)) {
+            Some(true) => Ok(OptionsOutcome::Patch(None)),
+            Some(false) => Ok(OptionsOutcome::Patch(Some(Edit::Replace(
+                v_start, v_end, b"true",
+            )))),
+            None => Err(INVALID_OPTIONS),
+        }
+    }
 }
 
-/// What [`scan`] has to know about the value of the last key.
+/// Single-pass iterative RFC 8259 validator and top-level extractor.
+///
+/// Refuses objects nested past [`MAX_DEPTH`], with more than [`MAX_FIELDS`] top-level fields, or
+/// naming a second model (except in [`FREE_FORM`] values and a past `image_generation_call`) or an
+/// `OpenRouter` server tool.
+struct Parser<'a> {
+    json: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: u32,
+    is_object: u128,
+    /// The level that a value being passed over is in.
+    free_in: Option<u32>,
+    objects: OpenObjects,
+    top_fields: u32,
+    seen: SeenKeys<'a>,
+    fields: [Option<&'a str>; Field::COUNT],
+    model: Option<(usize, usize, bool)>,
+    stream: Option<&'a str>,
+    options: OptionsState<'a>,
+    pending_top: TopKey,
+    top_value_start: usize,
+    pending_value: Value,
+    first_bad_name: bool,
+    first_refused: Option<&'static str>,
+    needs_dedup: bool,
+    root_close: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Expect {
+    ObjectKeyOrEnd,
+    ObjectKey,
+    ArrayValueOrEnd,
+    Value,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy)]
+enum TopKey {
+    None,
+    Model,
+    Stream,
+    StreamOptions,
+    Field(Field),
+}
+
+impl<'a> Parser<'a> {
+    fn new(json: &'a str) -> Self {
+        Self {
+            json,
+            bytes: json.as_bytes(),
+            pos: 0,
+            depth: 0,
+            is_object: 0,
+            free_in: None,
+            objects: OpenObjects::default(),
+            top_fields: 0,
+            seen: SeenKeys::default(),
+            fields: [None; Field::COUNT],
+            model: None,
+            stream: None,
+            options: OptionsState::default(),
+            pending_top: TopKey::None,
+            top_value_start: 0,
+            pending_value: Value::Searched,
+            first_bad_name: false,
+            first_refused: None,
+            needs_dedup: false,
+            root_close: 0,
+        }
+    }
+
+    const fn is_current_object(&self) -> bool {
+        self.depth > 0 && (self.is_object & (1u128 << (self.depth - 1))) != 0
+    }
+
+    const fn in_stream_options_object(&self) -> bool {
+        self.depth == 2
+            && matches!(self.pending_top, TopKey::StreamOptions)
+            && matches!(self.options.kind, OptionsKind::Object)
+    }
+
+    fn run(&mut self) -> Result<(), ApiError> {
+        skip_ws(self.bytes, &mut self.pos);
+        if self.bytes.get(self.pos) != Some(&b'{') {
+            return Err(NOT_AN_OBJECT);
+        }
+        let start = self.pos;
+        self.pos += 1;
+        let mut expect = self.open_container(b'{', start)?;
+        while self.depth > 0 {
+            skip_ws(self.bytes, &mut self.pos);
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                return Err(NOT_AN_OBJECT);
+            };
+            expect = match expect {
+                Expect::ObjectKeyOrEnd if byte == b'}' => self.step_close(byte)?,
+                Expect::ObjectKeyOrEnd | Expect::ObjectKey if byte == b'"' => {
+                    self.parse_key()?;
+                    Expect::Value
+                }
+                Expect::ArrayValueOrEnd if byte == b']' => self.step_close(byte)?,
+                Expect::ArrayValueOrEnd | Expect::Value => self.parse_value()?,
+                Expect::CommaOrEnd if byte == b',' => self.step_comma(),
+                Expect::CommaOrEnd if matches!(byte, b'}' | b']') => self.step_close(byte)?,
+                _ => return Err(NOT_AN_OBJECT),
+            };
+        }
+        skip_ws(self.bytes, &mut self.pos);
+        if self.pos != self.bytes.len() {
+            return Err(NOT_AN_OBJECT);
+        }
+        Ok(())
+    }
+
+    const fn step_comma(&mut self) -> Expect {
+        self.pos += 1;
+        if self.is_current_object() {
+            Expect::ObjectKey
+        } else {
+            Expect::Value
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<(), ApiError> {
+        if self.depth == 1 {
+            if self.top_fields == MAX_FIELDS {
+                return Err(TOO_MANY_FIELDS);
+            }
+            self.top_fields += 1;
+        }
+        let ((start, end), has_escape) = parse_string(self.bytes, &mut self.pos)?;
+        skip_ws(self.bytes, &mut self.pos);
+        if self.bytes.get(self.pos) != Some(&b':') {
+            return Err(NOT_AN_OBJECT);
+        }
+        self.pos += 1;
+        if self.depth == 1 {
+            self.handle_top_key(start, end, has_escape)?;
+        } else if self.in_stream_options_object() {
+            self.handle_options_key(start, end, has_escape)?;
+        } else if self.free_in.is_none() {
+            let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+            let key = unescaped(raw, has_escape);
+            self.pending_value = self.objects.add_key(&key, self.depth);
+        }
+        Ok(())
+    }
+
+    fn handle_top_key(
+        &mut self,
+        start: usize,
+        end: usize,
+        has_escape: bool,
+    ) -> Result<(), ApiError> {
+        let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+        let key = decode_strict_key(raw, has_escape, NOT_AN_OBJECT)?;
+        if is_misread(&key, &DECIDED) {
+            self.first_bad_name = true;
+        }
+        if self.first_refused.is_none() {
+            self.first_refused = refused_name(&key);
+        }
+        self.pending_value = self.objects.add_key(&key, 1);
+        self.pending_top = match key.as_ref() {
+            MODEL => {
+                self.needs_dedup |= has_escape;
+                TopKey::Model
+            }
+            STREAM => {
+                self.needs_dedup |= has_escape;
+                TopKey::Stream
+            }
+            STREAM_OPTIONS => {
+                self.needs_dedup |= has_escape;
+                self.options.reset();
+                TopKey::StreamOptions
+            }
+            name => match Field::from_name(name) {
+                Some(field) => {
+                    if field.is_decided() {
+                        self.needs_dedup |= has_escape;
+                    }
+                    TopKey::Field(field)
+                }
+                None => TopKey::None,
+            },
+        };
+        if !self.needs_dedup && !self.seen.insert(key) {
+            self.needs_dedup = true;
+        }
+        Ok(())
+    }
+
+    fn handle_options_key(
+        &mut self,
+        start: usize,
+        end: usize,
+        has_escape: bool,
+    ) -> Result<(), ApiError> {
+        let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+        self.options.pending_include_usage = false;
+        if self.options.count == MAX_FIELDS {
+            self.options.too_many = true;
+        } else {
+            self.options.count += 1;
+        }
+        let Ok(key) = decode_strict_key(raw, has_escape, INVALID_OPTIONS) else {
+            self.options.invalid = true;
+            self.pending_value = Value::Searched;
+            return Ok(());
+        };
+        self.pending_value = self.objects.add_key(&key, 2);
+        if is_misread(&key, &[INCLUDE_USAGE]) {
+            self.options.bad_name = true;
+        }
+        if key == INCLUDE_USAGE {
+            self.options.needs_dedup |= has_escape;
+            self.options.pending_include_usage = true;
+        }
+        if !self.options.too_many && !self.options.needs_dedup && !self.options.seen.insert(key) {
+            self.options.needs_dedup = true;
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self) -> Result<Expect, ApiError> {
+        let start = self.pos;
+        match self.bytes.get(start) {
+            Some(b'"') => {
+                let ((from, to), has_escape) = parse_string(self.bytes, &mut self.pos)?;
+                let pending = std::mem::replace(&mut self.pending_value, Value::Searched);
+                if let Value::Type { unique } = pending {
+                    let raw = self.json.get(from..to).ok_or(NOT_AN_OBJECT)?;
+                    self.objects.add_type(raw, has_escape, unique)?;
+                }
+                self.record_primitive_value(from, to, has_escape);
+                Ok(Expect::CommaOrEnd)
+            }
+            Some(&byte @ (b'{' | b'[')) => {
+                self.pos += 1;
+                self.open_container(byte, start)
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                self.pending_value = Value::Searched;
+                parse_number(self.bytes, &mut self.pos)?;
+                self.record_primitive_value(start, self.pos, false);
+                Ok(Expect::CommaOrEnd)
+            }
+            Some(b't') => self.parse_literal(b"true", start),
+            Some(b'f') => self.parse_literal(b"false", start),
+            Some(b'n') => self.parse_literal(b"null", start),
+            _ => Err(NOT_AN_OBJECT),
+        }
+    }
+
+    fn parse_literal(&mut self, literal: &[u8], start: usize) -> Result<Expect, ApiError> {
+        let rest = self.bytes.get(start..).ok_or(NOT_AN_OBJECT)?;
+        if !rest.starts_with(literal) {
+            return Err(NOT_AN_OBJECT);
+        }
+        self.pending_value = Value::Searched;
+        self.pos += literal.len();
+        self.record_primitive_value(start, self.pos, false);
+        Ok(Expect::CommaOrEnd)
+    }
+
+    fn record_primitive_value(&mut self, start: usize, end: usize, escaped: bool) {
+        if self.depth == 1 {
+            self.record_top_value(start, end, escaped);
+        } else if self.in_stream_options_object() {
+            self.options.record_value(start, end);
+        }
+    }
+
+    const fn open_container(&mut self, byte: u8, start: usize) -> Result<Expect, ApiError> {
+        let pending = std::mem::replace(&mut self.pending_value, Value::Searched);
+        if self.depth == MAX_DEPTH {
+            return Err(TOO_DEEP);
+        }
+        if self.depth == 1 {
+            self.top_value_start = start;
+            if matches!(self.pending_top, TopKey::StreamOptions) {
+                self.options.record_open(byte);
+            }
+        } else if self.in_stream_options_object() {
+            self.options.val_start = start;
+        }
+        self.objects.open(self.depth);
+        if matches!(pending, Value::Free) || matches!(pending, Value::Input) && byte == b'{' {
+            self.free_in = Some(self.depth);
+        }
+        let bit = 1u128 << self.depth;
+        if byte == b'{' {
+            self.is_object |= bit;
+            self.depth += 1;
+            Ok(Expect::ObjectKeyOrEnd)
+        } else {
+            self.is_object &= !bit;
+            self.depth += 1;
+            Ok(Expect::ArrayValueOrEnd)
+        }
+    }
+
+    fn step_close(&mut self, byte: u8) -> Result<Expect, ApiError> {
+        self.pos += 1;
+        let expect_object = byte == b'}';
+        if self.is_current_object() != expect_object {
+            return Err(NOT_AN_OBJECT);
+        }
+        self.depth -= 1;
+        if self.objects.has_model & !self.objects.is_past_call & (1u128 << self.depth) != 0 {
+            return Err(ApiError::UnsupportedParameter(NESTED_MODEL));
+        }
+        self.free_in = self.free_in.filter(|&level| level != self.depth);
+        if self.depth == 2 && self.in_stream_options_object() {
+            self.options.record_value(self.options.val_start, self.pos);
+        } else if self.depth == 1 {
+            self.record_top_value(self.top_value_start, self.pos, false);
+        } else if self.depth == 0 {
+            self.root_close = self.pos - 1;
+        }
+        Ok(Expect::CommaOrEnd)
+    }
+
+    fn record_top_value(&mut self, start: usize, end: usize, escaped: bool) {
+        match std::mem::replace(&mut self.pending_top, TopKey::None) {
+            TopKey::None => {}
+            TopKey::Model => self.model = Some((start, end, escaped)),
+            TopKey::Stream => self.stream = self.json.get(start..end),
+            TopKey::StreamOptions => {
+                self.options
+                    .record_span(start, end, self.json.get(start..end));
+            }
+            TopKey::Field(field) => {
+                if let Some(slot) = self.fields.get_mut(field.index()) {
+                    *slot = self.json.get(start..end);
+                }
+            }
+        }
+    }
+}
+
+/// Duplicate-key tracker avoiding heap allocation for up to [`INLINE_KEYS`] plain keys.
+struct SeenKeys<'a> {
+    inline: [&'a str; INLINE_KEYS],
+    len: usize,
+    spilled: Option<HashSet<Cow<'a, str>>>,
+}
+
+impl Default for SeenKeys<'_> {
+    fn default() -> Self {
+        Self {
+            inline: [""; INLINE_KEYS],
+            len: 0,
+            spilled: None,
+        }
+    }
+}
+
+impl<'a> SeenKeys<'a> {
+    /// Returns `true` if `key` was not already present.
+    fn insert(&mut self, key: Cow<'a, str>) -> bool {
+        if let Some(set) = &mut self.spilled {
+            return set.insert(key);
+        }
+        if let Cow::Borrowed(borrowed) = &key
+            && self.len < INLINE_KEYS
+        {
+            let Some(existing) = self.inline.get(..self.len) else {
+                return false;
+            };
+            if existing.contains(borrowed) {
+                return false;
+            }
+            if let Some(slot) = self.inline.get_mut(self.len) {
+                *slot = borrowed;
+                self.len += 1;
+            }
+            return true;
+        }
+        let mut set = HashSet::with_capacity((self.len + 1).max(INLINE_KEYS * 2));
+        if let Some(existing) = self.inline.get(..self.len) {
+            set.extend(existing.iter().copied().map(Cow::Borrowed));
+        }
+        let is_new = set.insert(key);
+        self.spilled = Some(set);
+        is_new
+    }
+}
+
+/// What [`Parser`] has to know about the value of the last key.
 enum Value {
     Searched,
     /// Passed over.
@@ -289,7 +972,7 @@ enum Value {
     },
 }
 
-/// What [`scan`] knows about the objects it is in: one bit for each level.
+/// What [`Parser`] knows about the objects it is in: one bit for each level.
 #[derive(Default)]
 struct OpenObjects {
     has_model: u128,
@@ -329,61 +1012,168 @@ impl OpenObjects {
     }
 
     /// Notes the value of a `type`, still in quotes.
-    fn add_type(&mut self, string: &str, unique: u128) -> Result<(), ApiError> {
-        let name = unescaped(string);
+    fn add_type(&mut self, string: &str, has_escape: bool, unique: u128) -> Result<(), ApiError> {
+        let name = unescaped(string, has_escape);
         let start = name.get(..OPENROUTER.len());
         if start.is_some_and(|start| start.eq_ignore_ascii_case(OPENROUTER)) {
             return Err(ApiError::UnsupportedParameter(OPENROUTER_TOOL));
         }
-        if string == PAST_CALL {
+        if !has_escape && string == PAST_CALL {
             self.is_past_call |= unique;
         }
         Ok(())
     }
 }
 
-/// The text of a string in quotes. One that cannot be decoded is no name that matters here.
-fn unescaped(string: &str) -> Cow<'_, str> {
-    if memchr::memchr(b'\\', string.as_bytes()).is_some() {
-        Cow::Owned(serde_json::from_str(string).unwrap_or_default())
-    } else {
-        Cow::Borrowed(string.trim_matches('"'))
+/// Advances past RFC 8259 whitespace (`SP`, `HT`, `LF`, `CR`).
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *pos += 1;
     }
 }
 
-/// Refuses a key that a server could take for one of `decided`. Go, for one, matches keys without
-/// regard to case, and folds a few characters outside ASCII into ASCII ones.
-fn check_names(fields: &Fields<'_>, decided: &[&str]) -> Result<(), ApiError> {
-    let misread = |name: &String| {
-        !name.is_ascii()
-            || decided
-                .iter()
-                .any(|&field| name != field && name.eq_ignore_ascii_case(field))
-    };
-    if fields.keys().any(misread) {
-        return Err(ApiError::InvalidRequest(
-            "A field name is not ASCII or differs from a known field only in case.",
-        ));
+/// Parses and validates an RFC 8259 string, returning its quoted byte span and whether it
+/// contained any backslash escape.
+fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<((usize, usize), bool), ApiError> {
+    let start = *pos;
+    *pos += 1;
+    let mut has_escape = false;
+    while let Some(rest) = bytes.get(*pos..) {
+        let Some(offset) = memchr::memchr2(b'"', b'\\', rest) else {
+            return Err(NOT_AN_OBJECT);
+        };
+        let Some(before) = rest.get(..offset) else {
+            return Err(NOT_AN_OBJECT);
+        };
+        if has_control_byte(before) {
+            return Err(NOT_AN_OBJECT);
+        }
+        *pos += offset;
+        match rest.get(offset) {
+            Some(&b'"') => {
+                *pos += 1;
+                return Ok(((start, *pos), has_escape));
+            }
+            Some(&b'\\') => {
+                has_escape = true;
+                *pos += 1;
+                skip_escape(bytes, pos)?;
+            }
+            _ => return Err(NOT_AN_OBJECT),
+        }
+    }
+    Err(NOT_AN_OBJECT)
+}
+
+fn skip_escape(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
+    match bytes.get(*pos) {
+        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+            *pos += 1;
+            Ok(())
+        }
+        Some(b'u') => {
+            let Some(hex) = bytes.get(*pos + 1..).and_then(|rest| rest.get(..4)) else {
+                return Err(NOT_AN_OBJECT);
+            };
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return Err(NOT_AN_OBJECT);
+            }
+            *pos += 5;
+            Ok(())
+        }
+        _ => Err(NOT_AN_OBJECT),
+    }
+}
+
+fn has_control_byte(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let mut bad = false;
+        for &byte in chunk {
+            bad |= byte < 0x20;
+        }
+        if bad {
+            return true;
+        }
+    }
+    remainder.iter().any(|&byte| byte < 0x20)
+}
+
+fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
+    if bytes.get(*pos) == Some(&b'-') {
+        *pos += 1;
+    }
+    match bytes.get(*pos) {
+        Some(b'0') => *pos += 1,
+        Some(b'1'..=b'9') => {
+            *pos += 1;
+            consume_digits(bytes, pos);
+        }
+        _ => return Err(NOT_AN_OBJECT),
+    }
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+            return Err(NOT_AN_OBJECT);
+        }
+        consume_digits(bytes, pos);
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+            return Err(NOT_AN_OBJECT);
+        }
+        consume_digits(bytes, pos);
     }
     Ok(())
 }
 
-/// Moves behind the closing quote.
-fn skip_string(bytes: &[u8], pos: &mut usize) {
-    while let Some(rest) = bytes.get(*pos..)
-        && !rest.is_empty()
-    {
-        let Some(offset) = memchr::memchr2(b'"', b'\\', rest) else {
-            *pos = bytes.len();
-            return;
-        };
-        let found = *pos + offset;
-        if rest.get(offset) == Some(&b'\\') {
-            *pos = (found + 2).min(bytes.len());
-        } else {
-            *pos = found + 1;
-            return;
-        }
+fn consume_digits(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+}
+
+/// Decodes a quoted JSON string strictly, rejecting lone surrogates when `has_escape` is true.
+fn decode_strict_key(raw: &str, has_escape: bool, err: ApiError) -> Result<Cow<'_, str>, ApiError> {
+    if has_escape {
+        serde_json::from_str(raw).map(Cow::Owned).map_err(|_| err)
+    } else {
+        raw.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .map(Cow::Borrowed)
+            .ok_or(err)
+    }
+}
+
+/// The text of a string in quotes. One that cannot be decoded is no name that matters here.
+fn unescaped(string: &str, has_escape: bool) -> Cow<'_, str> {
+    decode_strict_key(string, has_escape, NOT_AN_OBJECT).unwrap_or(Cow::Borrowed(""))
+}
+
+fn is_misread(name: &str, decided: &[&str]) -> bool {
+    !name.is_ascii()
+        || decided
+            .iter()
+            .any(|&field| name != field && name.eq_ignore_ascii_case(field))
+}
+
+fn refused_name(name: &str) -> Option<&'static str> {
+    REFUSED
+        .into_iter()
+        .find(|refused| name.eq_ignore_ascii_case(refused))
+}
+
+/// A missing flag or `null` is false; `None` if the value is not a flag at all. An upstream could
+/// read `"true"` as true, so guessing would lose the usage of that request.
+fn is_true(flag: Option<&str>) -> Option<bool> {
+    match flag {
+        Some("true") => Some(true),
+        Some("false" | "null") | None => Some(false),
+        Some(_) => None,
     }
 }
 
@@ -391,13 +1181,21 @@ fn skip_string(bytes: &[u8], pos: &mut usize) {
 mod tests {
     use super::*;
 
-    fn parse(json: &str, api: Api) -> Body<'_> {
-        Body::parse(json.as_bytes(), api).unwrap_or_else(|error| panic!("{json}: {error}"))
+    fn parse_bytes(raw: &Bytes, api: Api) -> Body<'_> {
+        Body::parse(raw, api).unwrap_or_else(|error| panic!("{raw:?}: {error}"))
     }
 
     fn rendered(json: &str, api: Api) -> String {
-        let bytes = parse(json, api).render("up/stream").expect("renders");
+        let raw = Bytes::from(json.to_owned());
+        let bytes = parse_bytes(&raw, api).render("up/stream").expect("renders");
         String::from_utf8(bytes.into()).expect("UTF-8")
+    }
+
+    fn numbered(count: usize) -> String {
+        (0..count)
+            .map(|n| format!(r#""{n}":1"#))
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     #[test]
@@ -406,7 +1204,8 @@ mod tests {
             r#"{"model":"allowed","n":1,"model":"forbidden"}"#,
             r#"{"model":"allowed","n":1,"mod\u0065l":"forbidden"}"#,
         ] {
-            assert_eq!(parse(json, Api::Chat).model(), "forbidden", "{json}");
+            let raw = Bytes::from_static(json.as_bytes());
+            assert_eq!(parse_bytes(&raw, Api::Chat).model(), "forbidden", "{json}");
             assert_eq!(
                 rendered(json, Api::Chat),
                 r#"{"model":"up/stream","n":1}"#,
@@ -422,7 +1221,7 @@ mod tests {
             let sent = rendered(&format!(r#"{{ {nested} , "model" : "m" }}"#), api);
             assert_eq!(
                 sent,
-                format!(r#"{{{nested},"model":"up/stream"}}"#),
+                format!(r#"{{ {nested} , "model" : "up/stream" }}"#),
                 "{api:?}"
             );
         }
@@ -457,16 +1256,27 @@ mod tests {
             (r#","stream":null"#, kept(r#","stream":null"#), false),
             ("", kept(""), false),
         ] {
-            let json = format!(r#"{{"model":"m"{rest}}}"#);
+            let raw = Bytes::from(format!(r#"{{"model":"m"{rest}}}"#));
             for api in [Api::Chat, Api::Completions] {
-                assert_eq!(rendered(&json, api), sent, "{json}");
-                assert_eq!(parse(&json, api).hides_usage(), hides, "{json}");
+                let body = parse_bytes(&raw, api);
+                assert_eq!(
+                    String::from_utf8(body.render("up/stream").expect("renders").into())
+                        .expect("UTF-8"),
+                    sent,
+                    "{raw:?}"
+                );
+                assert_eq!(body.hides_usage(), hides, "{raw:?}");
             }
         }
         for api in [Api::Responses, Api::Messages] {
-            let json = r#"{"model":"m","stream":true}"#;
-            assert_eq!(rendered(json, api), kept(r#","stream":true"#), "{api:?}");
-            let body = parse(json, api);
+            let raw = Bytes::from_static(br#"{"model":"m","stream":true}"#);
+            let body = parse_bytes(&raw, api);
+            assert_eq!(
+                String::from_utf8(body.render("up/stream").expect("renders").into())
+                    .expect("UTF-8"),
+                kept(r#","stream":true"#),
+                "{api:?}"
+            );
             assert!(body.is_stream() && !body.hides_usage(), "{api:?}");
         }
     }
@@ -480,10 +1290,6 @@ mod tests {
                 "[".repeat(levels),
                 "]".repeat(levels)
             )
-        };
-        let numbered = |count: usize| {
-            let fields: Vec<_> = (0..count).map(|n| format!(r#""{n}":1"#)).collect();
-            fields.join(",")
         };
         // `model` and `stream` make two more.
         let wide = |fields: usize| {
@@ -506,7 +1312,8 @@ mod tests {
                 .to_owned(),
             r#"{"model":"m","Temperature":1,"x":{"Stream":1,"é":2}}"#.to_owned(),
         ] {
-            parse(&json, Api::Chat);
+            let raw = Bytes::from(json);
+            parse_bytes(&raw, Api::Chat);
         }
         for json in [
             r#"{"model":"m","Model":"n"}"#,
@@ -545,7 +1352,8 @@ mod tests {
             &deep(128),
             &deep(1_000_000),
         ] {
-            let result = Body::parse(json.as_bytes(), Api::Chat);
+            let raw = Bytes::from(json.to_owned());
+            let result = Body::parse(&raw, Api::Chat);
             let shown = json.get(..80).unwrap_or(json);
             assert!(
                 matches!(result, Err(ApiError::InvalidRequest(_))),
@@ -553,7 +1361,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            Body::parse(b"{\"model\":\"\xff\"}", Api::Chat),
+            Body::parse(&Bytes::from_static(b"{\"model\":\"\xff\"}"), Api::Chat),
             Err(ApiError::InvalidRequest(_))
         ));
     }
@@ -627,12 +1435,12 @@ mod tests {
         ]
         .map(|rest| (rest.to_owned(), OPENROUTER_TOOL));
         for (rest, field) in top.into_iter().chain(nested).chain(openrouter) {
-            let json = format!(r#"{{"model":"m",{rest}}}"#);
+            let raw = Bytes::from(format!(r#"{{"model":"m",{rest}}}"#));
             for api in Api::ALL {
-                let result = Body::parse(json.as_bytes(), api);
+                let result = Body::parse(&raw, api);
                 assert!(
                     matches!(result, Err(ApiError::UnsupportedParameter(name)) if name == field),
-                    "{json}"
+                    "{raw:?}"
                 );
             }
         }
@@ -684,21 +1492,22 @@ mod tests {
         .into_iter()
         .chain(free.iter().map(String::as_str))
         {
-            parse(&format!(r#"{{"model":"m",{rest}}}"#), Api::Chat);
+            let raw = Bytes::from(format!(r#"{{"model":"m",{rest}}}"#));
+            parse_bytes(&raw, Api::Chat);
         }
     }
 
     #[test]
-    fn skip_string_handles_escapes_eof_and_long_inputs() {
-        for unterminated in [
-            "",
-            r#"""#,
-            r#""\"#,
-            r#"{"model":"m","x":"unterminated"#,
-            r#"{"model":"m","x":"unterminated\"#,
-            r#"{"model":"m","x":"\\"#,
-        ] {
-            assert!(scan(unterminated).is_ok(), "{unterminated}");
+    fn parse_string_handles_escapes_eof_and_long_inputs() {
+        for unterminated in [r#"""#, r#""\"#, r#"{"model":"m","x":"\\"#] {
+            let raw = Bytes::from_static(unterminated.as_bytes());
+            assert!(
+                matches!(
+                    Body::parse(&raw, Api::Chat),
+                    Err(ApiError::InvalidRequest(_))
+                ),
+                "{unterminated}"
+            );
         }
 
         for offset in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96] {
@@ -707,24 +1516,362 @@ mod tests {
 
             for prefix in [&pad, &utf8_pad] {
                 // Escaped backslash closes the string before the nested model.
-                let escaped_close =
-                    format!(r#"{{"model":"m","x":"{prefix}\\","y":{{"model":"n"}}}}"#);
+                let escaped_close = Bytes::from(format!(
+                    r#"{{"model":"m","x":"{prefix}\\","y":{{"model":"n"}}}}"#
+                ));
                 assert!(
                     matches!(
-                        Body::parse(escaped_close.as_bytes(), Api::Chat),
+                        Body::parse(&escaped_close, Api::Chat),
                         Err(ApiError::UnsupportedParameter(NESTED_MODEL))
                     ),
-                    "offset {offset}: {escaped_close}"
+                    "offset {offset}: {escaped_close:?}"
                 );
 
                 // Escaped quote keeps the nested-looking payload inside the string.
-                let escaped_quote = format!(r#"{{"model":"m","x":"{prefix}\\\"model\":\"n\""}}"#);
-                parse(&escaped_quote, Api::Chat);
+                let escaped_quote = Bytes::from(format!(
+                    r#"{{"model":"m","x":"{prefix}\\\"model\":\"n\""}}"#
+                ));
+                parse_bytes(&escaped_quote, Api::Chat);
 
                 // Unterminated long string ending in a single trailing backslash.
-                let eof_backslash = format!(r#"{{"model":"m","x":"{prefix}\"#);
-                assert!(scan(&eof_backslash).is_ok(), "offset {offset}");
+                let eof_backslash = Bytes::from(format!(r#"{{"model":"m","x":"{prefix}\"#));
+                assert!(
+                    matches!(
+                        Body::parse(&eof_backslash, Api::Chat),
+                        Err(ApiError::InvalidRequest(_))
+                    ),
+                    "offset {offset}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn rfc8259_syntax_and_surrogate_rules() {
+        for offset in [0, 15, 16, 17, 31, 32, 64] {
+            for ctrl in ['\x00', '\n', '\t', '\x1f'] {
+                let raw = Bytes::from(format!(
+                    r#"{{"model":"m","x":"{}{ctrl}"}}"#,
+                    "a".repeat(offset)
+                ));
+                assert!(
+                    matches!(
+                        Body::parse(&raw, Api::Chat),
+                        Err(ApiError::InvalidRequest(_))
+                    ),
+                    "offset {offset}, ctrl {ctrl:?}"
+                );
+            }
+        }
+
+        for bad in [
+            r#"{"model":"m","x":"\a"}"#,
+            r#"{"model":"m","x":"\x20"}"#,
+            r#"{"model":"m","x":"\u123g"}"#,
+            r#"{"model":"m","x":"\u12"}"#,
+            r#"{"model":"m","x":"\"}"#,
+            r#"{"model":"m","x":01}"#,
+            r#"{"model":"m","x":-01}"#,
+            r#"{"model":"m","x":+1}"#,
+            r#"{"model":"m","x":1.}"#,
+            r#"{"model":"m","x":.1}"#,
+            r#"{"model":"m","x":1e}"#,
+            r#"{"model":"m","x":1e+}"#,
+            r#"{"model":"m","x":1a}"#,
+            r#"{"model":"m","x":--1}"#,
+            r#"{"model":"m","x":0.1.2}"#,
+            r#"{"model":"m",}"#,
+            r#"{"model":"m","x":[1,]}"#,
+            r#"{"model":"m","x":[}]}"#,
+            r#"{"model":"m" "x":1}"#,
+            r#"{"model" "m"}"#,
+            "{\x0b\"model\":\"m\"}",
+            "{\x0c\"model\":\"m\"}",
+            "{\u{00a0}\"model\":\"m\"}",
+            r#"{"model":"m"} 1"#,
+            r#"{"model":"m","\ud800":1}"#,
+            r#"{"model":"\ud800"}"#,
+            r#"{"model":"m","stream":true,"stream_options":{"\ud800":1}}"#,
+        ] {
+            let raw = Bytes::from(bad.to_owned());
+            assert!(
+                matches!(
+                    Body::parse(&raw, Api::Chat),
+                    Err(ApiError::InvalidRequest(_))
+                ),
+                "{bad:?}"
+            );
+        }
+
+        for good in [
+            r#"{"model":"m","x":-0}"#,
+            r#"{"model":"m","x":0}"#,
+            r#"{"model":"m","x":1.0e+02}"#,
+            r#"{"model":"m","x":12345678901234567890.10}"#,
+            r#"{"model":"m","x":-1e-5}"#,
+            r#"{"model":"m","x":"a\ud800","y":{"z":"\ud800"}}"#,
+            r#"{"model":"m","x":"\b\f\n\r\t"}"#,
+        ] {
+            let raw = Bytes::from_static(good.as_bytes());
+            parse_bytes(&raw, Api::Chat);
+        }
+    }
+
+    #[test]
+    fn stream_options_before_stream_and_edge_cases() {
+        let wide_opts = format!("{{{}}}", numbered(1001));
+        for (api, json) in [
+            (
+                Api::Chat,
+                format!(r#"{{"model":"m","stream_options":{wide_opts},"stream":false}}"#),
+            ),
+            (
+                Api::Chat,
+                r#"{"model":"m","stream_options":[],"stream":false}"#.to_owned(),
+            ),
+            (
+                Api::Chat,
+                r#"{"model":"m","stream_options":{"\ud800":1},"stream":false}"#.to_owned(),
+            ),
+            (
+                Api::Responses,
+                format!(r#"{{"model":"m","stream_options":{wide_opts},"stream":true}}"#),
+            ),
+            (
+                Api::Messages,
+                r#"{"model":"m","stream_options":[],"stream":true}"#.to_owned(),
+            ),
+        ] {
+            let raw = Bytes::from(json);
+            let body = parse_bytes(&raw, api);
+            assert!(!body.hides_usage(), "{api:?}: {raw:?}");
+        }
+
+        for (api, json) in [
+            (
+                Api::Chat,
+                format!(r#"{{"model":"m","stream_options":{wide_opts},"stream":true}}"#),
+            ),
+            (
+                Api::Chat,
+                format!(
+                    r#"{{"model":"m","model":"m","stream":true,"stream_options":{wide_opts}}}"#
+                ),
+            ),
+            (
+                Api::Completions,
+                r#"{"model":"m","stream_options":[],"stream":true}"#.to_owned(),
+            ),
+        ] {
+            let raw = Bytes::from(json);
+            assert!(
+                matches!(Body::parse(&raw, api), Err(ApiError::InvalidRequest(_))),
+                "{api:?}"
+            );
+        }
+
+        let many_opts = numbered(18);
+        let kept = |rest: &str| format!(r#"{{"model":"up/stream"{rest}}}"#);
+        let many_in = format!(r#"{{"model":"m","stream":true,"stream_options":{{{many_opts}}}}}"#);
+        let many_out = kept(&format!(
+            r#","stream":true,"stream_options":{{{many_opts},"include_usage":true}}"#
+        ));
+        for (json, expected, hides) in [
+            (
+                r#"{"model":"m","stream_options":{   },"stream":true}"#,
+                kept(r#","stream_options":{"include_usage":true},"stream":true"#),
+                true,
+            ),
+            (
+                r#"{"model":"m","stream":true,"stream_options":{"include_usage":null}}"#,
+                kept(r#","stream":true,"stream_options":{"include_usage":true}"#),
+                true,
+            ),
+            (
+                r#"{"model":"m","stream":true,"stream_options":{"include_usage":false,"include_usage":true}}"#,
+                kept(r#","stream":true,"stream_options":{"include_usage":true}"#),
+                false,
+            ),
+            (
+                r#"{"model":"m","stream":true,"stream_options":{"include_usage":true,"include_usage":false}}"#,
+                kept(r#","stream":true,"stream_options":{"include_usage":true}"#),
+                true,
+            ),
+            (
+                r#"{"model":"m","stream":true,"stream_options":{"include_\u0075sage":true}}"#,
+                kept(r#","stream":true,"stream_options":{"include_usage":true}"#),
+                false,
+            ),
+            (
+                r#"{"model":"m","stream_options":[],"stream_options":{"x":1},"stream":true}"#,
+                kept(r#","stream_options":{"x":1,"include_usage":true},"stream":true"#),
+                true,
+            ),
+            (many_in.as_str(), many_out, true),
+        ] {
+            let raw = Bytes::from(json.to_owned());
+            let body = parse_bytes(&raw, Api::Chat);
+            assert_eq!(body.hides_usage(), hides, "{raw:?}");
+            let out = String::from_utf8(body.render("up/stream").expect("renders").into())
+                .expect("UTF-8");
+            assert_eq!(out, expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn render_zero_copy_splice_and_dedup_paths() {
+        let unchanged = Bytes::from_static(br#"{"model":"m","n":1}"#);
+        let body = parse_bytes(&unchanged, Api::Chat);
+        assert!(body.is_unchanged("m"));
+        assert!(!body.is_unchanged("other"));
+        let out = body.render("m").expect("renders");
+        assert_eq!(out.as_ptr(), unchanged.as_ptr());
+        assert_eq!(out.len(), unchanged.len());
+
+        // Escaped model value must splice even when upstream_name matches decoded model.
+        let escaped_model = Bytes::from_static(br#"{"model":"m\u0031","n":1}"#);
+        let body = parse_bytes(&escaped_model, Api::Chat);
+        assert_eq!(body.model(), "m1");
+        assert!(!body.is_unchanged("m1"));
+        assert_eq!(
+            String::from_utf8(body.render("m1").expect("renders").into()).expect("UTF-8"),
+            r#"{"model":"m1","n":1}"#
+        );
+
+        // SeenKeys spill (> 16 keys) with no duplicate stays zero-copy; duplicate at key 19 dedups.
+        let seventeen = numbered(17);
+        let spilled_raw = Bytes::from(format!(r#"{{"model":"m",{seventeen}}}"#));
+        let body = parse_bytes(&spilled_raw, Api::Chat);
+        assert!(body.is_unchanged("m"));
+        let out = body.render("m").expect("renders");
+        assert_eq!(out.as_ptr(), spilled_raw.as_ptr());
+
+        let dup_raw = Bytes::from(format!(r#"{{"model":"m",{seventeen},"0":2}}"#));
+        let body = parse_bytes(&dup_raw, Api::Chat);
+        assert!(!body.is_unchanged("m"));
+        assert_eq!(
+            String::from_utf8(body.render("m").expect("renders").into()).expect("UTF-8"),
+            format!(r#"{{"model":"m",{seventeen}}}"#).replace(r#""0":1"#, r#""0":2"#)
+        );
+
+        // SeenKeys inline escaped-key collision (len < 16) detects duplicate by decoded name.
+        for (input, expected) in [
+            (
+                r#"{"model":"m","a":1,"\u0061":2}"#,
+                r#"{"model":"m","a":2}"#,
+            ),
+            (
+                r#"{"model":"m","\u0061":1,"a":2}"#,
+                r#"{"model":"m","a":2}"#,
+            ),
+        ] {
+            let raw = Bytes::from_static(input.as_bytes());
+            let body = parse_bytes(&raw, Api::Chat);
+            assert!(!body.is_unchanged("m"), "{input}");
+            assert_eq!(
+                String::from_utf8(body.render("m").expect("renders").into()).expect("UTF-8"),
+                expected,
+                "{input}"
+            );
+        }
+
+        // Stream-only splice with unchanged model must not take the zero-copy path.
+        let stream_only = Bytes::from_static(br#"{"model":"m","stream":true}"#);
+        let body = parse_bytes(&stream_only, Api::Chat);
+        assert!(!body.is_unchanged("m"));
+        assert_eq!(
+            String::from_utf8(body.render("m").expect("renders").into()).expect("UTF-8"),
+            r#"{"model":"m","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+
+        // Case B: model before and after stream_options, plus upstream_name needing JSON escaping.
+        let after = Bytes::from_static(br#"{"stream":true,"stream_options":{"x":1},"model":"m"}"#);
+        let body = parse_bytes(&after, Api::Chat);
+        assert_eq!(
+            String::from_utf8(body.render("a\"b\\c\nd").expect("renders").into()).expect("UTF-8"),
+            r#"{"stream":true,"stream_options":{"x":1,"include_usage":true},"model":"a\"b\\c\nd"}"#
+        );
+        let before = Bytes::from_static(br#"{"model":"m","stream":true}"#);
+        let body = parse_bytes(&before, Api::Chat);
+        assert_eq!(
+            String::from_utf8(body.render("up").expect("renders").into()).expect("UTF-8"),
+            r#"{"model":"up","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+
+    #[test]
+    fn escaped_decided_keys_and_dedup_field_access() {
+        // Escaped decided keys without duplicates normalize via deduplicated path.
+        for (input, expected) in [
+            (r#"{"mod\u0065l":"m"}"#, r#"{"model":"m"}"#),
+            (
+                r#"{"model":"m","stre\u0061m":true}"#,
+                r#"{"model":"m","stream":true,"stream_options":{"include_usage":true}}"#,
+            ),
+            (
+                r#"{"model":"m","stream":true,"stream_\u006fptions":{"include_usage":false}}"#,
+                r#"{"model":"m","stream":true,"stream_options":{"include_usage":true}}"#,
+            ),
+            (
+                r#"{"model":"m","back\u0067round":true}"#,
+                r#"{"model":"m","background":true}"#,
+            ),
+            (
+                r#"{"model":"m","conversatio\u006e":"c"}"#,
+                r#"{"model":"m","conversation":"c"}"#,
+            ),
+            (
+                r#"{"model":"m","previous_\u0072esponse_id":"r"}"#,
+                r#"{"model":"m","previous_response_id":"r"}"#,
+            ),
+        ] {
+            let raw = Bytes::from_static(input.as_bytes());
+            let body = parse_bytes(&raw, Api::Chat);
+            assert!(!body.is_unchanged("m"), "{input}");
+            assert_eq!(
+                String::from_utf8(body.render("m").expect("renders").into()).expect("UTF-8"),
+                expected,
+                "{input}"
+            );
+        }
+
+        // Field::ALL round-trips name/from_name, matches DECIDED, and Body::get works on Deduplicated.
+        for field in Field::ALL {
+            assert_eq!(
+                Field::from_name(field.name()).map(Field::index),
+                Some(field.index()),
+                "{}",
+                field.name()
+            );
+            assert_eq!(
+                field.is_decided(),
+                DECIDED.contains(&field.name()),
+                "{}",
+                field.name()
+            );
+        }
+        let all_fields = Bytes::from_static(
+            br#"{"model":"a","model":"m","prompt_cache_key":"k","system":"s","instructions":"i","messages":[],"input":"u","background":false,"conversation":"c","previous_response_id":"p"}"#,
+        );
+        let body = parse_bytes(&all_fields, Api::Responses);
+        for (field, expected) in [
+            (Field::PromptCacheKey, r#""k""#),
+            (Field::System, r#""s""#),
+            (Field::Instructions, r#""i""#),
+            (Field::Messages, "[]"),
+            (Field::Input, r#""u""#),
+            (Field::Background, "false"),
+            (Field::Conversation, r#""c""#),
+            (Field::PreviousResponseId, r#""p""#),
+        ] {
+            assert_eq!(body.get(field), Some(expected), "{}", field.name());
+        }
+
+        // Escaped refused key is still rejected with its canonical name.
+        let escaped_refused = Bytes::from_static(br#"{"model":"m","\u006d\u006fdels":[]}"#);
+        assert!(matches!(
+            Body::parse(&escaped_refused, Api::Chat),
+            Err(ApiError::UnsupportedParameter("models"))
+        ));
     }
 }

@@ -136,8 +136,13 @@ async fn reach(
             return Ok(None);
         }
     };
-    let render = || request.body.render(&route.upstream_name);
-    let body = off_runtime(request.body_bytes, render)?;
+    let body = if request.body.is_unchanged(&route.upstream_name) {
+        request.body.render(&route.upstream_name)?
+    } else {
+        off_runtime(request.body_bytes, || {
+            request.body.render(&route.upstream_name)
+        })?
+    };
     let route_url = endpoint.url(request.operation.route);
     let with_query = request.query.map(|query| {
         let mut url = route_url.clone();

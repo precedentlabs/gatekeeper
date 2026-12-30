@@ -386,7 +386,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80`, served by hyper h1; `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
 | 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
-| 4 | `proxy/body.rs` | Parse the top level once into `IndexMap<String, Box<RawValue>>`; take `model`, `stream`, `stream_options` |
+| 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |
 | 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
 | 7 | `proxy/meter.rs` | Build `Meter`, which takes the `Permit`. From here every exit records |
