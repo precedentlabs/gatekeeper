@@ -7,6 +7,7 @@ import { opened } from "../fixtures";
 const ASSETS = new URL("../../../docs/assets/", import.meta.url);
 const EVERYDAY = "http://127.0.0.1:8080/gatekeeper/";
 const ADMIN = "http://127.0.0.1:8081/gatekeeper/";
+const SERVICE = "http://127.0.0.1:8082/gatekeeper/";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -87,4 +88,26 @@ test("connect", async ({ page }) => {
   await opened(page, "Connect");
   // The Codex settings are the first block of code on the page.
   await shoot(page, "connect", await upTo(page, page.locator("pre").first(), 30));
+});
+
+test("tenant", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1400 });
+  await page.goto(`${SERVICE}service/tenants/lakeside`);
+  await opened(page, "Lakeside School");
+  const providers = page.locator("section", {
+    has: page.getByRole("heading", { name: "Providers of the service" }),
+  });
+  await providers.getByRole("heading", { name: "GPU cloud" }).waitFor();
+  await shoot(page, "tenant", await upTo(page, providers));
+});
+
+test("invoices", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1600 });
+  await page.goto(`${SERVICE}service/invoices`);
+  await opened(page, "Invoices");
+  const lakeside = page.locator("section", {
+    has: page.getByRole("heading", { name: "Lakeside School" }),
+  });
+  await lakeside.waitFor();
+  await shoot(page, "invoices", await upTo(page, lakeside));
 });

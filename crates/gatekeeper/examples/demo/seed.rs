@@ -35,7 +35,7 @@ use gatekeeper::{
     },
     tenants::Tenants,
 };
-use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
+use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Target};
 use gk_proto::crypto;
 use jiff::{SignedDuration, Timestamp};
 use rand::{SeedableRng as _, rngs::StdRng};
@@ -163,7 +163,19 @@ pub async fn fill(tenants: &Tenants, server: SocketAddr) -> anyhow::Result<[Logi
 
     let shared = Arc::clone(&service.shared);
     let add_school = move |t: &Transaction<'_>| {
-        let (by, terms) = (Actor::default(), TenantUpdate::new(SCHOOL.name, true));
+        let by = Actor::default();
+        let terms = TenantUpdate {
+            name: SCHOOL.name.to_owned(),
+            company: "Lakeside High School".to_owned(),
+            contact: "Vera Lind".to_owned(),
+            email: "vera.lind@lakeside.example".to_owned(),
+            note: "Spring semester computer science course".to_owned(),
+            ends_at: Some((now + days(180)).as_millisecond()),
+            max_users: Limit::Max(30),
+            max_connections: Limit::Max(20),
+            max_providers: Limit::Max(2),
+            public_only: true,
+        };
         let id = create_tenant(&shared.config, t, (at, by), SCHOOL.slug, &terms)?;
         for provider in providers::list(t)? {
             for (slug, terms) in &demo.assignments {

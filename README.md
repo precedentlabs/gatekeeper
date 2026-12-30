@@ -254,6 +254,12 @@ A service admin sets them up:
 4. **Invoices**: what each tenant used of your models in a month, with a CSV file. Write invoices once
    the last requests of the month have ended.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tenant-dark.webp">
+  <img src="docs/assets/tenant-light.webp" width="100%"
+    alt="A tenant page: Lakeside School with its status, end date, user and provider quotas, contact details and an assigned service provider with priority class, rate limits and monthly budget and token use">
+</picture>
+
 The assignment alone gives nobody access. The organization's admin uses your models in policies like
 own ones. They see the models' prices and their own limits and use, never the address or API key of
 your servers, or anything of another organization.
@@ -265,6 +271,12 @@ adds itself must be at public addresses, unless you turn that off.
 people → Several people (seats)** and sets for how many people it works, until when, which groups they
 join and when their access ends. Each person pastes the code into the desktop app or runs
 `gatekeeper join` with it, enters name and login name, and gets an account of their own.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/invoices-dark.webp">
+  <img src="docs/assets/invoices-light.webp" width="100%"
+    alt="The Invoices page: monthly totals for Acme and Lakeside School and each organization's requests, tokens and cost per model of the service">
+</picture>
 
 ## Use it with
 
