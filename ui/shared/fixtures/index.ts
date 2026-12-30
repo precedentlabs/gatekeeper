@@ -1128,7 +1128,7 @@ export const golden = {
       tenant: "acme",
       provider_id: 2,
       provider: "anthropic",
-      models: [4, 5],
+      models: [2],
       rpm: "unlimited",
       concurrency: "unlimited",
       budget: "unlimited",

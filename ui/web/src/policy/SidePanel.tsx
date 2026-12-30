@@ -197,7 +197,7 @@ export function SidePanel({
         />
       </div>
       <p className="text-label text-muted">A monthly limit set in mid-month counts from now on.</p>
-      <Field label="QoS class" help="Who goes first when all endpoints are full.">
+      <Field label="Priority class" help="Who goes first when all endpoints are full.">
         {(control) => (
           <Select
             value={settings.qos ?? "inherit"}
@@ -246,8 +246,8 @@ export function SidePanel({
         />
       )}
       <p className="text-label text-muted">
-        The value nearest the model wins. Where no block sets one, there is no limit and the QoS
-        class is normal.
+        The value nearest the model wins. Where no block sets one, there is no limit and the
+        priority class is normal.
       </p>
 
       <section className="flex flex-col gap-1.5 border-t pt-4">

@@ -282,7 +282,7 @@ test.each([
         },
       },
     }),
-    `bob changed policy “Engineering”: group “${LONG}” (Requests/min 10 → 20, Running at once inherits → unlimited, Time Mon–Fri 07:00–12:00 → any time, Count limits per member → shared), removed user “eve”, removed link “${LONG} -> openai”, added model “gpt-5” (Requests/min 3, QoS class High), added provider “openai” (All models yes), added user “frank”, added link “openai -> gpt-5”`,
+    `bob changed policy “Engineering”: group “${LONG}” (Requests/min 10 → 20, Running at once inherits → unlimited, Time Mon–Fri 07:00–12:00 → any time, Count limits per member → shared), removed user “eve”, removed link “${LONG} -> openai”, added model “gpt-5” (Requests/min 3, Priority class High), added provider “openai” (All models yes), added user “frank”, added link “openai -> gpt-5”`,
   ],
   [
     "a block pointed at another group, and one at another model",

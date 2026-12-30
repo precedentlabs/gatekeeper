@@ -5,7 +5,7 @@ import { useState } from "react";
 
 import { Loaded } from "../../../api/Loaded";
 import { useSaveSettings, useTenantSettings } from "../../../api/settings";
-import { isWholeNumber, WholeNumberField } from "./WholeNumberField";
+import { isWholeNumber, WholeNumberField } from "../../../limits/WholeNumberField";
 
 const MIN = 1;
 const MAX = 99;

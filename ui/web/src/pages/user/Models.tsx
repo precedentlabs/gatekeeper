@@ -47,7 +47,7 @@ function ModelCard({ model }: { model: MyModel }) {
             <TableHead numeric>Requests in the last minute</TableHead>
             <TableHead numeric>Running now</TableHead>
             <TableHead>Time window</TableHead>
-            <TableHead>QoS class</TableHead>
+            <TableHead>Priority class</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>

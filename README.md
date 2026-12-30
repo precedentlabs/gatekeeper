@@ -35,7 +35,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/policy-editor-dark.webp">
     <img src="docs/assets/policy-editor-light.webp" width="100%"
-      alt="The policy editor: the groups Engineering and Research linked to three providers and their models, with requests per minute, requests at once and QoS class on the blocks">
+      alt="The policy editor: the groups Engineering and Research linked to three providers and their models, with requests per minute, requests at once and priority class on the blocks">
   </picture>
 </p>
 
@@ -60,7 +60,7 @@ their tools talk to `http://127.0.0.1:8080/v1` on their own computer, without a 
     <td width="50%" valign="top">
       <strong>Policies you can see</strong><br>
       A visual editor links users and groups to providers and models, with requests per minute,
-      requests at once, time windows and a QoS class on any block.
+      requests at once, time windows and a priority class on any block.
     </td>
   </tr>
   <tr>
@@ -104,7 +104,7 @@ flowchart TB
 - **A provider is a pool of endpoints** with priorities and weights. A conversation stays on one
   endpoint, so its prompt cache keeps working. When an endpoint fails before it answers, the request
   moves to the next one.
-- **QoS classes decide who waits less.** An endpoint can have a maximum of running requests. When it
+- **Priority classes decide who waits less.** An endpoint can have a maximum of running requests. When it
   is full, requests wait up to 30 seconds and are served `high` before `normal` before `low`.
 - **Cost is reported, never limited.** You enter prices per model and endpoint and see tokens and
   cost per user, model and provider. A spending limit belongs in a system behind GateKeeper.

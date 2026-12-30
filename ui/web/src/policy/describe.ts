@@ -97,7 +97,7 @@ export const describeSettings = (settings: BlockSettings, inFull = false): Row[]
     ["Running at once", describeLimit(settings.concurrency)],
     ...monthly,
     ["Time", describeWindows(settings.windows, inFull)],
-    ["QoS class", settings.qos && QOS_NAMES[settings.qos]],
+    ["Priority class", settings.qos && QOS_NAMES[settings.qos]],
   ];
 };
 

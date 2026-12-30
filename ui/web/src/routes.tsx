@@ -1,5 +1,6 @@
 import {
   Boxes,
+  Building2,
   ChartColumn,
   ChartLine,
   KeyRound,
@@ -35,6 +36,7 @@ export const routes: RouteObject[] = [
   {
     element: <Scope pattern="service/" />,
     children: [
+      page("service/tenants/:slug?", async () => (await import("./pages/service/Tenants")).Tenants),
       page("service/providers", async () => (await import("./pages/admin/Providers")).Providers),
       page("service/prices", async () => (await import("./pages/admin/Prices")).Prices),
       page("service/users", async () => (await import("./pages/service/ServiceAdmins")).ServiceAdmins),
@@ -109,6 +111,7 @@ export const nav: Record<"user" | "admin" | "service", NavEntry[]> = {
     { path: "settings", label: "Settings", icon: SettingsIcon },
   ],
   service: [
+    { path: "tenants", label: "Tenants", icon: Building2 },
     { path: "providers", label: "Providers", icon: Server },
     { path: "prices", label: "Prices", icon: Tag },
     { path: "users", label: "Service admins", icon: UserRound },

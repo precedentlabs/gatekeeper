@@ -24,7 +24,7 @@ import {
   useUpdateUserKey,
   useUserKeys,
 } from "../../../api/users";
-import { dateInput, midnightOf } from "../../../api/usage";
+import { EndDateField, endsAt } from "../../../end-date/EndDateField";
 import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
@@ -42,10 +42,7 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
   const update = useUpdateUser();
   // Only what was edited: another admin may change the rest while the sheet is open.
   const [edits, setEdits] = useState<{ displayName?: string; groupIds?: number[]; day?: string }>({});
-  const storedDay = user.ends_at === null ? "" : dateInput.format(user.ends_at);
-  const { displayName = user.display_name, groupIds = user.group_ids, day = storedDay } = edits;
-  // An unchanged day keeps the stored time, which may end that day in another time zone.
-  const endsAt = day === storedDay ? user.ends_at : endOfDay(day);
+  const { displayName = user.display_name, groupIds = user.group_ids, day } = edits;
 
   function save(event: FormEvent) {
     event.preventDefault();
@@ -55,7 +52,7 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
         enabled: user.enabled,
         display_name: displayName,
         group_ids: groupIds,
-        ends_at: endsAt,
+        ends_at: endsAt(user.ends_at, day),
       },
       {
         onSuccess: () => {
@@ -87,21 +84,7 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
           empty="There are no groups yet."
         />
       )}
-      <Field
-        label="Access ends"
-        help={endsAt === null ? "Access has no end." : `Until ${formatDateTime(endsAt)}.`}
-      >
-        {(control) => (
-          <Input
-            {...control}
-            type="date"
-            max="9999-12-29"
-            className="w-40"
-            value={day}
-            onChange={(event) => setEdits({ ...edits, day: event.target.value })}
-          />
-        )}
-      </Field>
+      <EndDateField stored={user.ends_at} day={day} onChange={(day) => setEdits({ ...edits, day })} />
       {update.error && (
         <p role="alert" className="text-label text-danger">
           {update.error.message}
@@ -112,11 +95,6 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
       </Button>
     </form>
   );
-}
-
-/** The last millisecond of that day in the browser's time zone; `null` without a day. */
-function endOfDay(day: string): number | null {
-  return day ? midnightOf(day, 1) - 1 : null;
 }
 
 function PasteKeyDialog({ userId, onClose }: { userId: number; onClose: () => void }) {

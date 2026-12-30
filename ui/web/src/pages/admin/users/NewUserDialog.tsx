@@ -4,30 +4,29 @@ import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
 import { useState } from "react";
 
-import { useIsService } from "../../../api/scope";
 import { useCreateUser } from "../../../api/users";
 import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
 
 type NewUserDialogProps = {
-  groups: Group[];
+  title: string;
+  /** Without groups to choose from, the invite is an admin invite. */
+  groups?: Group[] | undefined;
   /** The invite follows at once, so a new user ends with something to send. */
   onCreated: (user: User, adminInvite: boolean) => void;
   onClose: () => void;
 };
 
-export function NewUserDialog({ groups, onCreated, onClose }: NewUserDialogProps) {
-  // The service has no groups, and every invite to it is an admin invite.
-  const isOfService = useIsService();
+export function NewUserDialog({ title, groups, onCreated, onClose }: NewUserDialogProps) {
   const create = useCreateUser();
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [groupIds, setGroupIds] = useState<number[]>([]);
-  const [adminInvite, setAdminInvite] = useState(isOfService);
+  const [adminInvite, setAdminInvite] = useState(!groups);
 
   return (
     <FormDialog
-      title={isOfService ? "New service admin" : "New user"}
+      title={title}
       action="Create user and invite"
       onClose={onClose}
       onSubmit={async () => {
@@ -60,7 +59,7 @@ export function NewUserDialog({ groups, onCreated, onClose }: NewUserDialogProps
           />
         )}
       </Field>
-      {!isOfService && (
+      {groups && (
         <>
           <CheckList
             legend="Groups"

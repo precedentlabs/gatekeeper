@@ -145,7 +145,7 @@ export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, strin
 }
 
 /** A budget counts costs, and a model with no price above 0 has none. */
-const spendsNothing = (model: CatalogModel) =>
+export const spendsNothing = (model: CatalogModel) =>
   !(model.price_in || model.price_cache_read || model.price_cache_write || model.price_out);
 
 /**

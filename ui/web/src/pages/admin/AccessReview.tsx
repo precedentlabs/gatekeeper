@@ -124,7 +124,7 @@ function Models({ models }: { models: AccessModel[] }) {
           <TableHead numeric>At once</TableHead>
           <TableHead numeric>Per month</TableHead>
           <TableHead>Hours</TableHead>
-          <TableHead>Class</TableHead>
+          <TableHead>Priority class</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>

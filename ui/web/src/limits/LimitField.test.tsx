@@ -14,10 +14,12 @@ afterEach(cleanup);
 function Harness({
   unit,
   start,
+  min,
   onChange,
 }: {
   unit: LimitUnit;
   start: number;
+  min?: number;
   onChange: (value: Limit) => void;
 }) {
   const [value, setValue] = useState<Limit>(start);
@@ -28,6 +30,7 @@ function Harness({
       inherit={false}
       value={value}
       initial={start}
+      min={min}
       onChange={(next) => {
         onChange(next);
         setValue(next);
@@ -36,9 +39,9 @@ function Harness({
   );
 }
 
-function show(unit: LimitUnit, start: number) {
+function show(unit: LimitUnit, start: number, min?: number) {
   const onChange = vi.fn<(value: Limit) => void>();
-  render(<Harness unit={unit} start={start} onChange={onChange} />);
+  render(<Harness unit={unit} start={start} min={min} onChange={onChange} />);
   return {
     onChange,
     input: () => screen.getByLabelText<HTMLInputElement>("Limit, value"),
@@ -57,11 +60,12 @@ const COUNT_ERROR = "Enter a whole number from 1 to 4,294,967,295.";
 const TOKENS_ERROR = "Enter a whole number from 1 to 9,007,199,254,740,991.";
 
 /** A refused text (`error`) leaves the limit it replaced, the amount from before typing. */
-const cases: { unit: LimitUnit; typed: string; stored?: number; error?: string }[] = [
+const cases: { unit: LimitUnit; typed: string; min?: number; stored?: number; error?: string }[] = [
   { unit: "count", typed: "12", stored: 12 },
   { unit: "count", typed: "4294967295", stored: 4294967295 },
   { unit: "count", typed: "4294967296", error: COUNT_ERROR },
   { unit: "count", typed: "0", error: COUNT_ERROR },
+  { unit: "count", typed: "0", min: 0, stored: 0 },
   { unit: "tokens", typed: "10000000", stored: 10_000_000 },
   { unit: "tokens", typed: "9007199254740991", stored: Number.MAX_SAFE_INTEGER },
   { unit: "tokens", typed: "9007199254740992", error: TOKENS_ERROR },
@@ -75,9 +79,9 @@ const cases: { unit: LimitUnit; typed: string; stored?: number; error?: string }
 ];
 
 test("typed text is stored in the unit's form; invalid text keeps the earlier limit", () => {
-  for (const { unit, typed, stored, error } of cases) {
+  for (const { unit, typed, min, stored, error } of cases) {
     const { start, valid } = START[unit];
-    const field = show(unit, start);
+    const field = show(unit, start, min);
     fireEvent.change(field.input(), { target: { value: valid } });
     fireEvent.change(field.input(), { target: { value: typed } });
     const message = `${unit} typed "${typed}" after "${valid}"`;
@@ -93,6 +97,10 @@ test("a money limit shows the stored amount again once the field is left", () =>
   expect(field.input().value).toBe("2.5");
   fireEvent.change(field.input(), { target: { value: "2.50" } });
   expect(field.input().value).toBe("2.50");
+  fireEvent.blur(field.input());
+  expect(field.input().value).toBe("2.5");
+  // A refused text goes too: outside a form nothing would stop the stored amount from being saved.
+  fireEvent.change(field.input(), { target: { value: "1,000" } });
   fireEvent.blur(field.input());
   expect(field.input().value).toBe("2.5");
 });

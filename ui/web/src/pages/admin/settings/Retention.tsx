@@ -14,7 +14,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "../../../api/settings";
-import { isWholeNumber, WholeNumberField } from "./WholeNumberField";
+import { isWholeNumber, WholeNumberField } from "../../../limits/WholeNumberField";
 
 const MIN = 30;
 const MAX = 3650;

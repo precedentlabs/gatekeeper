@@ -1,5 +1,5 @@
 /** The answers to the routes of a service admin's connection. */
-import type { Me, Provider, ServiceSettings, User } from "@gatekeeper/shared/api";
+import type { Me, Provider, ServiceSettings, Tenant, TenantCreate, User } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 
 import * as tenant from "./tenant";
@@ -7,13 +7,17 @@ import * as tenant from "./tenant";
 export const me: Me = { ...golden.me, role: "service", organization: null };
 
 const settings: ServiceSettings = structuredClone(golden.service_settings);
+const tenants: Tenant[] = structuredClone(golden.tenants);
 
 /** What the service has in common with a tenant is answered from the tenant's fixtures. */
 const shared = (path: string) => path.replace(/^service\//, "admin/");
 
 export function read(path: string, params: URLSearchParams): unknown {
-  if (path === "service/tenants") return golden.tenants;
-  if (path.endsWith("/assignments")) return golden.assignments;
+  if (path === "service/tenants") return tenants;
+  if (path.endsWith("/assignments")) {
+    const slug = path.split("/")[2];
+    return golden.assignments.filter((assignment) => assignment.tenant === slug);
+  }
   if (path === "service/providers") {
     // The service's providers take no user tokens.
     return (tenant.read(shared(path), params) as Provider[]).map((provider) => ({
@@ -38,9 +42,38 @@ export function read(path: string, params: URLSearchParams): unknown {
   };
 }
 
+/** `POST service/tenants`, and `PUT` or `DELETE` below `service/tenants/<slug>`. */
+function changeTenant(method: string, path: string, body: tenant.Body): unknown {
+  if (method === "POST") {
+    const added: Tenant = {
+      ...(body as unknown as TenantCreate),
+      id: Math.max(...tenants.map(({ id }) => id)) + 1,
+      suspended: false,
+      created_at: Date.now(),
+      status: "active",
+      users: 0,
+      connections: 0,
+      providers: 0,
+    };
+    tenants.push(added);
+    return added;
+  }
+  const index = tenants.findIndex(({ slug }) => slug === path.split("/")[2]);
+  const changed = tenants[index]!;
+  if (method === "DELETE") {
+    tenants.splice(index, 1);
+    return undefined;
+  }
+  Object.assign(changed, body);
+  const ended = changed.ends_at !== null && changed.ends_at <= Date.now();
+  changed.status = changed.suspended ? "suspended" : ended ? "ended" : "active";
+  return changed;
+}
+
 export function change(method: string, path: string, body: tenant.Body): unknown {
   if (path.includes("/assignments/"))
     return method === "DELETE" ? undefined : { ...golden.assignments[0], ...body };
+  if (path.startsWith("service/tenants")) return changeTenant(method, path, body);
   if (path !== "service/settings") return tenant.change(method, shared(path), body);
   return Object.assign(settings, body);
 }

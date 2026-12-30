@@ -199,7 +199,7 @@ test("the timezone and the settings of groups and providers are saved", async ()
   await openBlock(user, GROUP);
   const group = panel("engineering");
   await choose(user, group.getByRole("combobox", { name: "Count limits" }), "Shared by the group");
-  await choose(user, group.getByRole("combobox", { name: "QoS class" }), "Low");
+  await choose(user, group.getByRole("combobox", { name: "Priority class" }), "Low");
   await openBlock(user, ANTHROPIC);
   await user.click(panel("anthropic").getByRole("switch", { name: /^All models/ }));
   await choose(user, screen.getByRole("combobox", { name: /^Timezone/ }), "Asia/Tokyo");
@@ -296,7 +296,7 @@ test("Delete removes the selected block, but not from its settings, a list or a 
   const { user } = open();
   await rename(user, "Mine");
   await openBlock(user, ANTHROPIC);
-  panel("anthropic").getByRole("combobox", { name: "QoS class" }).focus();
+  panel("anthropic").getByRole("combobox", { name: "Priority class" }).focus();
   await user.keyboard("{Delete}");
   expect(block(ANTHROPIC)).toBeTruthy();
 

@@ -15,7 +15,7 @@ export function Page({ title, actions, children }: PageProps) {
   return (
     <div className="flex flex-col gap-5">
       <header className="flex min-h-9 flex-wrap items-center gap-3">
-        <h1 className="text-headline font-semibold">{title}</h1>
+        <h1 className="min-w-0 text-headline font-semibold wrap-anywhere">{title}</h1>
         <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>
       </header>
       {children}

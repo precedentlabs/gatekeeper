@@ -29,6 +29,7 @@ import { UserSheet } from "./users/UserSheet";
 /** The users of a realm; the service has no groups. */
 export function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
   const isOfService = useIsService();
+  const newUser = isOfService ? "New service admin" : "New user";
   const update = useUpdateUser();
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState<number>();
@@ -50,7 +51,7 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
       title={isOfService ? "Service admins" : "Users"}
       actions={
         <Button variant="primary" onClick={() => setCreating(true)}>
-          {isOfService ? "New service admin" : "New user"}
+          {newUser}
         </Button>
       }
     >
@@ -130,7 +131,8 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
       )}
       {creating && (
         <NewUserDialog
-          groups={groups}
+          title={newUser}
+          groups={isOfService ? undefined : groups}
           onClose={() => setCreating(false)}
           onCreated={(user, isAdmin) =>
             setInvite({ id: user.id, username: user.username, isAdmin })
