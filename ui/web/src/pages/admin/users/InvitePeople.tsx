@@ -1,6 +1,5 @@
 import type { Group, InviteCreated } from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
-import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { Dialog, DialogContent, DialogTitle } from "@gatekeeper/shared/components/dialog";
 import { Field } from "@gatekeeper/shared/components/field";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
@@ -12,6 +11,7 @@ import { useCreateSeatInvite } from "../../../api/seats";
 import { dateInput, midnight } from "../../../api/usage";
 import { EndDateField, endsAt, isOver } from "../../../end-date/EndDateField";
 import { WholeNumberField } from "../../../limits/WholeNumberField";
+import { GroupCheckList } from "./GroupCheckList";
 import { InviteText, InviteTextDialog } from "./InviteDialog";
 
 /** A new seat code, which only now can be read, and how many it lets join. */
@@ -87,12 +87,10 @@ function SeatForm({
         )}
       </Field>
       <EndDateField stored={null} day={accessEnds} onChange={setAccessEnds} />
-      <CheckList
-        legend="Groups"
-        items={groups.map((group) => ({ id: group.id, label: group.name }))}
+      <GroupCheckList
+        groups={groups}
         selected={groupIds}
         onChange={setGroupIds}
-        empty="There are no groups yet."
         help={
           groupIds.length === 0
             ? "Groups decide which models people may use. Without a group they can use no model until you add them to one or to a policy."

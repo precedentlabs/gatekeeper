@@ -40,27 +40,27 @@ export function useTenantName(slug: string) {
 }
 
 export const useCreateTenant = () =>
-  useWrite((body: TenantCreate) => api.post<Tenant>("service/tenants", body));
+  useWrite((body: TenantCreate) => api.post<Tenant>(TENANTS, body));
 
 export const useUpdateTenant = (slug: string) =>
-  useWrite((body: TenantUpdate) => api.put<Tenant>(`service/tenants/${slug}`, body));
+  useWrite((body: TenantUpdate) => api.put<Tenant>(`${TENANTS}/${slug}`, body));
 
 export const useSuspendTenant = (slug: string) =>
   useWrite((suspended: boolean) =>
-    api.put<Tenant>(`service/tenants/${slug}/suspended`, { suspended }),
+    api.put<Tenant>(`${TENANTS}/${slug}/suspended`, { suspended }),
   );
 
 export const useDeleteTenant = (slug: string) =>
-  useWrite(() => api.delete(`service/tenants/${slug}`));
+  useWrite(() => api.delete(`${TENANTS}/${slug}`));
 
 export const useAssignments = (slug: string) =>
-  useGet<Assignment[]>(`service/tenants/${slug}/assignments`);
+  useGet<Assignment[]>(`${TENANTS}/${slug}/assignments`);
 
 /** Assigns the provider or changes its terms. */
 export const useAssign = (slug: string) =>
   useWrite(({ provider_id, ...body }: AssignmentInput & { provider_id: number }) =>
-    api.put<Assignment>(`service/tenants/${slug}/assignments/${provider_id}`, body),
+    api.put<Assignment>(`${TENANTS}/${slug}/assignments/${provider_id}`, body),
   );
 
 export const useWithdraw = (slug: string) =>
-  useWrite((providerId: number) => api.delete(`service/tenants/${slug}/assignments/${providerId}`));
+  useWrite((providerId: number) => api.delete(`${TENANTS}/${slug}/assignments/${providerId}`));

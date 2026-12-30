@@ -2,13 +2,12 @@
 import type { User, UserUpdate } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
-import { queryClient } from "../../api/query";
 import { describeTarget, toCatalog } from "../../policy/catalog";
+import { inScope, reload } from "../../test-queries";
 import { Users } from "./Users";
 
 // Its clocks change at midnight. Stubbed before the date formats are made.
@@ -34,28 +33,14 @@ beforeEach(() => {
     if (url.endsWith("seat-invites")) return Response.json([]);
     return Response.json(url.endsWith("groups") ? golden.groups : users);
   });
-  render(
-    <QueryClientProvider client={queryClient}>
-      <Users />
-    </QueryClientProvider>,
-  );
+  render(<Users />, { wrapper: inScope() });
 });
 
-/** Another admin changes every user, and the list is loaded again, as when the window gets the focus. */
+/** Another admin changes every user, and the list is loaded again. */
 async function changeMeanwhile(change: Partial<User>) {
   users = users.map((user) => ({ ...user, ...change }));
-  await act(async () => {
-    await queryClient.refetchQueries();
-    // The queries tell the page in a timer of their own.
-    await new Promise((done) => setTimeout(done));
-  });
+  await reload();
 }
-
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
 
 test.each(["alice", "carol"])("disabling or enabling %s keeps the end date", async (name) => {
   const user = userEvent.setup();

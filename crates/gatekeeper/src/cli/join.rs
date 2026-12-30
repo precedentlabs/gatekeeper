@@ -59,7 +59,7 @@ struct Who {
 impl Args {
     pub(super) async fn run(self, out: &mut impl Write) -> anyhow::Result<()> {
         let invite = Invite::decode(&self.invite.concat())?;
-        let is_admin = matches!(invite.kind, InviteFor::Person { is_admin: true, .. });
+        let is_admin = invite.is_admin();
         let name = self.profile.unwrap_or_else(|| default_name(&invite));
         let is_dir_given = self.dir.is_some();
         let dir = folder(self.dir)?;

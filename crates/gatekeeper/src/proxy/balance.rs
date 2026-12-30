@@ -1407,7 +1407,7 @@ mod tests {
     async fn a_balancer_does_not_take_over_endpoints_of_global_models() {
         let mut setup = Setup::new(&[unlimited(1)]);
         let model = setup.catalog.by_name("m").expect("published");
-        let global = model.assigned([5, 1], &testing::unlimited(PROVIDER));
+        let global = model.assigned([5, 1], &testing::unlimited(1, PROVIDER));
         setup.catalog = std::iter::once(global).collect();
         setup.balancer.refresh(&setup.catalog);
         let picked = setup.balancer.try_pick(&setup.want(""), false);

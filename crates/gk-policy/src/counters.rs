@@ -53,6 +53,16 @@ pub enum Scope {
     Group(i64),
 }
 
+impl Counted {
+    /// Whether several users count toward it.
+    pub const fn is_shared(self) -> bool {
+        match self {
+            Self::Block { scope, .. } => matches!(scope, Scope::Group(_)),
+            Self::Assigned { .. } => true,
+        }
+    }
+}
+
 /// What a tenant may use of a global provider, all its users together. `None` is unlimited.
 #[derive(Debug, Clone)]
 pub struct Assigned {
@@ -202,11 +212,10 @@ impl Permit {
         crossed
     }
 
-    /// Where the path's budget, input and output tokens are counted, in this order; `None` if they
-    /// are not limited.
-    pub fn charges(&self) -> [Option<(Counted, Month)>; 3] {
-        MonthlyKind::ALL
-            .map(|kind| (*self.path.monthly.get(kind)).map(|charge| (charge.of, charge.month)))
+    /// Where what the path limits is counted; `None` if it is not limited.
+    pub fn charges(&self) -> Monthly<Option<(Counted, Month)>> {
+        let monthly = self.path.monthly;
+        monthly.map(|charge| charge.map(|charge| (charge.of, charge.month)))
     }
 
     /// The path's limits, then the assignment's.
@@ -570,7 +579,7 @@ pub mod tests {
         let access = compiled.describe(&counters, 1, at(0));
         let mut uses = access[0].paths[0].monthly.iter();
         let found = uses.find(|usage| usage.kind == kind);
-        let charge = permit.charges()[kind as usize];
+        let charge = *permit.charges().get(kind);
         assert_eq!(charge, found.map(|usage| (usage.of, JANUARY)));
         assert!(found.is_none_or(|usage| usage.used == 1), "{found:?}");
         found.map(|usage| (usage.of, usage.limit))
@@ -794,7 +803,7 @@ pub mod tests {
             assert_eq!(too_late.charge(spent(0, 0, 9), 95), []);
             assert_eq!(ask(next).map(drop), Ok(()), "only 9 were used in February");
             if assigned.is_none() {
-                let months = [&too_late, &february].map(|permit| permit.charges()[2]);
+                let months = [&too_late, &february].map(|permit| permit.charges().tokens_out);
                 let months = months.map(|charge| charge.expect("limited").1.to_string());
                 assert_eq!(months, ["2027-01", "2027-02"]);
             }
@@ -877,7 +886,7 @@ pub mod tests {
         // What is spent while the clock is wrong counts in the month that has begun.
         let permit = ask(20, "UTC", "2027-01-15T00:00:00Z").expect("raised");
         permit.charge(spent(0, 0, 10), 80);
-        let charged = permit.charges()[2].expect("limited").1;
+        let charged = permit.charges().tokens_out.expect("limited").1;
         assert_eq!(charged.to_string(), "2027-02");
         assert!(ask(20, "UTC", february).is_err());
     }
@@ -945,7 +954,8 @@ pub mod tests {
             let permit = compiled.admit(&counters, user, FIRST, Some(&unlimited), at(0));
             let permit = permit.expect("unlimited");
             assert_eq!(permit.charge(spent(3, 0, 0), 80), []);
-            assert_eq!(permit.charges(), [None; 3], "the policy limits nothing");
+            let charges = permit.charges();
+            assert_eq!(charges, Monthly::default(), "the policy limits nothing");
         }
         for (budget, is_admitted) in [(6, false), (7, true)] {
             let limited = Assigned {

@@ -2,17 +2,16 @@
 import type { InvoiceRow, Tenant, UsageBucket } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
-import { cloneElement, type ReactElement, type ReactNode } from "react";
+import { cloneElement, type ReactElement } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { API } from "../../api/client";
-import { queryClient } from "../../api/query";
-import { type Base, ScopeContext } from "../../api/scope";
+import type { Base } from "../../api/scope";
 import { type Range, useUsage } from "../../api/usage";
 import { fillSeries } from "../../charts/series";
+import { inScope } from "../../test-queries";
 import { Usage } from "../admin/Usage";
 import { Invoices } from "./Invoices";
 
@@ -73,24 +72,12 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
-  cleanup();
-  queryClient.clear();
   vi.useRealTimers();
-  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
 
-const within = (base: Base) =>
-  function Scope({ children }: { children: ReactNode }) {
-    return (
-      <QueryClientProvider client={queryClient}>
-        <ScopeContext value={base}>{children}</ScopeContext>
-      </QueryClientProvider>
-    );
-  };
-
 function open(page = <Invoices />, base: Base = "service/") {
-  render(page, { wrapper: within(base) });
+  render(page, { wrapper: inScope(base) });
   return userEvent.setup();
 }
 
@@ -235,7 +222,7 @@ test.each<[string, number, Range, string, string, number]>([
     // Only days with usage are sent.
     return Response.json([{ ...bucket, ts: days[days.length >> 1] }]);
   });
-  const { result } = renderHook(() => useUsage(range, "tenant", true), { wrapper: within("service/") });
+  const { result } = renderHook(() => useUsage(range, "tenant"), { wrapper: inScope("service/") });
   await waitFor(() => expect(result.current.data).toBeDefined());
 
   const dates = days.map((ts) => new Date(ts + ahead).toISOString().slice(0, 10));

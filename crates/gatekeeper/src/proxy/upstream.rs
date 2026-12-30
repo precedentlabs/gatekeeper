@@ -19,7 +19,6 @@ use super::{
 use crate::{
     catalog::{Model, Route, UserToken},
     error::ApiError,
-    realm::Realm,
     state::AppState,
 };
 
@@ -54,9 +53,11 @@ pub(super) async fn send(
 ) -> Result<Response, ApiError> {
     let deadline = request.arrived + MAX_WAIT;
     let balancer = state.balancer_of(request.model);
-    let tenant = sharer(state, request.model).unwrap_or(0);
     let global = request.model.global.as_ref();
-    let class = global.map_or(Qos::Normal, |global| global.assignment.terms.class);
+    // The tenant's own balancer has nobody to tell it from.
+    let (tenant, class) = global.map_or((0, Qos::Normal), |global| {
+        (global.assignment.tenant_id, global.assignment.terms.class)
+    });
     let mut tried = Vec::new();
     // The last 429 or 529, for when nobody else can serve the request.
     let mut overloaded = None;
@@ -123,7 +124,10 @@ async fn reach(
     meter: &mut Meter,
 ) -> Result<Option<Response>, ApiError> {
     let endpoint = &*route.endpoint;
-    let is_global = request.model.global.is_some();
+    let global = request.model.global.as_ref();
+    let is_global = global.is_some();
+    // The tenant that asks, if it shares the endpoint with others.
+    let sharer = global.map(|global| global.assignment.tenant_id);
     let client = match state.client(endpoint, is_global) {
         Ok(client) => client,
         Err(error) => {
@@ -153,8 +157,8 @@ async fn reach(
         let (status, error) = match outgoing.send().await {
             Ok(answer) => {
                 let status = answer.status();
-                let (up, tenant) = (!is_down(status), sharer(state, request.model));
-                balancer.report_answer(endpoint.id, tenant, up, Instant::now());
+                let up = !is_down(status);
+                balancer.report_answer(endpoint.id, sharer, up, Instant::now());
                 if up {
                     return Ok(Some(answer));
                 }
@@ -187,14 +191,6 @@ async fn reach(
         }
     }
     Ok(None)
-}
-
-/// The tenant that asks, if it shares the endpoints of the model with others: those of the service.
-const fn sharer(state: &AppState, model: &Model) -> Option<i64> {
-    match (state.realm, &model.global) {
-        (Realm::Tenant(id), Some(_)) => Some(id),
-        _ => None,
-    }
 }
 
 const fn is_down(status: StatusCode) -> bool {

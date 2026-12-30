@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
 import type { TimeWindow } from "@gatekeeper/shared/api";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { WeekGrid } from "./WeekGrid";
-
-afterEach(cleanup);
 
 const EXACT: TimeWindow = { days: ["wed"], from: "08:30", to: "09:45" };
 

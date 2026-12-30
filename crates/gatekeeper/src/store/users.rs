@@ -31,6 +31,24 @@ pub struct UserUpdate {
     pub ends_at: Option<i64>,
 }
 
+/// Why a user may not get in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Barred {
+    Disabled,
+    AccessEnded,
+}
+
+/// The one place that decides whether a user may get in and act at `now`: `None` if so.
+pub fn barred(enabled: bool, ends_at: Option<i64>, now: Timestamp) -> Option<Barred> {
+    if !enabled {
+        Some(Barred::Disabled)
+    } else if end_date::is_over(ends_at, now) {
+        Some(Barred::AccessEnded)
+    } else {
+        None
+    }
+}
+
 impl User {
     const COLUMNS: &str = "id, username, display_name, enabled, created_at, ends_at";
 
@@ -45,9 +63,9 @@ impl User {
         })
     }
 
-    /// Whether the user may still get in and act at `now`: enabled and not past the end date.
+    /// Whether the user is not [`barred`] at `now`.
     pub fn is_enabled_at(&self, now: Timestamp) -> bool {
-        self.enabled && !end_date::is_over(self.ends_at, now)
+        barred(self.enabled, self.ends_at, now).is_none()
     }
 }
 

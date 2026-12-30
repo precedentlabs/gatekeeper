@@ -1,17 +1,13 @@
 // @vitest-environment jsdom
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
+import { inScope } from "../test-queries";
 import { ApiError, api } from "./client";
 import { Loaded } from "./Loaded";
 import { queryClient, useGet } from "./query";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.restoreAllMocks();
-});
+afterEach(() => vi.restoreAllMocks());
 
 function Name() {
   return <Loaded query={useGet<string>("name")}>{(name) => <input defaultValue={name} />}</Loaded>;
@@ -19,11 +15,7 @@ function Name() {
 
 test("a failed refetch says that the data is old, and what was typed below it stays", async () => {
   const get = vi.spyOn(api, "get").mockResolvedValue("alice");
-  render(<Name />, {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-    ),
-  });
+  render(<Name />, { wrapper: inScope() });
   const input = await screen.findByRole<HTMLInputElement>("textbox");
   expect(screen.queryByRole("alert")).toBeNull();
   fireEvent.change(input, { target: { value: "draft" } });

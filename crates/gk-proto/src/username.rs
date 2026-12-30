@@ -15,6 +15,11 @@ pub fn is_valid(name: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
+/// [`is_valid_slug`] in words, for people.
+pub const SLUG_RULE: &str = "A short name has 1 to 32 characters: a-z, 0-9, dot, hyphen and \
+                             underscore, with a letter or digit first. The names join and service \
+                             are reserved.";
+
 /// Whether `s` may name a tenant: a username that starts with a letter or digit, because it is a
 /// segment of web addresses, and is not [`login::SERVICE`].
 pub fn is_valid_slug(s: &str) -> bool {

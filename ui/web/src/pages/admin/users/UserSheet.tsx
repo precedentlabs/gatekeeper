@@ -25,10 +25,10 @@ import {
   useUserKeys,
 } from "../../../api/users";
 import { EndDateField, endsAt } from "../../../end-date/EndDateField";
-import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
 import { TokenList } from "../../../tokens/TokenList";
+import { GroupCheckList } from "./GroupCheckList";
 
 type UserSheetProps = {
   user: User;
@@ -76,12 +76,10 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
         )}
       </Field>
       {!isOfService && (
-        <CheckList
-          legend="Groups"
-          items={groups.map((group) => ({ id: group.id, label: group.name }))}
+        <GroupCheckList
+          groups={groups}
           selected={groupIds}
           onChange={(groupIds) => setEdits({ ...edits, groupIds })}
-          empty="There are no groups yet."
         />
       )}
       <EndDateField stored={user.ends_at} day={day} onChange={(day) => setEdits({ ...edits, day })} />

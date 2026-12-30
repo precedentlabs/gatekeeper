@@ -19,11 +19,21 @@ import { Plus, Trash2, TriangleAlert, X } from "lucide-react";
 import type { RefObject } from "react";
 
 import { LimitField } from "../limits/LimitField";
+import { type LimitName, LIMITS } from "../limits/names";
 import { BlockIcon, SERVICE_MARK, ServiceMark } from "./blocks/BlockIcon";
 import { type Catalog, describeTarget } from "./catalog";
-import { QOS_NAMES } from "./describe";
 import { type Graph, linkError } from "./graph";
+import { PriorityField } from "./PriorityField";
 import { WeekGrid } from "./WeekGrid";
+
+/** The amount a new limit starts with. */
+const INITIAL: Record<LimitName, number> = {
+  rpm: 60,
+  concurrency: 4,
+  budget: 100_000_000,
+  tokens_in: 10_000_000,
+  tokens_out: 1_000_000,
+};
 
 /** The name, and for one of several blocks of a provider also who uses it; `global` of the catalog. */
 function nameIn(graph: Graph, block: Block, catalog: Catalog) {
@@ -85,6 +95,16 @@ export function SidePanel({
     ]
       .filter((link) => linkError(graph, link, catalog) === null)
       .map((link) => ({ link, other })),
+  );
+
+  const limitField = (name: LimitName) => (
+    <LimitField
+      {...LIMITS[name]}
+      inherit
+      value={settings[name]}
+      initial={INITIAL[name]}
+      onChange={(value) => onSettings({ [name]: value })}
+    />
   );
 
   return (
@@ -154,71 +174,20 @@ export function SidePanel({
         </Field>
       )}
 
-      <LimitField
-        label="Requests per minute"
-        unit="count"
-        inherit
-        value={settings.rpm}
-        initial={60}
-        onChange={(rpm) => onSettings({ rpm })}
-      />
-      <LimitField
-        label="Running at once"
-        unit="count"
-        inherit
-        value={settings.concurrency}
-        initial={4}
-        onChange={(concurrency) => onSettings({ concurrency })}
-      />
-      <LimitField
-        label="Budget per month (USD)"
-        unit="usd"
-        inherit
-        value={settings.budget}
-        initial={100_000_000}
-        onChange={(budget) => onSettings({ budget })}
-      />
+      {limitField("rpm")}
+      {limitField("concurrency")}
+      {limitField("budget")}
       <div ref={tokenLimits} className="flex flex-col gap-4">
-        <LimitField
-          label="Input tokens per month"
-          unit="tokens"
-          inherit
-          value={settings.tokens_in}
-          initial={10_000_000}
-          onChange={(tokens_in) => onSettings({ tokens_in })}
-        />
-        <LimitField
-          label="Output tokens per month"
-          unit="tokens"
-          inherit
-          value={settings.tokens_out}
-          initial={1_000_000}
-          onChange={(tokens_out) => onSettings({ tokens_out })}
-        />
+        {limitField("tokens_in")}
+        {limitField("tokens_out")}
       </div>
       <p className="text-label text-muted">A monthly limit set in mid-month counts from now on.</p>
-      <Field label="Priority class" help="Who goes first when all endpoints are full.">
-        {(control) => (
-          <Select
-            value={settings.qos ?? "inherit"}
-            onValueChange={(qos: keyof typeof QOS_NAMES | "inherit") =>
-              onSettings({ qos: qos === "inherit" ? null : qos })
-            }
-          >
-            <SelectTrigger className="w-full" {...control}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="inherit">Inherit</SelectItem>
-              {Object.entries(QOS_NAMES).map(([qos, label]) => (
-                <SelectItem key={qos} value={qos}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-      </Field>
+      <PriorityField
+        className="w-full"
+        inherit
+        value={settings.qos}
+        onChange={(qos) => onSettings({ qos })}
+      />
       <Field label="Time windows">
         {(control) => (
           <Select

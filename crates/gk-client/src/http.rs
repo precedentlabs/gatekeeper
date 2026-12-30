@@ -3,7 +3,7 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use bytes::Bytes;
-use gk_proto::{display, sse::Framer};
+use gk_proto::{JOIN_HOST, TUNNEL_HOST, display, sse::Framer};
 use http::{
     HeaderValue, Method, Request, StatusCode, Uri,
     header::{CONTENT_TYPE, HOST},
@@ -38,20 +38,18 @@ struct Answer {
     _connection: AbortOnDropHandle<hyper::Result<()>>,
 }
 
-/// Sends `method path`, with `body` as JSON, to `host` in the server and decodes the answer of a
-/// 200. The server's error answer is [`ClientError::Refused`], anything else that cannot be
-/// decoded or shown [`ClientError::UnexpectedReply`]. The channel is closed afterwards, also when
-/// this future is dropped.
+/// Posts `body` as JSON to `path` of [`JOIN_HOST`] and decodes the answer of a 200. The server's
+/// error answer is [`ClientError::Refused`], anything else that cannot be decoded or shown
+/// [`ClientError::UnexpectedReply`]. The channel is closed afterwards, also when this future is
+/// dropped.
 pub(super) async fn exchange<T: DeserializeOwned>(
     session: &Session,
-    host: &str,
-    method: Method,
     path: &'static str,
-    body: Option<&(impl Serialize + Sync)>,
+    body: &(impl Serialize + Sync),
 ) -> Result<T, ClientError> {
-    let request = request(method, path, body);
+    let request = request(Method::POST, path, Some(body));
     let answer = async {
-        let mut answer = send(session, host, request).await?;
+        let mut answer = send(session, JOIN_HOST, request).await?;
         decode(&whole(&mut answer.body).await?)
     };
     timeout(REPLY_TIMEOUT, answer)
@@ -67,14 +65,10 @@ pub(super) struct Events {
 }
 
 impl Events {
-    /// Asks for `path`; fails as [`exchange`] does.
-    pub(super) async fn open(
-        session: &Session,
-        host: &str,
-        path: &'static str,
-    ) -> Result<Self, ClientError> {
+    /// Asks for `path` of [`TUNNEL_HOST`]; fails as [`exchange`] does.
+    pub(super) async fn open(session: &Session, path: &'static str) -> Result<Self, ClientError> {
         let request = request(Method::GET, path, None::<&()>);
-        let answer = timeout(REPLY_TIMEOUT, send(session, host, request)).await;
+        let answer = timeout(REPLY_TIMEOUT, send(session, TUNNEL_HOST, request)).await;
         Ok(Self {
             answer: answer.map_err(|_| ClientError::Timeout)??,
             framer: Framer::default(),

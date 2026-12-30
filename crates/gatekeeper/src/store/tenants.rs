@@ -61,11 +61,6 @@ impl TenantUpdate {
 /// Emptied when the tenant is deleted, so the audit log names them without their values.
 const CONTACT_FIELDS: [&str; 4] = ["company", "contact", "email", "note"];
 
-/// [`username::is_valid_slug`] in words, for people.
-pub const SLUG_RULE: &str = "A short name has 1 to 32 characters: a-z, 0-9, dot, hyphen and \
-                             underscore, with a letter or digit first. The names join and service \
-                             are reserved.";
-
 const COLUMNS: &str = "id, slug, created_at, suspended, name, company, contact, email, note, \
                        ends_at, max_users, max_connections, max_providers, public_only";
 
@@ -157,7 +152,7 @@ pub fn create(
     terms: &TenantUpdate,
 ) -> Result<i64, ApiError> {
     if !username::is_valid_slug(slug) {
-        return Err(ApiError::InvalidRequest(SLUG_RULE));
+        return Err(ApiError::InvalidRequest(username::SLUG_RULE));
     }
     // The rest comes with the terms.
     let insert = "INSERT INTO tenant (slug, name, company, contact, email, note, created_at, \

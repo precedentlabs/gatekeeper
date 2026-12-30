@@ -1,4 +1,3 @@
-import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
 import { toast } from "@gatekeeper/shared/components/toast";
@@ -15,6 +14,7 @@ import {
   useSettings,
 } from "../../../api/settings";
 import { isWholeNumber, WholeNumberField } from "../../../limits/WholeNumberField";
+import { SaveRow } from "./SaveRow";
 
 const MIN = 30;
 const MAX = 3650;
@@ -110,12 +110,7 @@ function RetentionForm({ stored, refetch }: RetentionFormProps) {
           onChange={(changed) => setInput({ ...input, [days]: changed })}
         />
       ))}
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" variant="primary" disabled={!valid || unchanged || busy}>
-          Save
-        </Button>
-        <span className="text-label text-muted">Changes are written to the audit log.</span>
-      </div>
+      <SaveRow disabled={!valid || unchanged || busy} />
       <ConfirmDialog
         open={preview !== undefined}
         onOpenChange={() => setPreview(undefined)}

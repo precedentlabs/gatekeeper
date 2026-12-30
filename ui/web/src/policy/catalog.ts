@@ -73,9 +73,6 @@ export const toCatalog = (
 export const grantableModels = (catalog: Catalog, providerId: number): CatalogModel[] =>
   [...catalog.models.values()].filter((m) => m.provider_id === providerId && !m.withheld);
 
-/** Whether the user's end date has come. */
-export const isAccessOver = ({ ends_at }: User) => isOver(ends_at);
-
 const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 /** `detail` starts with the kind, such as "Group · 2 members"; `global` as in the catalog. */
@@ -87,7 +84,7 @@ export function describeTarget(
     case "user": {
       const user = catalog.users.get(target.user_id);
       if (!user) return { name: "Deleted user", detail: "User" };
-      const state = user.enabled && !isAccessOver(user) ? "" : " · disabled";
+      const state = user.enabled && !isOver(user.ends_at) ? "" : " · disabled";
       return { name: user.display_name || user.username, detail: `User · ${user.username}${state}` };
     }
     case "group": {

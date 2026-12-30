@@ -10,6 +10,7 @@ import {
 import { type ReactNode, useState } from "react";
 
 import { Loaded } from "../api/Loaded";
+import { useIsService } from "../api/scope";
 import { type Range, type ReportGroup, useUsage } from "../api/usage";
 import { RangePicker, rangeLabel } from "./RangePicker";
 import { nameOf } from "./series";
@@ -20,8 +21,6 @@ import { UsageFigures } from "./UsageFigures";
 type UsageViewProps<G extends ReportGroup> = {
   /** The groupings to choose from by their names; the first is chosen at the start. */
   groups: Record<G, string>;
-  /** The report comes from the service's ledger: whole days, and no waiting times. */
-  ledger?: boolean;
   /** What to call the tenants, by slug; a key that is not in it shows as it is. */
   tenantNames?: ReadonlyMap<string, string>;
   /** Places the choices and the report. */
@@ -31,7 +30,6 @@ type UsageViewProps<G extends ReportGroup> = {
 /** The usage of the page's scope over a range, split by one of `groups`. */
 export function UsageView<G extends ReportGroup>({
   groups,
-  ledger,
   tenantNames,
   children,
 }: UsageViewProps<G>) {
@@ -39,7 +37,9 @@ export function UsageView<G extends ReportGroup>({
   const [group, setGroup] = useState(() => Object.keys(groups)[0] as G);
   /** The one row the figures and charts are narrowed to. */
   const [only, setOnly] = useState<UsageBucket["key"]>();
-  const usage = useUsage(range, group, ledger);
+  const usage = useUsage(range, group);
+  /** The service's report comes from its ledger: whole days, and no waiting times. */
+  const ledger = useIsService();
   const labelOf = (key: UsageBucket["key"]) =>
     (group === "tenant" && key !== null && tenantNames?.get(key)) || nameOf(key);
 

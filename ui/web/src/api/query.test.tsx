@@ -1,24 +1,17 @@
 // @vitest-environment jsdom
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { onlineManager } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 
+import { inScope } from "../test-queries";
 import { api } from "./client";
 import { queryClient } from "./query";
 import { useCreateInvite, useDeleteUser, useUsers } from "./users";
 
-const wrapper = ({ children }: { children: ReactNode }) => (
-  <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-);
+const wrapper = inScope();
 
-afterEach(() => {
-  cleanup();
-  onlineManager.setOnline(true);
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
+afterEach(() => onlineManager.setOnline(true));
 
 test.each([true, false])(
   "reads and writes go out at once and a write refreshes what is on screen, online: %s",

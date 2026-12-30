@@ -174,7 +174,7 @@ async fn discover_realm(state: &AppState) {
 async fn discover_all(state: &AppState) -> Result<(), ApiError> {
     // Puts changes into force whose own reload failed.
     state.reload().await?;
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let endpoints = state
         .db
         .read(move |conn| providers::upstreams(conn, &cipher))
@@ -199,7 +199,7 @@ async fn discover_all(state: &AppState) -> Result<(), ApiError> {
 }
 
 async fn load(state: &AppState, endpoint_id: i64) -> Result<Endpoint, ApiError> {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     state
         .db
         .read(move |conn| providers::upstream(conn, &cipher, endpoint_id))
@@ -373,7 +373,7 @@ mod tests {
     ) -> i64 {
         let provider = add_provider(&state.db, "local").await;
         let base_url = base_url.to_owned();
-        let cipher = Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(&state.db, move |t| {
             let mut new = EndpointUpdate {
                 base_url: &base_url,

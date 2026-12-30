@@ -231,11 +231,9 @@ async fn invite(
         let new = NewInvite {
             user_id,
             is_admin,
-            tenant: &state.standing.load().slug,
-            address: &state.shared.public_address.load(),
-            host_fingerprint: state.shared.host_fingerprint,
+            origin: state.invite_origin(),
         };
-        let created = invites::create(t, now, actor, &new)?;
+        let created = invites::create(t, now, actor, new)?;
         Ok(InviteCreated {
             invite: created.invite.encode(),
             expires_at: created.expires_at.as_millisecond(),

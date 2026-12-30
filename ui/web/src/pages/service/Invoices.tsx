@@ -25,6 +25,7 @@ import { invoicesCsvUrl, useInvoices } from "../../api/invoices";
 import { Loaded } from "../../api/Loaded";
 import { useTenants } from "../../api/tenants";
 import { UsageView } from "../../charts/UsageView";
+import { sumFields } from "../../sum-fields";
 
 /** The value of "All tenants": no slug has this character. */
 const ALL = "*";
@@ -41,7 +42,9 @@ const COUNTS = [
 ] as const;
 const OVERVIEW = COUNTS.slice(0, 2);
 
-type Sums = Record<(typeof COUNTS)[number][0] | "cost_nusd", number>;
+const SUMMED = [...COUNTS.map(([field]) => field), "cost_nusd"] as const;
+
+type Sums = Record<(typeof SUMMED)[number], number>;
 
 /** A total is rounded to cents; a row shows its nano-USD to the last digit. */
 const totalUsd = nanoUsdFormat(2);
@@ -68,22 +71,7 @@ function lastMonths(now: number) {
   );
 }
 
-function sum(rows: Sums[]): Sums {
-  const total = {
-    requests: 0,
-    estimated: 0,
-    tok_in: 0,
-    tok_cache_read: 0,
-    tok_cache_write: 0,
-    tok_out: 0,
-    cost_nusd: 0,
-  };
-  for (const row of rows) {
-    for (const [field] of COUNTS) total[field] += row[field];
-    total.cost_nusd += row.cost_nusd;
-  }
-  return total;
-}
+const sum = (rows: Sums[]): Sums => sumFields(rows, SUMMED);
 
 const Heads = ({ columns }: { columns: readonly (typeof COUNTS)[number][] }) => (
   <>
@@ -286,7 +274,7 @@ export function Invoices() {
           );
         }}
       </Loaded>
-      <UsageView groups={GROUPS} ledger tenantNames={labels}>
+      <UsageView groups={GROUPS} tenantNames={labels}>
         {(choices, report) => (
           <section aria-labelledby="usage-over-time" className="mt-3 flex flex-col gap-5">
             <header className="flex flex-wrap items-center gap-3">

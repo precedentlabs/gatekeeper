@@ -1,7 +1,7 @@
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { cn } from "@gatekeeper/shared/cn";
 
-import type { LimitView, MonthlyView } from "./view";
+import { INK, type LimitView, type MonthlyView } from "./view";
 
 const FILL = { neutral: "bg-accent", warning: "bg-warning", danger: "bg-danger" };
 
@@ -31,3 +31,14 @@ export function AlertTag({ alert, tone, className }: AlertTagProps) {
     </Badge>
   );
 }
+
+export type LimitAmountProps = LimitView & { alert?: MonthlyView["alert"] };
+
+/** A limit as a column: how much of it is used, the bar unless there is no limit, and its alert. */
+export const LimitAmount = ({ text, filled, tone, alert }: LimitAmountProps) => (
+  <>
+    <span className={cn("wrap-anywhere", INK[tone])}>{text}</span>
+    {filled !== null && <Meter filled={filled} tone={tone} />}
+    {alert && <AlertTag alert={alert} tone={tone} className="self-start" />}
+  </>
+);

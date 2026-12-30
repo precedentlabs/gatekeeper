@@ -285,7 +285,7 @@ async fn create_endpoint(
     JsonBody(new): JsonBody<NewEndpoint>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let update = new.endpoint.update(&cipher);
         providers::create_endpoint(t, now, actor, new.provider_id, &update)
@@ -300,7 +300,7 @@ async fn update_endpoint(
     JsonBody(input): JsonBody<EndpointInput>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         providers::update_endpoint(t, now, actor, id, &input.update(&cipher)).map(|()| id)
     };

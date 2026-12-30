@@ -6,7 +6,7 @@ use http::HeaderValue;
 use jiff::Timestamp;
 use rusqlite::{Statement, Transaction, named_params};
 
-use super::monthly_use::{self, Charged};
+use super::monthly_use::{self, Additions, Charged};
 use crate::{
     audit,
     catalog::{Endpoint, Model},
@@ -56,11 +56,13 @@ pub struct Completion {
 
 pub fn insert(transaction: &Transaction<'_>, completions: &[Completion]) -> rusqlite::Result<()> {
     let mut statement = transaction.prepare_cached(INSERT)?;
+    let mut additions = Additions::default();
     for completion in completions {
         insert_one(&mut statement, completion)?;
-        monthly_use::record(transaction, completion)?;
+        additions.add(&completion.charged);
+        monthly_use::audit_crossed(transaction, completion)?;
     }
-    Ok(())
+    additions.write(transaction)
 }
 
 fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlite::Result<()> {

@@ -191,8 +191,6 @@ fn audited<'a>(change: Change<'a>, actor: Actor<'_>, user_id: i64) -> Change<'a>
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::{
         super::{
             providers::{self, OnNewHost},
@@ -208,7 +206,7 @@ mod tests {
 
     /// The user's list as (provider id, name, set at).
     async fn listed(state: &AppState, user_id: i64) -> Vec<(i64, String, Option<i64>)> {
-        let cipher = Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         let listed = state
             .db
             .read(move |conn| list(conn, &cipher, user_id))
@@ -303,7 +301,7 @@ mod tests {
         }
         let gone = write(db, move |t| remove(t, NOW, ADMIN, alice, openai));
         assert!(matches!(gone.await, Err(ApiError::NotFound)), "no token");
-        let cipher = Arc::clone(cipher);
+        let cipher = cipher.clone();
         let unknown = db.read(move |conn| list(conn, &cipher, 99));
         assert!(matches!(unknown.await, Err(ApiError::NotFound)), "no user");
         assert_eq!(ids(db, "user_token").await, [0; 0]);

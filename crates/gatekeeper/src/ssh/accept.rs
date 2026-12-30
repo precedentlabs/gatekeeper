@@ -24,8 +24,7 @@ use super::{Channels, Handler, Login, Server};
 use crate::{
     attempts::network,
     audit::{Actor, Event, Kind, REASON, Severity},
-    end_date,
-    store::keys,
+    store::{keys, users::Barred},
 };
 
 /// The clients of a class all join at the same moment, from one address.
@@ -241,13 +240,15 @@ impl Connection {
                 let fingerprint = Arc::clone(&login.identity.key_fingerprint);
                 let owner = state.db.read(move |conn| keys::owner(conn, &fingerprint));
                 let now = Timestamp::now();
-                match (state.refusal(now), owner.await) {
+                let owner = owner.await.ok().flatten();
+                match (
+                    state.refusal(now),
+                    owner.and_then(|owner| owner.barred(now)),
+                ) {
                     (Some(refusal), _) => refusal.reason(),
-                    (None, Ok(Some(owner))) if !owner.enabled => "disabled",
-                    (None, Ok(Some(owner))) if end_date::is_over(owner.ends_at, now) => {
-                        "access_ended"
-                    }
-                    _ => "key_removed",
+                    (None, Some(Barred::Disabled)) => "disabled",
+                    (None, Some(Barred::AccessEnded)) => "access_ended",
+                    (None, None) => "key_removed",
                 }
             }
         };

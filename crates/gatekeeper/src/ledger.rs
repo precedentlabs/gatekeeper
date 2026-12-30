@@ -21,7 +21,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     db::{DATABASE_WITHIN, Db},
-    realm::Realm,
     state::AsyncLock,
     store::{
         ledger::{self, Batch, Key, Used},
@@ -69,16 +68,14 @@ impl Ledger {
     /// Adds a request to a global model at its end, to the day on which it was let through. As in
     /// usage reports, a call that only counts tokens is no request to a model.
     pub fn add(&self, completion: &Completion) {
-        let (Realm::Tenant(tenant), Some(global)) =
-            (completion.identity.realm, &completion.model.global)
-        else {
+        let Some(global) = &completion.model.global else {
             return;
         };
         if completion.api == COUNT_TOKENS {
             return;
         }
         let key = Key {
-            tenant,
+            tenant: global.assignment.tenant_id,
             day: self.zone.to_datetime(completion.ts).date(),
             provider: global.provider_id,
             model: global.model_id,
@@ -230,7 +227,7 @@ mod tests {
         let own = completion();
         let model = own
             .model
-            .assigned([5, 6], &assignments::testing::unlimited(5));
+            .assigned([5, 6], &assignments::testing::unlimited(1, 5));
         Completion {
             ts: time.parse().expect("a time"),
             model: Arc::new(model),
@@ -313,11 +310,7 @@ mod tests {
         let service = service(&dir);
         let ledger = &service.shared.ledger;
         let stop = CancellationToken::new();
-        let (release, is_released) = std::sync::mpsc::channel::<()>();
-        ledger.db.write_detached("a test", move |_| {
-            let _ = is_released.recv();
-            Ok(())
-        });
+        let release = ledger.db.hold_writes();
         let requests = async {
             ledger.add(&request("2027-01-05T00:00:00Z", u64::MAX));
             until(|| ledger.pending.lock().is_empty()).await;
@@ -350,11 +343,9 @@ mod tests {
         let lines = |text: &str| log.text().lines().filter(|l| l.contains(text)).count();
         let causes = || ["the database is busy", "the disk is full"].map(lines);
 
-        let (release, is_released) = std::sync::mpsc::channel::<()>();
-        ledger.db.write_detached("a test", move |t| {
-            let _ = is_released.recv();
-            t.execute_batch(FULL)
-        });
+        let release = ledger.db.hold_writes();
+        let fill = |t: &rusqlite::Transaction<'_>| t.execute_batch(FULL);
+        ledger.db.write_detached("a test", fill);
         ledger.add(&request("2027-01-05T00:00:00Z", 1));
         let slow = async {
             until(|| ledger.pending.lock().is_empty()).await;

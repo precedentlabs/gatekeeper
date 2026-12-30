@@ -3,20 +3,14 @@
 use std::{io::Write, path::PathBuf};
 
 use anyhow::Context as _;
-use gk_proto::{crypto, login, username};
-use jiff::Timestamp;
+use gk_proto::{login, username};
 
 use super::invite;
 use crate::{
-    audit::Actor,
     config::{Config, PublicAddress},
     error::ApiError,
     files::{self, FirstTenant},
-    realm::Realm,
-    store::{
-        invites::{self, NewInvite},
-        tenants, users,
-    },
+    store::tenants,
 };
 
 /// Create a new server: config, keys, databases, the first service admin and the first
@@ -53,7 +47,7 @@ fn parse_slug(slug: &str) -> Result<String, &'static str> {
     if username::is_valid_slug(slug) {
         Ok(slug.to_owned())
     } else {
-        Err(tenants::SLUG_RULE)
+        Err(username::SLUG_RULE)
     }
 }
 
@@ -90,22 +84,9 @@ impl Args {
         };
         files::create(&config, &first)?;
 
-        let host_fingerprint = crypto::fingerprint(files::host_key(&config)?.public_key());
-        let db = files::database(&config, Realm::Service)?;
-        let created = db.write(move |transaction| {
-            let (now, actor) = (Timestamp::now(), Actor::default());
-            let names = (&*self.admin, &*self.admin, None);
-            let user_id = users::create(transaction, now, actor, names, None)?;
-            let new = NewInvite {
-                user_id,
-                is_admin: true,
-                tenant: login::SERVICE,
-                address: &config.public_address,
-                host_fingerprint,
-            };
-            invites::create(transaction, now, actor, &new)
-        });
-        invite::print(out, &created.await?)
+        let login = login::format(login::SERVICE, &self.admin);
+        let (created, _) = invite::create(&config, &login, true).await?;
+        invite::print(out, &login, &created)
     }
 }
 

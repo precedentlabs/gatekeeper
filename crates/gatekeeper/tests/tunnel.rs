@@ -30,8 +30,8 @@ use gk_proto::{
     invite::{Invite, InviteFor},
 };
 use harness::{
-    Client, Server, audit as audit_of, detail, in_time, is_failed, new_key, new_profile, refusal,
-    until, within, write,
+    Client, Server, audit as audit_of, detail, in_time, is_failed, management::user_change,
+    new_key, new_profile, refusal, until, within, write,
 };
 use http::{
     Method,
@@ -1297,9 +1297,7 @@ async fn tenants_with_the_same_names_and_ids_see_only_their_own() {
             assert_eq!(is_foreign, [false, false], "{path}: {answer}");
         }
     }
-    let change = serde_json::json!(
-        {"display_name": "", "enabled": false, "ends_at": null, "group_ids": []}
-    );
+    let change = user_change(false, None);
     let other = server.connect("a/bob", false).await;
     let bob = server.user("a/bob").await;
     let disabled = clients[0]
@@ -1315,7 +1313,7 @@ async fn tenants_with_the_same_names_and_ids_see_only_their_own() {
     let sealed = "SELECT api_key_enc FROM endpoint WHERE id = 1";
     let sealed: String = write(&a, move |t| Ok(t.query_row(sealed, [], |r| r.get(0))?)).await;
     for (state, is_usable) in [(&a, true), (&b, false)] {
-        let (cipher, sealed) = (Arc::clone(&state.cipher), sealed.clone());
+        let (cipher, sealed) = (state.cipher.clone(), sealed.clone());
         let upstream = write(state, move |t| {
             t.execute(
                 "UPDATE endpoint SET api_key_enc = ?1, auth_style = 'bearer'",

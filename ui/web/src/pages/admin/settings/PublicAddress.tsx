@@ -10,6 +10,7 @@ import { useState } from "react";
 import type { ApiError } from "../../../api/client";
 import { Loaded } from "../../../api/Loaded";
 import { useSaveSettings, useServiceSettings } from "../../../api/settings";
+import { SaveRow } from "./SaveRow";
 
 function AddressForm({ stored }: { stored: ServiceSettings }) {
   const effective = stored.public_address ?? stored.config_public_address;
@@ -78,15 +79,11 @@ function AddressForm({ stored }: { stored: ServiceSettings }) {
         Invites created from now on carry this address. Existing invites and connections already set
         up keep the old address; users change it in their client.
       </p>
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" variant="primary" disabled={address === effective || save.isPending}>
-          Save
-        </Button>
+      <SaveRow disabled={address === effective || save.isPending}>
         <Button disabled={fromConfig || save.isPending} onClick={() => void apply(null)}>
           Use the config file's value
         </Button>
-        <span className="text-label text-muted">Changes are written to the audit log.</span>
-      </div>
+      </SaveRow>
     </form>
   );
 }

@@ -3,6 +3,11 @@
 /// The most characters of a name that is chosen for people, such as an organization's.
 pub const NAME_CHARS: usize = 100;
 
+/// Whether `text` has at most `max` characters and none that [`is_unsafe`]. It may be empty.
+pub fn is_valid_name(text: &str, max: usize) -> bool {
+    text.chars().count() <= max && !text.contains(is_unsafe)
+}
+
 /// Whether `c` could make displayed text look like something else: a control character, a line
 /// separator or a Unicode format character (`Cf`), which is invisible or reorders its line.
 pub fn is_unsafe(c: char) -> bool {

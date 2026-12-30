@@ -17,6 +17,7 @@ pub struct MasterKey(Arc<RandomizedNonceKey>);
 
 /// Seals and opens the API keys and user tokens of one realm with the [`MasterKey`]. What it seals
 /// is of no use in the database of another realm.
+#[derive(Clone)]
 pub struct Cipher {
     key: Arc<RandomizedNonceKey>,
     realm: Realm,

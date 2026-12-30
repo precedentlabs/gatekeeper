@@ -15,6 +15,7 @@ import { formatCount, formatDate, formatDateTime } from "@gatekeeper/shared/form
 import { Loaded } from "../../../api/Loaded";
 import { useCloseSeatInvite, useSeatInvites } from "../../../api/seats";
 import { isOver } from "../../../end-date/EndDateField";
+import { GroupBadges } from "./GroupBadges";
 
 /** Why nobody else can join with a code, in the order the server refuses it; `null` while one can. */
 function overOf({ closed_at, expires_at, access_ends_at, used, seats }: SeatInvite) {
@@ -52,12 +53,7 @@ export function SeatInvites({ groupName }: { groupName: Map<number, string> }) {
           )}
         </TableCell>
         <TableCell className="min-w-24 whitespace-normal">
-          <div className="flex flex-wrap gap-1">
-            {code.group_ids.map((id) => (
-              <Badge key={id} className="wrap-anywhere whitespace-normal">{groupName.get(id)}</Badge>
-            ))}
-            {code.group_ids.length === 0 && <span className="text-muted">none</span>}
-          </div>
+          <GroupBadges ids={code.group_ids} names={groupName} empty="none" />
         </TableCell>
         <TableCell className="min-w-36 whitespace-normal">
           {code.joined.length === 0 ? (

@@ -32,7 +32,7 @@ pub struct Snapshot {
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,
     /// From how many percent of a policy's monthly limit on to warn.
     pub warn_percent: u8,
-    /// The name of what each block stands for.
+    /// The name of what each block with a monthly limit stands for.
     pub block_names: HashMap<Uuid, String>,
     /// The mirrored providers of a tenant, as (id at the service, id in the tenant), in the order of
     /// [`mirror::list`].
@@ -65,7 +65,8 @@ impl Snapshot {
                 .collect(),
         };
         let mut block_names = HashMap::default();
-        for block in policies.policies.iter().flat_map(|policy| &policy.blocks) {
+        let blocks = policies.policies.iter().flat_map(|policy| &policy.blocks);
+        for block in blocks.filter(|block| block.settings.has_monthly_limit()) {
             if let Some(name) = policies::target_name(conn, block.target)? {
                 block_names.insert(block.id, name);
             }
@@ -156,23 +157,23 @@ impl Globals {
         })
     }
 
-    /// Whether the realm may use a model of its catalog now; its own ones always.
-    pub fn is_offered(&self, realm: Realm, model: &Model) -> bool {
-        match (realm, &model.global) {
-            (Realm::Tenant(tenant), Some(global)) => {
-                self.find_offer(tenant, global.model_id).is_some()
-            }
-            _ => true,
-        }
+    /// Whether a realm may still use a model of its catalog; its own ones always.
+    pub fn is_offered(&self, model: &Model) -> bool {
+        let global = model.global.as_ref();
+        global.is_none_or(|global| {
+            self.find_offer(global.assignment.tenant_id, global.model_id)
+                .is_some()
+        })
     }
 
-    /// A model of the realm's catalog with the assignment, prices and endpoints that are in force
+    /// A model of a realm's catalog with the assignment, prices and endpoints that are in force
     /// now, however old the catalog is. `None` if the realm may not use it any more.
-    pub fn in_force(&self, realm: Realm, model: &Arc<Model>) -> Option<Arc<Model>> {
-        let (Realm::Tenant(tenant), Some(global)) = (realm, &model.global) else {
+    pub fn in_force(&self, model: &Arc<Model>) -> Option<Arc<Model>> {
+        let Some(global) = &model.global else {
             return Some(Arc::clone(model));
         };
-        let (assignment, of_service) = self.find_offer(tenant, global.model_id)?;
+        let (assignment, of_service) =
+            self.find_offer(global.assignment.tenant_id, global.model_id)?;
         // Each state of the service has assignments of its own.
         Some(if Arc::ptr_eq(assignment, &global.assignment) {
             Arc::clone(model)

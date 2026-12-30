@@ -2,27 +2,19 @@
 import type { OnNewHost, Provider } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
-import { queryClient } from "../../api/query";
+import { inScope } from "../../test-queries";
 import { Groups } from "./Groups";
 import { Providers } from "./Providers";
 import { Users } from "./Users";
 import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog } from "./providers/ModelDialog";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
-const show = (node: ReactNode) =>
-  render(<QueryClientProvider client={queryClient}>{node}</QueryClientProvider>);
+const show = (node: ReactNode) => render(node, { wrapper: inScope() });
 
 test("publishing again after refused prices makes no second model", async () => {
   const sent: string[] = [];

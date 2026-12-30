@@ -17,7 +17,7 @@ use gk_client::{
     tunnel::{Tunnel, TunnelState},
 };
 use gk_proto::{
-    invite::{Invite, InviteFor, is_valid_address},
+    invite::{Invite, is_valid_address},
     join::Person,
     limits::MonthlyLimit,
     login, username,
@@ -264,12 +264,7 @@ impl Connections {
     ) -> Result<InvitePreview, AppError> {
         let dir = self.dir.clone();
         let name = default_name(&invite);
-        let (username, is_admin) = match invite.kind {
-            InviteFor::Person { username, is_admin } => {
-                (Some(login::format(&invite.tenant, &username)), is_admin)
-            }
-            InviteFor::Seat => (None, false),
-        };
+        let (username, is_admin) = (invite.login(), invite.is_admin());
         let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
             organization,
@@ -287,8 +282,7 @@ impl Connections {
     /// Redeems an invite, saves the connection and starts it. Returns what [`Self::connect`] does.
     pub async fn join(&self, new: NewConnection) -> Result<bool, AppError> {
         let invite = Invite::decode(new.invite.as_str())?;
-        let is_admin = matches!(invite.kind, InviteFor::Person { is_admin: true, .. });
-        if new.remember && is_admin {
+        if new.remember && invite.is_admin() {
             return Err(AppError::AdminPassphrase);
         }
         let person = new.person.as_ref();
@@ -655,7 +649,7 @@ async fn blocking<T: Send + 'static>(
 mod tests {
     use std::time::Duration;
 
-    use gk_proto::{crypto, private_file};
+    use gk_proto::{crypto, invite::InviteFor, private_file};
     use russh::keys::ssh_key::LineEnding;
     use serde_json::{Value, from_value, json, to_string};
     use tokio::{

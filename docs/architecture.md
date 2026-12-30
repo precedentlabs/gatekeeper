@@ -150,8 +150,8 @@ None. The pinned seams below take its place.
 | `web/src/api/` | fetch wrapper (CSRF header), query hooks |
 | `web/src/pages/user/`, `pages/admin/`, `pages/service/` | One file per page; `service/Opened` frames a tenant's admin pages for a service admin |
 | `web/src/charts/` | Usage range picker, series, axis ticks, charts, totals and `UsageView`, the usage report of both usage views |
-| `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `WeekGrid` |
-| `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value. `WholeNumberField`: a whole number in a range. The caller's monthly limits: `Banner` above every page, `MonthlyLimits` on the overview; `Meter`, the bar of a limit; `view.ts`, how a limit and its state look and read |
+| `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `PriorityField`, `WeekGrid` |
+| `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value. `names.ts`: what the limits of a block and an assignment are called and count. `WholeNumberField`: a whole number in a range; `WarningLevelField`, one of them. The caller's monthly limits: `Banner` above every page, `MonthlyLimits` on the overview; `Meter`, the bar of a limit, and `LimitAmount`, it with the amounts; `view.ts`, how a limit and its state look and read |
 | `web/src/end-date/` | `EndDateField`: the last day of an access that ends, a user's or a tenant's, and `endsAt`, the time it stands for; `isOver`, whether an end date has come |
 | `desktop/src/` | Connections, add, edit |
 | `desktop/src-tauri/src/{main,commands,connections,error,notices,tray,window,secrets}.rs` | Commands, tunnels and profiles, notices of monthly limits, tray, close behaviour, keychain |
@@ -206,7 +206,7 @@ impl Db {
 }
 
 // gatekeeper: state
-pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Arc<Cipher>,
+pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
     pub host_fingerprint: Fingerprint,        // goes into every invite
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
     pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
@@ -215,7 +215,7 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
     pub warn_percent: u8,
-    pub block_names: HashMap<Uuid, String>,            // what each block stands for
+    pub block_names: HashMap<Uuid, String>,            // what each block with a monthly limit stands for
     pub mirrored: Vec<(i64, i64)> }                    // (id at the service, id in the tenant); empty for the service
 impl Snapshot { pub fn user_token(&self, user: i64, model: &Model) -> Result<Option<&Arc<UserToken>>, ApiError>; } // the one decider; section 8
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
@@ -877,7 +877,7 @@ pub enum Scope { User(i64), Group(i64) }
 
 pub fn admit(&self, c: &Counters, user: i64, model: i64, assigned: Option<&Assigned>, now: Timestamp) -> Result<Permit, Denial>;
 impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;   // no allocation when nothing is crossed
-              pub fn charges(&self) -> [Option<(Counted, Month)>; 3]; }               // what tenant.db stores
+              pub fn charges(&self) -> Monthly<Option<(Counted, Month)>>; }           // what tenant.db stores
 pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64, pub month: Month }
 impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
 Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool }
@@ -964,6 +964,7 @@ CREATE TABLE seat_invite_group (invite_id INTEGER NOT NULL REFERENCES seat_invit
   group_id INTEGER NOT NULL REFERENCES grp (id) ON DELETE CASCADE, PRIMARY KEY (invite_id, group_id)) STRICT, WITHOUT ROWID;
 CREATE TABLE seat (id INTEGER PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
   user_id INTEGER REFERENCES user (id) ON DELETE SET NULL, username TEXT NOT NULL, joined_at INTEGER NOT NULL) STRICT;
+CREATE INDEX seat_invite_id ON seat (invite_id);
 ```
 
 `schema/service.sql`, after the base:

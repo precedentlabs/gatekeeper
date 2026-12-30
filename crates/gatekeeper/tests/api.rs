@@ -25,7 +25,7 @@ use gk_proto::{
 use harness::{
     Server, detail,
     gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
-    management::{ADMIN_ROUTES, call, delete, fixture, get, post, put, refused},
+    management::{ADMIN_ROUTES, call, delete, fixture, get, post, put, refused, user_change},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
     within,
@@ -717,7 +717,7 @@ async fn disabling_and_deleting_cut_the_tunnel_at_once() {
     let admin = server.connect("alice", true).await;
     let names = ["disabled", "deleted", "keyless"];
     let _clients = join_all(names.map(|name| server.connect(name, false))).await;
-    let disable = json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
+    let disable = user_change(false, None);
     for (n, name) in (1..).zip(names) {
         let id = server.user(name).await;
         let path = format!("admin/users/{id}");
@@ -769,7 +769,7 @@ async fn a_tunnel_closes_when_the_access_of_its_user_ends() {
     let _carol = server.connect("carol", false).await;
     let [bob, carol] = [server.user("bob").await, server.user("carol").await];
     let until_then = async |user: i64, end: i64| {
-        let change = json!({"display_name": "", "enabled": true, "ends_at": end, "group_ids": []});
+        let change = user_change(true, Some(end));
         let saved = put(&admin, &format!("admin/users/{user}"), &change).await;
         assert_eq!(saved["ends_at"], end);
     };
@@ -815,8 +815,7 @@ async fn a_change_takes_effect_when_its_sender_leaves_at_once() {
         let keys = get(&admin, &path).await;
         format!("{path}/{}", keys[0]["id"])
     };
-    let disable =
-        json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []}).to_string();
+    let disable = user_change(false, None).to_string();
     for (n, sender, method, path, body, is_done) in [
         (
             1,
@@ -916,8 +915,7 @@ async fn admins_who_end_their_own_connection_get_the_answer_first() {
             }
             "keyless" => delete(&own, &key).await,
             "disabled" => {
-                let change =
-                    json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
+                let change = user_change(false, None);
                 assert_eq!(put(&own, &user, &change).await["enabled"], false);
             }
             _ => delete(&own, &user).await,
@@ -1019,8 +1017,7 @@ fn reports_cannot_keep_a_disabled_user_connected() {
         })
         .await;
 
-        let disable =
-            json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
+        let disable = user_change(false, None);
         let cut = async {
             bob.reached("cut off", |state| *state != TunnelState::Connected)
                 .await;

@@ -1,5 +1,4 @@
 import type { Group, User } from "@gatekeeper/shared/api";
-import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card } from "@gatekeeper/shared/components/card";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
@@ -21,7 +20,8 @@ import { Loaded } from "../../api/Loaded";
 import { useGroups } from "../../api/groups";
 import { useUpdateUser, useUsers } from "../../api/users";
 import { useIsService } from "../../api/scope";
-import { isAccessOver } from "../../policy/catalog";
+import { isOver } from "../../end-date/EndDateField";
+import { GroupBadges } from "./users/GroupBadges";
 import { InviteDialog } from "./users/InviteDialog";
 import { InvitePeople, type SeatCode, SeatCodeDialog } from "./users/InvitePeople";
 import { NewUserDialog } from "./users/NewUserDialog";
@@ -80,11 +80,7 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
                 </TableCell>
                 {!isOfService && (
                   <TableCell className="whitespace-normal">
-                    <div className="flex flex-wrap gap-1">
-                      {user.group_ids.map((id) => (
-                        <Badge key={id} className="wrap-anywhere whitespace-normal">{groupName.get(id)}</Badge>
-                      ))}
-                    </div>
+                    <GroupBadges ids={user.group_ids} names={groupName} />
                   </TableCell>
                 )}
                 <TableCell>{formatDate(user.created_at)}</TableCell>
@@ -103,7 +99,7 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
                     />
                     {user.ends_at !== null && (
                       <span className="text-label text-muted">
-                        {isAccessOver(user) ? "Access ended" : "Until"} {formatDate(user.ends_at)}
+                        {isOver(user.ends_at) ? "Access ended" : "Until"} {formatDate(user.ends_at)}
                       </span>
                     )}
                   </div>

@@ -18,7 +18,10 @@ use crate::{
     end_date,
     realm::{Realm, Refusal},
     state::AppState,
-    store::keys::{self, KeyOwner},
+    store::{
+        keys::{self, KeyOwner},
+        users::Barred,
+    },
 };
 
 /// Refused logins from one IP or for one username within [`BURST_WINDOW`] that make a burst.
@@ -43,14 +46,18 @@ fn refusal(
     username: &str,
     now: Timestamp,
 ) -> Option<&'static str> {
-    match owner {
-        None => Some("unknown_key"),
-        Some(owner) if owner.username != username => Some("wrong_user"),
-        Some(owner) if !owner.enabled => Some("user_disabled"),
-        Some(owner) if end_date::is_over(owner.ends_at, now) => Some("access_ended"),
+    let Some(owner) = owner else {
+        return Some("unknown_key");
+    };
+    if owner.username != username {
+        return Some("wrong_user");
+    }
+    match owner.barred(now) {
+        Some(Barred::Disabled) => Some("user_disabled"),
+        Some(Barred::AccessEnded) => Some("access_ended"),
         // Service admins have no everyday keys: there is nothing that one could be used for.
-        Some(owner) if state.realm == Realm::Service && !owner.is_admin => Some("not_an_admin_key"),
-        Some(_) => state.refusal(now).map(Refusal::reason),
+        None if state.realm == Realm::Service && !owner.is_admin => Some("not_an_admin_key"),
+        None => state.refusal(now).map(Refusal::reason),
     }
 }
 

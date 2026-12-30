@@ -20,7 +20,7 @@ pub mod harness;
 /// Seeds models and policies, and reads the file.
 #[cfg(test)]
 pub mod skill {
-    use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
+    use std::{net::SocketAddr, num::NonZeroU32};
 
     use gatekeeper::{
         audit::Actor,
@@ -47,7 +47,7 @@ pub mod skill {
         name: &'static str,
         endpoints: &'static [(&'static [Api], bool)],
     ) -> (i64, i64) {
-        let cipher = Arc::clone(&server.state().cipher);
+        let cipher = server.state().cipher.clone();
         server
             .write(move |t| {
                 let (now, actor) = (Timestamp::now(), Actor::default());

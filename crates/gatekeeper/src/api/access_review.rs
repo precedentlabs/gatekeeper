@@ -108,10 +108,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 async fn review(state: &AppState) -> Result<AccessReview, ApiError> {
     let live = state.live.load_full();
     let globals = state.shared.globals.load_full();
-    let (counters, realm) = (state.counters.clone(), state.realm);
+    let counters = state.counters.clone();
     let review = state.db.read(move |conn| {
         let mut published = by_id(&live.catalog);
-        published.retain(|_, model| globals.is_offered(realm, model));
+        published.retain(|_, model| globals.is_offered(model));
         AccessReview::read(conn, &live, &published, &counters, Timestamp::now())
     });
     review.await

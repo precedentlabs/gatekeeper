@@ -46,45 +46,40 @@ export function resolveRange(range: Range, now: number): UsageQuery {
 }
 
 /**
- * The range for the ledger, which answers with every day of the server that a query touches, whole.
- * It starts and ends half a day around a time within the first and the last of them: the last is now,
- * or 10:00 UTC, when every server from UTC-10 to UTC+13 has the date that was chosen.
+ * What to ask the ledger for, which answers with every day of the server that a query touches, whole:
+ * from a time within the first of them to one within the last. The last is now, or 10:00 UTC, when
+ * every server from UTC-10 to UTC+13 has the date that was chosen.
  */
 function resolveLedgerRange(range: Range, now: number): UsageQuery {
   const [first, last] =
     typeof range === "string"
       ? [now - (DAYS[range] - 1) * 24 * HOUR, now]
       : [Date.parse(range.from) + 10 * HOUR, Date.parse(range.to) + 10 * HOUR];
-  return { from: first - HALF_DAY, to: last + HALF_DAY, bucket: "day" };
+  // The end is not part of the range.
+  return { from: first, to: last + 1, bucket: "day" };
 }
 
-/**
- * A relative range is resolved at every fetch, so a tab left open never shows an old span. `ledger`:
- * the path answers from the service's ledger.
- */
+/** A relative range is resolved at every fetch, so a tab left open never shows an old span. */
 export const useReport = (
   path: "me/usage" | `${Base}usage`,
   range: Range,
   groupBy?: ReportGroup,
-  ledger = false,
 ) =>
   useQuery({
-    queryKey: [path, range, groupBy, ledger],
+    queryKey: [path, range, groupBy],
     queryFn: async ({ signal }): Promise<UsageReport> => {
       const at = Date.now();
-      const query = (ledger ? resolveLedgerRange : resolveRange)(range, at);
-      const params = new URLSearchParams({
-        from: String(ledger ? query.from + HALF_DAY : query.from),
-        // The end is not part of the range.
-        to: String(ledger ? query.to - HALF_DAY + 1 : query.to),
-        bucket: query.bucket,
-      });
+      const ledger = path === "service/usage";
+      const { from, to, bucket } = (ledger ? resolveLedgerRange : resolveRange)(range, at);
+      const params = new URLSearchParams({ from: String(from), to: String(to), bucket });
       if (groupBy) params.set("group_by", groupBy);
       const buckets = await api.get<UsageBucket[]>(`${path}?${params}`, signal);
-      return { ...query, at, buckets };
+      // The ledger's days are whole, so what is shown goes half a day further than the two times.
+      const shown = ledger ? { from: from - HALF_DAY, to: to - 1 + HALF_DAY } : { from, to };
+      return { ...shown, bucket, at, buckets };
     },
     refetchInterval: typeof range === "string" && 60_000,
   });
 
-export const useUsage = (range: Range, groupBy: ReportGroup, ledger?: boolean) =>
-  useReport(`${useContext(ScopeContext)}usage`, range, groupBy, ledger);
+export const useUsage = (range: Range, groupBy: ReportGroup) =>
+  useReport(`${useContext(ScopeContext)}usage`, range, groupBy);

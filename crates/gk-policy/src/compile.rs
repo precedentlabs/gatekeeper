@@ -15,12 +15,9 @@ use crate::{
     counters::Scope,
     describe::Via,
     document::{Block, BlockSettings, Counting, Limit, Policy, PolicySet, Qos, Target, Windows},
-    month::Monthly,
+    month::{Monthly, counted_budget},
     window::Schedule,
 };
-
-/// Policies set budgets in micro-USD, spending is counted in nano-USD.
-pub const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 pub struct Engine;
 
@@ -232,7 +229,7 @@ impl Link<'_> {
         let nearest = [model_block, Some(self.provider), Some(self.subject)];
         let blocks = || nearest.iter().copied().flatten();
         let budget = cap(blocks(), |settings| settings.budget).map(|cap| Cap {
-            max: cap.max.saturating_mul(NANO_PER_MICRO),
+            max: counted_budget(cap.max),
             ..cap
         });
         Some(Path {

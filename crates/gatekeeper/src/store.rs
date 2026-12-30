@@ -174,7 +174,7 @@ fn keep_an_admin(
 /// What tests that need stored data share.
 #[cfg(test)]
 pub mod testing {
-    use std::{num::NonZeroU32, sync::Arc};
+    use std::num::NonZeroU32;
 
     use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
     use gk_proto::crypto;
@@ -184,7 +184,7 @@ pub mod testing {
 
     use super::{
         Actor, ApiError, Event, Map, Severity, Timestamp, Transaction, append,
-        invites::{self, Created, NewInvite},
+        invites::{self, Created, NewInvite, Origin},
         keys::{self, NewKey},
         models::{self, ModelUpdate, ServedBy},
         policies,
@@ -275,11 +275,13 @@ pub mod testing {
             let new = NewInvite {
                 user_id,
                 is_admin,
-                tenant: "acme",
-                address: &"gate.example:2222".parse().expect("valid"),
-                host_fingerprint: crypto::fingerprint(&key()),
+                origin: Origin {
+                    tenant: "acme".to_owned(),
+                    address: "gate.example:2222".parse().expect("valid"),
+                    host_fingerprint: crypto::fingerprint(&key()),
+                },
             };
-            invites::create(t, now, ADMIN, &new)
+            invites::create(t, now, ADMIN, new)
         })
         .await
     }
@@ -328,12 +330,12 @@ pub mod testing {
 
     pub async fn set_token(
         db: &Db,
-        cipher: &Arc<Cipher>,
+        cipher: &Cipher,
         actor: Actor<'static>,
         (user_id, provider_id): (i64, i64),
         token: &'static str,
     ) -> Result<(), ApiError> {
-        let cipher = Arc::clone(cipher);
+        let cipher = cipher.clone();
         write(db, move |t| {
             let new = NewToken {
                 user_id,

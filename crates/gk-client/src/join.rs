@@ -3,12 +3,11 @@
 use std::{io::ErrorKind, net::IpAddr, path::Path, sync::Arc, time::Duration};
 
 use gk_proto::{
-    JOIN_HOST, JOIN_USER, crypto, display,
-    invite::{Invite, InviteFor},
+    JOIN_USER, crypto, display,
+    invite::Invite,
     join::{JoinReply, JoinRequest, Person, Preview, PreviewRequest},
     login,
 };
-use http::Method;
 use russh::keys::PrivateKey;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
@@ -41,9 +40,10 @@ pub fn default_name(invite: &Invite) -> String {
     if invite.tenant == login::SERVICE {
         return format!("{}-{}", invite.host, login::SERVICE);
     }
-    match invite.kind {
-        InviteFor::Person { is_admin: true, .. } => format!("{}-admin", invite.tenant),
-        InviteFor::Person { .. } | InviteFor::Seat => invite.tenant.clone(),
+    if invite.is_admin() {
+        format!("{}-admin", invite.tenant)
+    } else {
+        invite.tenant.clone()
     }
 }
 
@@ -55,11 +55,9 @@ pub async fn look_up(invite: &Invite) -> Result<Preview, ClientError> {
         tenant: invite.tenant.clone(),
         code: invite.code,
     };
-    let path = "/join/preview";
-    let preview: Preview =
-        exchange(&session, JOIN_HOST, Method::POST, path, Some(&request)).await?;
+    let preview: Preview = exchange(&session, "/join/preview", &request).await?;
     let name = preview.organization.as_deref().unwrap_or_default();
-    if name.chars().count() > display::NAME_CHARS || name.contains(display::is_unsafe) {
+    if !display::is_valid_name(name, display::NAME_CHARS) {
         return Err(ClientError::UnexpectedReply);
     }
     Ok(preview)
@@ -77,15 +75,13 @@ pub async fn join(
     passphrase: Option<&str>,
 ) -> Result<Profile, ClientError> {
     let passphrase = passphrase.filter(|passphrase| !passphrase.is_empty());
-    let (username, is_admin) = match (&invite.kind, &person) {
-        (InviteFor::Person { username, is_admin }, _) => (username, *is_admin),
-        (InviteFor::Seat, Some(person)) => (&person.username, false),
-        (InviteFor::Seat, None) => return Err(ClientError::PersonRequired),
-    };
+    let of_seat = || Some(login::format(&invite.tenant, &person.as_ref()?.username));
+    let login = invite.login().or_else(of_seat);
+    let login = login.ok_or(ClientError::PersonRequired)?;
+    let is_admin = invite.is_admin();
     if is_admin && passphrase.is_none() {
         return Err(ClientError::PassphraseRequired);
     }
-    let login = login::format(&invite.tenant, username);
     let id = Uuid::new_v4().to_string();
     let path = key_path(new.dir, &id);
     let (key, key_file) = tokio::task::spawn_blocking({
@@ -104,7 +100,7 @@ pub async fn join(
         person,
     };
     // Sent once: unless the server refuses it, the invite or a seat may be used up.
-    let reply = exchange(&session, JOIN_HOST, Method::POST, "/join", Some(&request)).await;
+    let reply = exchange(&session, "/join", &request).await;
     match reply {
         Ok(JoinReply {
             login: joined,
@@ -178,6 +174,7 @@ fn is_dropped(error: &ClientError) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use gk_proto::invite::InviteFor;
     use russh::keys::ssh_key::Fingerprint;
 
     use super::*;

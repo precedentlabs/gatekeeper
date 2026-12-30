@@ -185,8 +185,7 @@ async fn a_change_of_the_service_is_in_every_tenant_when_it_is_answered() {
     } = &setup;
     let provider = gateway.provider;
     for slug in ["a", "b"] {
-        let path = format!("{}/{provider}", assignments(slug));
-        put(anna, &path, &terms(&json!("all"))).await;
+        setup.assign(slug, json!({})).await;
     }
     let all = |provider: &str, models: [&str; 2]| {
         let models = models.map(str::to_owned);
@@ -256,14 +255,8 @@ async fn a_change_of_the_service_is_in_every_tenant_when_it_is_answered() {
 #[tokio::test]
 async fn a_tenant_admin_cannot_change_a_global_provider_or_model() {
     let setup = Setup::start().await;
-    let Setup {
-        gateway,
-        anna,
-        alice,
-        ..
-    } = &setup;
-    let openai = format!("{}/{}", assignments("a"), gateway.provider);
-    put(anna, &openai, &terms(&json!("all"))).await;
+    let alice = &setup.alice;
+    setup.assign("a", json!({})).await;
     let before = assigned(alice).await;
     let (provider, model) = (&before[0]["id"], &before[0]["models"][0]["id"]);
     let user = &get(alice, "me").await["user_id"];

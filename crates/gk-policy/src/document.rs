@@ -78,6 +78,15 @@ pub struct BlockSettings {
     pub counting: Counting,
 }
 
+impl BlockSettings {
+    pub fn has_monthly_limit(&self) -> bool {
+        let limits = [self.budget, self.tokens_in, self.tokens_out];
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Some(Limit::Max(_))))
+    }
+}
+
 /// `"unlimited"` or a number above 0: no access is expressed by having no path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

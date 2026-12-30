@@ -8,7 +8,7 @@ use std::{
 };
 
 use foldhash::HashMap;
-use gk_policy::{Assigned, Limit, Monthly, Qos, compile::NANO_PER_MICRO};
+use gk_policy::{Assigned, Limit, Monthly, Qos, counted_budget};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,8 @@ use crate::{audit::Actor, catalog::Model, error::ApiError};
 /// A provider that is assigned to a tenant.
 #[derive(Serialize)]
 pub struct Assignment {
+    #[serde(skip)]
+    pub tenant_id: i64,
     pub provider_id: i64,
     /// Its name.
     pub provider: String,
@@ -112,7 +114,7 @@ impl AssignmentUpdate {
             rpm: self.rpm.max(),
             concurrency: self.concurrency.max(),
             monthly: Monthly {
-                budget: budget.map(|budget| budget.saturating_mul(NANO_PER_MICRO)),
+                budget: budget.map(counted_budget),
                 tokens_in: self.tokens_in.max(),
                 tokens_out: self.tokens_out.max(),
             },
@@ -135,14 +137,16 @@ pub fn all(
     ))?;
     let mut rows = rows.query([])?;
     while let Some(row) = rows.next()? {
-        let (terms, provider_id) = (AssignmentUpdate::from_row(conn, row)?, row.get(9)?);
+        let terms = AssignmentUpdate::from_row(conn, row)?;
+        let (tenant_id, provider_id) = (row.get(8)?, row.get(9)?);
         let assignment = Assignment {
+            tenant_id,
             provider_id,
             provider: row.get(10)?,
             limits: terms.limits(provider_id, zone.clone()),
             terms,
         };
-        let of_tenant = assignments.entry(row.get(8)?).or_default();
+        let of_tenant = assignments.entry(tenant_id).or_default();
         of_tenant.push(Arc::new(assignment));
     }
     Ok(assignments)
@@ -259,8 +263,8 @@ fn audited(conn: &Connection, terms: &AssignmentUpdate) -> rusqlite::Result<Valu
 pub mod testing {
     use super::*;
 
-    /// All models of the provider, without a limit.
-    pub fn unlimited(provider_id: i64) -> Arc<Assignment> {
+    /// All models of the provider for the tenant, without a limit.
+    pub fn unlimited(tenant_id: i64, provider_id: i64) -> Arc<Assignment> {
         let terms = AssignmentUpdate {
             models: Models::All,
             rpm: Limit::Unlimited,
@@ -272,6 +276,7 @@ pub mod testing {
             warn_percent: 80,
         };
         Arc::new(Assignment {
+            tenant_id,
             provider_id,
             provider: "p".to_owned(),
             limits: terms.limits(provider_id, TimeZone::UTC),

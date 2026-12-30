@@ -7,7 +7,7 @@ use axum::{
     extract::State,
     routing::{get, post},
 };
-use gk_proto::invite::{Invite, InviteFor};
+use gk_proto::invite::InviteFor;
 use rusqlite::Transaction;
 
 use super::{Commit, Ids, JsonBody, users::InviteCreated};
@@ -35,15 +35,7 @@ async fn create(
     let state = Arc::clone(&commit.state);
     let created = commit.run(move |t, now, actor| {
         let code = seats::create(t, now, actor, &new)?;
-        let address = state.shared.public_address.load();
-        let invite = Invite {
-            host: address.host.clone(),
-            port: address.port,
-            fingerprint: state.shared.host_fingerprint,
-            tenant: state.standing.load().slug.as_ref().to_owned(),
-            code,
-            kind: InviteFor::Seat,
-        };
+        let invite = state.invite_origin().invite(code, InviteFor::Seat);
         Ok(InviteCreated {
             invite: invite.encode(),
             expires_at: new.expires_at,

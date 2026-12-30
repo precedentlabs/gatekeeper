@@ -251,3 +251,4 @@ CREATE TABLE seat (
     username  TEXT NOT NULL,
     joined_at INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX seat_invite_id ON seat (invite_id);

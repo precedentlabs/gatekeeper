@@ -1,4 +1,4 @@
-import type { Assignment, AssignmentInput, Model, Provider, Qos } from "@gatekeeper/shared/api";
+import type { Assignment, AssignmentInput, Model, Provider } from "@gatekeeper/shared/api";
 import { cn } from "@gatekeeper/shared/cn";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
@@ -22,11 +22,13 @@ import { useModels } from "../../api/models";
 import { useProviders } from "../../api/providers";
 import { useAssign, useAssignments, useWithdraw } from "../../api/tenants";
 import { LimitField } from "../../limits/LimitField";
-import { AlertTag, Meter } from "../../limits/Meter";
-import { INK, monthlyAmounts, monthlyView } from "../../limits/view";
-import { WholeNumberField } from "../../limits/WholeNumberField";
+import { LimitAmount } from "../../limits/Meter";
+import { type LimitName, LIMITS, MONTHLY, RATES } from "../../limits/names";
+import { monthlyAmounts, monthlyView } from "../../limits/view";
+import { WarningLevelField } from "../../limits/WarningLevelField";
 import { QOS_NAMES } from "../../policy/describe";
 import { spendsNothing } from "../../policy/graph";
+import { PriorityField } from "../../policy/PriorityField";
 
 /** The terms of a new assignment. */
 const NEW: AssignmentInput = {
@@ -40,20 +42,16 @@ const NEW: AssignmentInput = {
   warn_percent: 80,
 };
 
-const RATES = [
-  ["rpm", "Requests per minute", 60],
-  ["concurrency", "Running at once", 10],
-] as const;
-
 /** What the token limits start with. */
 const TOKEN_LIMITS = { tokens_in: 10_000_000, tokens_out: 2_000_000 };
 
-/** Each monthly limit with the amount a new one starts with. */
-const MONTHLY = [
-  ["budget", "Budget per month (USD)", "usd", 100_000_000],
-  ["tokens_in", "Input tokens per month", "tokens", TOKEN_LIMITS.tokens_in],
-  ["tokens_out", "Output tokens per month", "tokens", TOKEN_LIMITS.tokens_out],
-] as const;
+/** The amount a new limit starts with. */
+const INITIAL: Record<LimitName, number> = {
+  rpm: 60,
+  concurrency: 10,
+  budget: 100_000_000,
+  ...TOKEN_LIMITS,
+};
 
 type FactProps = { label: string; className?: string; children: ReactNode };
 
@@ -111,7 +109,7 @@ function FreeModels({ terms, offered, onLimitTokens }: FreeModelsProps) {
 }
 
 /** One monthly limit and, with a limit, what this month has used of it. */
-function Monthly({ assignment, kind }: { assignment: Assignment; kind: (typeof MONTHLY)[number][0] }) {
+function Monthly({ assignment, kind }: { assignment: Assignment; kind: (typeof MONTHLY)[number] }) {
   const limit = assignment[kind];
   if (limit === "unlimited") return "Unlimited";
   const counted = assignment.monthly.find((monthly) => monthly.kind === kind);
@@ -120,14 +118,7 @@ function Monthly({ assignment, kind }: { assignment: Assignment; kind: (typeof M
     const { format, unit } = monthlyAmounts(kind);
     return `${format(limit)}${unit}, use not known`;
   }
-  const { text, filled, tone, alert } = monthlyView(counted);
-  return (
-    <>
-      <span className={cn(INK[tone])}>{text}</span>
-      <Meter filled={filled} tone={tone} />
-      {alert && <AlertTag alert={alert} tone={tone} className="self-start" />}
-    </>
-  );
+  return <LimitAmount {...monthlyView(counted)} />;
 }
 
 type AssignmentDialogProps = {
@@ -237,51 +228,26 @@ function AssignmentDialog({
         />
       )}
       <div className="grid gap-4 sm:grid-cols-2">
-        {RATES.map(([field, label, initial]) => (
+        {[...RATES, ...MONTHLY].map((name) => (
           <LimitField
-            key={field}
-            label={label}
-            unit="count"
+            key={name}
+            {...LIMITS[name]}
             inherit={false}
-            value={terms[field]}
-            initial={initial}
-            onChange={(value) => set({ [field]: value })}
-          />
-        ))}
-        {MONTHLY.map(([field, label, unit, initial]) => (
-          <LimitField
-            key={field}
-            label={label}
-            unit={unit}
-            inherit={false}
-            value={terms[field]}
-            initial={initial}
-            onChange={(value) => set({ [field]: value })}
+            value={terms[name]}
+            initial={INITIAL[name]}
+            onChange={(value) => set({ [name]: value })}
           />
         ))}
       </div>
       <FreeModels terms={terms} offered={offered} onLimitTokens={() => set(TOKEN_LIMITS)} />
-      <Field label="Priority class" help="Who goes first when all endpoints are full.">
-        {(control) => (
-          <Select value={terms.class} onValueChange={(value: Qos) => set({ class: value })}>
-            <SelectTrigger {...control} className="min-w-32">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {Object.entries(QOS_NAMES).map(([qos, label]) => (
-                <SelectItem key={qos} value={qos}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-      </Field>
-      <WholeNumberField
-        label="Warning level, percent"
+      <PriorityField
+        className="min-w-32"
+        inherit={false}
+        value={terms.class}
+        onChange={(value) => set({ class: value })}
+      />
+      <WarningLevelField
         help="The organization is warned once this much of a monthly limit is used."
-        min={1}
-        max={99}
         value={level ?? String(terms.warn_percent)}
         onChange={setLevel}
       />
@@ -354,16 +320,16 @@ function AssignmentList({ slug, assignments, providers, models }: AssignmentList
                 {`: ${names.join(", ") || "none"} · warns at ${assignment.warn_percent} %`}
               </p>
               <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-5">
-                {RATES.map(([field, label]) => {
-                  const limit = assignment[field];
+                {RATES.map((name) => {
+                  const limit = assignment[name];
                   return (
-                    <Fact key={field} label={label}>
+                    <Fact key={name} label={LIMITS[name].label}>
                       {limit === "unlimited" ? "Unlimited" : formatCount(limit)}
                     </Fact>
                   );
                 })}
-                {MONTHLY.map(([kind, label]) => (
-                  <Fact key={kind} label={label}>
+                {MONTHLY.map((kind) => (
+                  <Fact key={kind} label={LIMITS[kind].label}>
                     <Monthly assignment={assignment} kind={kind} />
                   </Fact>
                 ))}

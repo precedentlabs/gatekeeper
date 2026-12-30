@@ -1,7 +1,9 @@
 //! What the policies have counted in each month: added up in the transaction of the usage rows, so
 //! that the counts go on after a restart, and audited where a limit is reached.
 
+use foldhash::HashMap;
 use gk_policy::{Counted, Crossed, Month, Monthly, MonthlyKind, Scope, Spent};
+use gk_proto::limits::Source;
 use jiff::{Timestamp, ToSpan as _, tz::TimeZone};
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, json};
@@ -30,7 +32,7 @@ const ADD: &str = "INSERT INTO monthly_use \
 pub struct Charged {
     pub spent: Spent,
     /// [`gk_policy::Permit::charges`].
-    pub of: [Option<(Counted, Month)>; 3],
+    pub of: Monthly<Option<(Counted, Month)>>,
     /// What [`gk_policy::Permit::charge`] returned.
     pub crossed: Vec<Crossed>,
 }
@@ -43,46 +45,69 @@ pub const fn scope_name(scope: Scope) -> (&'static str, i64) {
     }
 }
 
-/// Adds what the request has used to the month of each limit of its path, and writes the audit
-/// entries of the limits that this brought to their warning level or used up, those of an assignment
-/// too.
-pub fn record(transaction: &Transaction<'_>, completion: &Completion) -> rusqlite::Result<()> {
-    let charged = &completion.charged;
-    for (kind, charge) in MonthlyKind::ALL.into_iter().zip(charged.of) {
-        let amount = *charged.spent.get(kind);
-        // What an assignment counts is not stored here.
-        if let Some((Counted::Block { block, scope }, month)) = charge
-            && amount > 0
-        {
+/// Who sets the limit that this counts for.
+pub const fn source(of: Counted) -> Source {
+    match of {
+        Counted::Block { .. } => Source::Policy,
+        Counted::Assigned { .. } => Source::Assignment,
+    }
+}
+
+/// What requests add to the months of the limits of their paths, each to be written once.
+#[derive(Default)]
+pub struct Additions(HashMap<(Counted, Month), Spent>);
+
+impl Additions {
+    pub fn add(&mut self, charged: &Charged) {
+        for kind in MonthlyKind::ALL {
+            let amount = *charged.spent.get(kind);
+            if let Some(counter) = *charged.of.get(kind)
+                && amount > 0
+            {
+                let sum = self.0.entry(counter).or_default().get_mut(kind);
+                *sum = sum.saturating_add(amount);
+            }
+        }
+    }
+
+    pub fn write(&self, transaction: &Transaction<'_>) -> rusqlite::Result<()> {
+        let mut add = transaction.prepare_cached(ADD)?;
+        for (&(of, month), spent) in &self.0 {
+            // What an assignment counts is not stored here.
+            let Counted::Block { block, scope } = of else {
+                continue;
+            };
             let (scope, scope_id) = scope_name(scope);
-            let own = |column| i64::from(column == kind) * saturated(amount);
-            transaction.prepare_cached(ADD)?.execute(params![
+            add.execute(params![
                 block.to_string(),
                 scope,
                 scope_id,
                 month.to_string(),
-                own(MonthlyKind::Budget),
-                own(MonthlyKind::TokensIn),
-                own(MonthlyKind::TokensOut),
+                saturated(spent.budget),
+                saturated(spent.tokens_in),
+                saturated(spent.tokens_out),
             ])?;
         }
+        Ok(())
     }
-    for crossed in &charged.crossed {
-        let (target, source, shared) = match crossed.of {
-            Counted::Block { block, scope } => {
-                let name = policies::block_name(transaction, block)?;
-                (name, "policy", matches!(scope, Scope::Group(_)))
-            }
-            Counted::Assigned { .. } => {
-                let name = completion.model.provider.as_ref().to_owned();
-                (Some(name), "assignment", true)
-            }
+}
+
+/// Writes the audit entries of the limits that the request brought to their warning level or used
+/// up, those of an assignment too.
+pub fn audit_crossed(
+    transaction: &Transaction<'_>,
+    completion: &Completion,
+) -> rusqlite::Result<()> {
+    for crossed in &completion.charged.crossed {
+        let target = match crossed.of {
+            Counted::Block { block, .. } => policies::block_name(transaction, block)?,
+            Counted::Assigned { .. } => Some(completion.model.provider.as_ref().to_owned()),
         };
         let kind = crossed.kind;
         let detail = [
             ("limit", json!(kind)),
-            ("source", source.into()),
-            ("shared", shared.into()),
+            ("source", json!(source(crossed.of))),
+            ("shared", crossed.of.is_shared().into()),
             ("amount", kind.in_api_units(crossed.limit).into()),
             ("used", kind.in_api_units(crossed.used).into()),
             ("month", crossed.month.to_string().into()),
@@ -158,7 +183,11 @@ mod tests {
                     tokens_in: 3,
                     tokens_out,
                 },
-                of: [Some((counted, month)), None, Some((counted, month))],
+                of: Monthly {
+                    budget: Some((counted, month)),
+                    tokens_in: None,
+                    tokens_out: Some((counted, month)),
+                },
                 crossed: Vec::new(),
             },
             ..completion()
@@ -184,6 +213,7 @@ mod tests {
             .collect();
         write(&db, move |t| {
             usage::insert(t, &requests)?;
+            usage::insert(t, &requests)?;
             Ok(purge(t, NOW)?)
         })
         .await
@@ -198,8 +228,8 @@ mod tests {
         };
         let kept = [months[1], months[2]].map(|month| {
             [
-                (user, month, spent(14, most)),
-                (group, month, spent(most, 10)),
+                (user, month, spent(28, most)),
+                (group, month, spent(most, 20)),
             ]
         });
         assert_eq!(stored, kept.concat());

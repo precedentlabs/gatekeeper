@@ -9,6 +9,7 @@ use gk_policy::BlockSettings;
 use harness::{
     Server, audit, detail,
     gateway::{Gateway, chat, ok, text},
+    globals::provider_named,
     management::{call, delete, fixture, get, next_limits, post, put, refused},
     new_key, pass, until,
     upstream::Upstream,
@@ -42,7 +43,7 @@ pub mod life {
 
     use super::harness::{
         Client, Server, audit, detail,
-        management::{get, put},
+        management::{get, put, with_fields},
         until, within, write,
     };
 
@@ -68,10 +69,7 @@ pub mod life {
 
     /// Changes some fields of a tenant.
     pub async fn change(anna: &Client, slug: &str, fields: &Value) -> Value {
-        let mut tenant = listed(anna, slug).await;
-        for (name, value) in fields.as_object().expect("fields") {
-            tenant[name] = value.clone();
-        }
+        let tenant = with_fields(listed(anna, slug).await, fields);
         put(anna, &format!("{TENANTS}/{slug}"), &tenant).await
     }
 
@@ -498,13 +496,11 @@ async fn a_quota_stops_what_is_new_and_removes_nothing() {
     let anna = server.connect("service/anna", true).await;
     let alice = server.connect("a/alice", true).await;
     let user = |name: &str| json!({"username": name, "display_name": "", "ends_at": null, "group_ids": []});
-    let provider =
-        |name: &str| json!({"name": name, "per_user_token": false, "tokens_on_new_host": null});
-    post(&alice, "admin/providers", &provider("zero")).await;
+    post(&alice, "admin/providers", &provider_named("zero")).await;
     let (created, full) = ((200, None), (409, Some("quota_reached")));
     for (quota, path, new) in [
         ("max_users", "admin/users", &user as &dyn Fn(&str) -> Value),
-        ("max_providers", "admin/providers", &provider),
+        ("max_providers", "admin/providers", &provider_named),
     ] {
         // One is there.
         for (max, name, expected) in [

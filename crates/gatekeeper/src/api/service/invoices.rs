@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, response::Response, routing::get};
 use gk_policy::Month;
-use gk_proto::username::is_valid_slug;
+use gk_proto::username;
 use serde::Deserialize;
 
 use super::QueryString;
@@ -14,7 +14,6 @@ use crate::{
     state::AppState,
     store::{
         ledger::{self, Group, InvoiceRow},
-        tenants::SLUG_RULE,
         usage_report::{Bucket, Range, Step},
     },
 };
@@ -65,9 +64,9 @@ impl Invoiced {
         if self
             .tenant
             .as_deref()
-            .is_some_and(|slug| !is_valid_slug(slug))
+            .is_some_and(|slug| !username::is_valid_slug(slug))
         {
-            return Err(ApiError::InvalidRequest(SLUG_RULE));
+            return Err(ApiError::InvalidRequest(username::SLUG_RULE));
         }
         let month = self.month.parse();
         month.map_err(|_| ApiError::InvalidRequest("A month is written like 2027-01."))

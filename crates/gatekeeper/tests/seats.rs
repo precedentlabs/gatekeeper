@@ -38,7 +38,7 @@ pub mod seats {
 
     use super::harness::{
         Client, Server, audit, detail,
-        management::{get, post},
+        management::{get, post, with_fields},
         new_profile, write,
     };
 
@@ -49,12 +49,10 @@ pub mod seats {
     /// request.
     pub async fn seat_code(server: &Server, admin: &Client, seats: u32, changes: Value) -> Invite {
         let expires_at = (Timestamp::now() + 24.hours()).as_millisecond();
-        let mut new = json!({
+        let new = json!({
             "seats": seats, "expires_at": expires_at, "access_ends_at": null, "group_ids": [],
         });
-        for (field, value) in changes.as_object().expect("an object") {
-            new[field] = value.clone();
-        }
+        let new = with_fields(new, &changes);
         let created = post(admin, "admin/seat-invites", &new).await;
         assert_eq!(created["expires_at"], new["expires_at"]);
         let invite = created["invite"].as_str().expect("an invite");

@@ -249,7 +249,7 @@ async fn found(
     keys: Vec<(Person, Arc<PrivateKey>, bool)>,
     (server, at): (SocketAddr, Timestamp),
 ) -> anyhow::Result<Vec<Who>> {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let found = move |t: &Transaction<'_>| {
         let people = add_people(t, at, &keys)?;
         let by = people

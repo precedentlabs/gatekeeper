@@ -259,7 +259,7 @@ fn find_model<'a>(
     let user = identity.user_id;
     let globals = state.shared.globals.load();
     let model = live.catalog.by_name(name);
-    let error = match model.and_then(|model| globals.in_force(state.realm, model)) {
+    let error = match model.and_then(|model| globals.in_force(model)) {
         Some(model) if live.policy.can_use(user, model.id) => match live.user_token(user, &model) {
             Ok(token) => return Ok((model, token)),
             Err(error) => error,

@@ -4,7 +4,6 @@
 use gk_proto::{
     invite::{Invite, InviteFor, code_hash},
     join::Person,
-    login,
 };
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -21,22 +20,37 @@ use crate::{
 
 const VALID_FOR: SignedDuration = SignedDuration::from_hours(72);
 
-pub struct NewInvite<'a> {
+/// What every invite to a realm of this server says.
+pub struct Origin {
+    /// The slug of the tenant, or `login::SERVICE`.
+    pub tenant: String,
+    /// Where clients reach the server.
+    pub address: PublicAddress,
+    pub host_fingerprint: Fingerprint,
+}
+
+impl Origin {
+    pub fn invite(self, code: [u8; 32], kind: InviteFor) -> Invite {
+        Invite {
+            host: self.address.host,
+            port: self.address.port,
+            fingerprint: self.host_fingerprint,
+            tenant: self.tenant,
+            code,
+            kind,
+        }
+    }
+}
+
+pub struct NewInvite {
     pub user_id: i64,
     pub is_admin: bool,
-    /// The slug of the user's tenant, or `login::SERVICE`.
-    pub tenant: &'a str,
-    /// Where clients reach the server.
-    pub address: &'a PublicAddress,
-    pub host_fingerprint: Fingerprint,
+    pub origin: Origin,
 }
 
 /// Holds the code, so it has no `Debug`.
 pub struct Created {
     pub invite: Invite,
-    /// Whom it is for.
-    pub login: String,
-    pub is_admin: bool,
     pub expires_at: Timestamp,
 }
 
@@ -45,7 +59,7 @@ pub fn create(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
-    new: &NewInvite<'_>,
+    new: NewInvite,
 ) -> Result<Created, ApiError> {
     let user = users::get(transaction, new.user_id)?;
     let code: [u8; 32] = rand::random();
@@ -67,20 +81,12 @@ pub fn create(
         Kind::InviteCreated,
         (Some(&user.username), detail(new.is_admin)),
     )?;
-    Ok(Created {
-        login: login::format(new.tenant, &user.username),
+    let kind = InviteFor::Person {
+        username: user.username,
         is_admin: new.is_admin,
-        invite: Invite {
-            host: new.address.host.clone(),
-            port: new.address.port,
-            fingerprint: new.host_fingerprint,
-            tenant: new.tenant.to_owned(),
-            code,
-            kind: InviteFor::Person {
-                username: user.username,
-                is_admin: new.is_admin,
-            },
-        },
+    };
+    Ok(Created {
+        invite: new.origin.invite(code, kind),
         expires_at,
     })
 }
@@ -172,9 +178,9 @@ pub fn find(conn: &Connection, now: Timestamp, hash: &[u8; 48]) -> Result<Usable
     };
     let reason = if is_used {
         "used"
-    } else if expires_at <= now.as_millisecond() {
+    } else if end_date::is_over(Some(expires_at), now) {
         "expired"
-    } else if !enabled || end_date::is_over(ends_at, now) {
+    } else if users::barred(enabled, ends_at, now).is_some() {
         "user_disabled"
     } else {
         return Ok(Usable::Person {

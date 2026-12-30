@@ -666,11 +666,7 @@ mod tests {
         write(&service.db, |t| Ok(t.execute_batch(damaged)?))
             .await
             .expect("valid SQL");
-        let (_hold, held) = mpsc::channel::<()>();
-        service.db.write_detached("test", move |_| {
-            let _ = held.recv(); // until the end of the test
-            Ok(())
-        });
+        let _hold = service.db.hold_writes(); // until the end of the test
         let finish = timeout(DATABASE_WITHIN + FINISH_WITHIN, finish(&tenants));
         let (finished, ()) = tokio::join!(finish, pass(DATABASE_WITHIN));
         finished.expect("it does not wait for the service");

@@ -2,21 +2,18 @@
 import type { ProviderToken, TokenCheck } from "@gatekeeper/shared/api";
 import "@gatekeeper/shared/jsdom-stubs";
 import { toast, Toaster } from "@gatekeeper/shared/components/toast";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { queryClient } from "../api/query";
 import { Models } from "../pages/user/Models";
+import { inScope } from "../test-queries";
 import { TokenList } from "./TokenList";
 
 afterEach(() => {
-  cleanup();
-  queryClient.clear();
   // Sonner keeps them beyond the component that shows them.
   toast.dismiss();
-  vi.unstubAllGlobals();
 });
 
 const missing: ProviderToken = { provider_id: 1, provider: "openai", has_access: true, set_at: null };
@@ -77,10 +74,11 @@ function gate() {
 
 const show = (node = <TokenList base="me" own />) =>
   render(
-    <QueryClientProvider client={queryClient}>
+    <>
       {node}
       <Toaster />
-    </QueryClientProvider>,
+    </>,
+    { wrapper: inScope() },
   );
 
 const field = () => screen.queryByLabelText<HTMLInputElement>("Token for openai");

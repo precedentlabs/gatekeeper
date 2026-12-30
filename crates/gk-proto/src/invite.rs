@@ -68,6 +68,19 @@ struct Wire<'a> {
 }
 
 impl Invite {
+    /// Whether it registers an admin key.
+    pub const fn is_admin(&self) -> bool {
+        matches!(self.kind, InviteFor::Person { is_admin: true, .. })
+    }
+
+    /// The login that it is for; `None` if it is for whoever takes a seat.
+    pub fn login(&self) -> Option<String> {
+        match &self.kind {
+            InviteFor::Person { username, .. } => Some(login::format(&self.tenant, username)),
+            InviteFor::Seat => None,
+        }
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "strings, a number and a flag always serialise"
@@ -181,11 +194,15 @@ mod tests {
         assert!(
             matches!(&decoded.kind, InviteFor::Person { username, is_admin: true } if username == "alice")
         );
+        assert!(decoded.is_admin());
+        assert_eq!(decoded.login().as_deref(), Some("acme/alice"));
         assert_eq!(decoded.encode(), expected);
 
         let expected = invite(&person.replace(r#","u":"alice","a":true"#, ""));
         let decoded = Invite::decode(&expected).expect("a valid seat code");
         assert!(matches!(decoded.kind, InviteFor::Seat));
+        assert!(!decoded.is_admin());
+        assert_eq!(decoded.login(), None);
         assert_eq!(decoded.encode(), expected);
     }
 

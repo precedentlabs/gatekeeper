@@ -85,7 +85,7 @@ async fn list_own(
 }
 
 async fn tokens_of(state: &AppState, user_id: i64) -> Result<Vec<ProviderToken>, ApiError> {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let stored = state
         .db
         .read(move |conn| user_tokens::list(conn, &cipher, user_id))
@@ -124,7 +124,7 @@ async fn store<R: Right>(
     input: TokenInput,
 ) -> Result<Json<ProviderToken>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let stored = commit.run(move |t, now, actor| {
         let new = NewToken {
             user_id,

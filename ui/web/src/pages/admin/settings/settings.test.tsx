@@ -2,31 +2,20 @@
 import type { ServiceSettingsUpdate, Settings as Document, SettingsUpdate } from "@gatekeeper/shared/api";
 import { Toaster } from "@gatekeeper/shared/components/toast";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { API } from "../../../api/client";
 import { respond } from "../../../api/fixtures";
-import { queryClient } from "../../../api/query";
-import { type Base, ScopeContext } from "../../../api/scope";
+import type { Base } from "../../../api/scope";
+import { inScope } from "../../../test-queries";
 import { Settings } from "../Settings";
 import { Retention } from "./Retention";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
 const show = (node: ReactNode, base: Base = "admin/") =>
-  render(
-    <QueryClientProvider client={queryClient}>
-      <ScopeContext value={base}>{node}</ScopeContext>
-    </QueryClientProvider>,
-  );
+  render(node, { wrapper: inScope(base) });
 
 const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
 

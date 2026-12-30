@@ -2,15 +2,14 @@
 import type { AuditEvent, AuditKind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
-import { queryClient } from "../../../api/query";
 import { INHERIT_ALL } from "../../../policy/describe";
+import { inScope } from "../../../test-queries";
 import { AccessReview } from "../AccessReview";
 import { Security } from "../Security";
 import { groupWarnings, KINDS, sentence } from "./events";
@@ -18,18 +17,8 @@ import { apiParams, filterParams, parseFilters } from "./filters";
 import { Log } from "./Log";
 import { Warnings } from "./Warnings";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
 const page = (children: ReactNode, address = "/") =>
-  render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[address]}>{children}</MemoryRouter>
-    </QueryClientProvider>,
-  );
+  render(<MemoryRouter initialEntries={[address]}>{children}</MemoryRouter>, { wrapper: inScope() });
 
 const event = (kind: string, rest: Partial<AuditEvent> = {}): AuditEvent => ({
   id: 1,

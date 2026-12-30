@@ -280,17 +280,6 @@ mod tests {
         created.await.expect("a new code")
     }
 
-    /// Holds the writer of the database until the returned sender is dropped.
-    fn hold_writer(state: &AppState) -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        state.db.write_detached("a test", move |_| {
-            // Fails when the sender is dropped.
-            let _ = held.recv();
-            Ok(())
-        });
-        release
-    }
-
     fn peer(last: u8) -> JoinPeer {
         JoinPeer::new(key(), [192, 0, 2, last].into())
     }
@@ -438,7 +427,7 @@ mod tests {
             (3, false, None, r#""login":"#),
         ] {
             state.standing.store(Arc::new(Standing::service()));
-            let writer = hold_writer(state);
+            let writer = state.db.hold_writes();
             let peer = peer(n);
             let mut joining = Box::pin(post(&router, &peer, seat_body(code, "carol", "laptop")));
             assert!(joining.as_mut().now_or_never().is_none(), "it waits");
@@ -552,7 +541,7 @@ mod tests {
             (2, "/join/preview", preview_body("acme", [0; 32])),
         ] {
             let peer = peer(n);
-            let held = (hold_writer(state), state.db.hold_reads());
+            let held = (state.db.hold_writes(), state.db.hold_reads());
             hang_up(MAX_FAILED, path, &router, &peer, &wrong).await;
             drop(held);
             failed_too_often(&router, &peer, code).await;
@@ -563,7 +552,7 @@ mod tests {
         let of_service = preview_body("service", invite(service, Timestamp::now()).await);
         let of_tenant = preview_body("acme", code);
         let look = |body: &String| post_to("/join/preview", &router, &waiting, body.clone());
-        let writer = hold_writer(state);
+        let writer = state.db.hold_writes();
         hang_up(32, "/join", &router, &guessing, &body([0; 32])).await;
         let early = timeout(Duration::from_millis(200), look(&of_tenant)).await;
         assert!(early.is_err(), "every place is taken: {early:?}");

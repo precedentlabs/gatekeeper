@@ -103,7 +103,7 @@ impl Gateway {
         address: SocketAddr,
         change: impl FnOnce(&mut EndpointUpdate<'_>) + Send + 'static,
     ) -> i64 {
-        let (provider, cipher) = (self.provider, Arc::clone(&self.state.cipher));
+        let (provider, cipher) = (self.provider, self.state.cipher.clone());
         let id = write(&self.state, move |t| {
             let base_url = format!("http://{address}/v1");
             let api_key = ApiKeyUpdate::Set {
@@ -344,7 +344,7 @@ pub async fn token_gateway(models: &[&'static str]) -> (Gateway, Upstream, Clien
 
 /// Gives the user a token of their own for the provider.
 pub async fn set_token(state: &AppState, user_id: i64, provider_id: i64, token: &'static str) {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     write(state, move |t| {
         let new = NewToken {
             user_id,

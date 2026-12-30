@@ -251,6 +251,18 @@ impl Db {
         let held = Arc::clone(&self.reads).try_acquire_many_owned(reads);
         held.expect("no read runs")
     }
+
+    /// Queues a write that ends when the returned sender is dropped: later ones wait for it.
+    #[cfg(test)]
+    pub fn hold_writes(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        self.write_detached("a test", move |_| {
+            // Fails when the sender is dropped.
+            let _ = held.recv();
+            Ok(())
+        });
+        release
+    }
 }
 
 impl Drop for Db {
@@ -451,11 +463,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(File::create(&log).expect("new file"))
             .finish();
-        let (release, is_released) = mpsc::channel::<()>();
-        db.write_detached("test", move |_| {
-            let _ = is_released.recv();
-            Ok(())
-        });
+        let release = db.hold_writes();
         let closing = thread::spawn({
             let db = Arc::clone(&db);
             move || db.close()

@@ -129,7 +129,7 @@ pub fn create(
     if !(1..=MAX_SEATS).contains(&new.seats) {
         return Err(ApiError::InvalidRequest("A seat code has 1 to 1000 seats."));
     }
-    if new.expires_at <= now.as_millisecond()
+    if end_date::is_over(Some(new.expires_at), now)
         || new.expires_at > (now + MAX_VALID_FOR).as_millisecond()
     {
         return Err(ApiError::InvalidRequest(

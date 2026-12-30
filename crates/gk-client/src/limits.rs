@@ -2,7 +2,7 @@
 
 use std::{future, time::Duration};
 
-use gk_proto::{TUNNEL_HOST, limits::MonthlyLimit};
+use gk_proto::limits::MonthlyLimit;
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
@@ -128,5 +128,5 @@ async fn open(current: &watch::Receiver<Current>) -> Result<Events, ClientError>
     let Some(session) = session else {
         return future::pending().await;
     };
-    Events::open(&session, TUNNEL_HOST, "/gatekeeper/api/me/budgets/events").await
+    Events::open(&session, "/gatekeeper/api/me/budgets/events").await
 }

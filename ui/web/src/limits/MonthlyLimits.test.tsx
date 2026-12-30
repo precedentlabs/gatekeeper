@@ -1,31 +1,27 @@
 // @vitest-environment jsdom
 import type { MonthlyLimit } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { queryClient } from "../api/query";
+import { inScope } from "../test-queries";
 import { Banner } from "./Banner";
 import { MonthlyLimits } from "./MonthlyLimits";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
-const page = (
-  <QueryClientProvider client={queryClient}>
-    <Banner />
-    <MonthlyLimits />
-  </QueryClientProvider>
-);
+const open = () =>
+  render(
+    <>
+      <Banner />
+      <MonthlyLimits />
+    </>,
+    { wrapper: inScope() },
+  );
 
 async function show(limits: MonthlyLimit[]) {
   vi.stubGlobal("fetch", async () => Response.json(limits));
-  render(page);
+  open();
   await waitFor(() => expect(queryClient.getQueryData(["me/budgets"])).toBeDefined());
 }
 
@@ -98,7 +94,7 @@ test("the card of a failed request stays in its place while it is tried again", 
     if (calls++ > 0) await new Promise(() => {});
     return Response.json({ error: { message: "down" } }, { status: 503 });
   });
-  render(page);
+  open();
   const card = () => screen.queryByRole("heading", { name: "Monthly limits" });
   // Nothing holds its place before the first answer.
   expect(card()).toBeNull();

@@ -5,8 +5,8 @@ import { Input } from "@gatekeeper/shared/components/input";
 import { useState } from "react";
 
 import { useCreateUser } from "../../../api/users";
-import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
+import { GroupCheckList } from "./GroupCheckList";
 
 type NewUserDialogProps = {
   title: string;
@@ -60,13 +60,7 @@ export function NewUserDialog({ title, groups, onCreated, onClose }: NewUserDial
       </Field>
       {groups && (
         <>
-          <CheckList
-            legend="Groups"
-            items={groups.map((group) => ({ id: group.id, label: group.name }))}
-            selected={groupIds}
-            onChange={setGroupIds}
-            empty="There are no groups yet."
-          />
+          <GroupCheckList groups={groups} selected={groupIds} onChange={setGroupIds} />
           <label className="flex cursor-pointer items-center gap-2">
             <Checkbox
               checked={adminInvite}

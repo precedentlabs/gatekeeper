@@ -73,7 +73,8 @@ impl Provider {
             let global = globals.models.get(&stored.service_id);
             let global = global.filter(|model| assignment.is_some_and(|a| a.covers(model)));
             let balancer = &state.shared.balancer;
-            is_healthy |= global.is_some_and(|global| balancer.is_healthy(global, tenant));
+            is_healthy =
+                is_healthy || global.is_some_and(|global| balancer.is_healthy(global, tenant));
             models.push(Model {
                 stored,
                 apis: global.map(|global| global.apis()).unwrap_or_default(),

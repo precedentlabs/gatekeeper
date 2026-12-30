@@ -1,23 +1,16 @@
 // @vitest-environment jsdom
 import type { Me } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createMemoryRouter, MemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { API } from "./api/client";
 import * as service from "./api/fixtures/service";
-import { queryClient } from "./api/query";
 import { Shell, Sidebar } from "./Shell";
-
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
+import { inScope } from "./test-queries";
 
 const user: Me = { ...golden.me, role: "user" };
 
@@ -61,11 +54,7 @@ test.each<[string, string, Me]>([
     [{ element: <Shell />, children: [{ path: "*", element: <Page /> }] }],
     { initialEntries: [address] },
   );
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
+  render(<RouterProvider router={router} />, { wrapper: inScope() });
   await screen.findByRole("heading", { name: "A page" });
   // The page before the redirect is never shown.
   expect(new Set(seen)).toEqual(new Set([end]));

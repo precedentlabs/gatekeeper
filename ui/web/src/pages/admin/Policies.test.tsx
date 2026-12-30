@@ -8,14 +8,14 @@ import type {
 } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { createMemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { queryClient } from "../../api/query";
+import { inScope } from "../../test-queries";
 import { Policies } from "./Policies";
 
 const [engineering, night] = golden.policies as [Policy, Policy];
@@ -98,12 +98,6 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
 function open(path = `/admin/policies/${engineering.id}`) {
   const router = createMemoryRouter(
     [
@@ -112,11 +106,7 @@ function open(path = `/admin/policies/${engineering.id}`) {
     ],
     { initialEntries: [path] },
   );
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
+  render(<RouterProvider router={router} />, { wrapper: inScope() });
   return { router, user: userEvent.setup({ pointerEventsCheck: 0 }) };
 }
 

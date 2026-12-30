@@ -71,7 +71,7 @@ pub async fn run(state: Arc<AppState>, stop: CancellationToken) {
 
 #[cfg(test)]
 mod tests {
-    use std::{pin::pin, sync::mpsc::channel, time::Duration};
+    use std::{pin::pin, time::Duration};
 
     use futures_util::FutureExt as _;
     use tokio::time::timeout;
@@ -99,11 +99,7 @@ mod tests {
         }
         let running = records.reserve().await.expect("room");
         // The database is busy until the writer has asked it for something.
-        let (release, is_released) = channel::<()>();
-        state.db.write_detached("test", move |_| {
-            let _ = is_released.recv();
-            Ok(())
-        });
+        let release = state.db.hold_writes();
         let stop = CancellationToken::new();
         let writer = tokio::spawn(run(Arc::clone(&state), stop.clone()));
         let full = MAX_RECORDS - 2 * MAX_BATCH - 2;

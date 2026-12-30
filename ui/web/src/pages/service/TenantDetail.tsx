@@ -1,5 +1,4 @@
 import type { Limit, Tenant, User } from "@gatekeeper/shared/api";
-import { cn } from "@gatekeeper/shared/cn";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
@@ -15,8 +14,8 @@ import { Link } from "react-router";
 
 import { ScopeContext } from "../../api/scope";
 import { useDeleteTenant, useSuspendTenant } from "../../api/tenants";
-import { Meter } from "../../limits/Meter";
-import { INK, limitView } from "../../limits/view";
+import { LimitAmount } from "../../limits/Meter";
+import { limitView } from "../../limits/view";
 import { InviteDialog } from "../admin/users/InviteDialog";
 import { NewUserDialog } from "../admin/users/NewUserDialog";
 import { Assignments, Fact } from "./Assignments";
@@ -56,13 +55,7 @@ function Quota({ used, limit }: { used: number | null; limit: Limit }) {
   if (limit === "unlimited") return `${formatCount(used)} (no limit)`;
   // Allowing none is a setting of its own, not a limit that is used up.
   if (limit === 0 && used === 0) return "None allowed";
-  const { text, filled, tone } = limitView({ used, limit });
-  return (
-    <>
-      <span className={cn(INK[tone])}>{text}</span>
-      <Meter filled={filled!} tone={tone} />
-    </>
-  );
+  return <LimitAmount {...limitView({ used, limit })} />;
 }
 
 function Status({ tenant }: { tenant: Tenant }) {

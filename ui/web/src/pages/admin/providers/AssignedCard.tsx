@@ -1,5 +1,4 @@
 import type { AssignedProvider } from "@gatekeeper/shared/api";
-import { cn } from "@gatekeeper/shared/cn";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import {
@@ -13,20 +12,16 @@ import {
 import { formatDateTime } from "@gatekeeper/shared/format";
 import { formatUsd } from "@gatekeeper/shared/money";
 
-import { AlertTag, Meter } from "../../../limits/Meter";
-import { INK, type LimitView, type MonthlyView, limitView, monthlyView } from "../../../limits/view";
+import { LimitAmount, type LimitAmountProps } from "../../../limits/Meter";
+import { limitView, monthlyView } from "../../../limits/view";
 import { PRICE_FIELDS } from "./prices";
 
-type LimitProps = { label: string; view: LimitView & { alert?: MonthlyView["alert"] } };
-
 /** One limit of the whole organization, with how much of it is used. */
-function Limit({ label, view: { text, filled, tone, alert } }: LimitProps) {
+function Limit({ label, view }: { label: string; view: LimitAmountProps }) {
   return (
     <li className="flex min-w-0 flex-col gap-1.5">
       <span className="text-label text-muted">{label}</span>
-      <span className={cn("wrap-anywhere", INK[tone])}>{text}</span>
-      {filled !== null && <Meter filled={filled} tone={tone} />}
-      {alert && <AlertTag alert={alert} tone={tone} className="self-start" />}
+      <LimitAmount {...view} />
     </li>
   );
 }

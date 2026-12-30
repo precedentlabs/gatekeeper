@@ -4,11 +4,9 @@ import "@gatekeeper/shared/jsdom-stubs";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { LimitField, type LimitUnit } from "./LimitField";
-
-afterEach(cleanup);
 
 /** Keeps the limit it is given, as the policy does, so that a text sees the limit before it. */
 function Harness({

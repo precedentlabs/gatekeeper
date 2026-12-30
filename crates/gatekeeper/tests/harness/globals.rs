@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{
     Client, Server,
     gateway::{self, Gateway},
-    management::{get, post, put},
+    management::{get, post, put, with_fields},
     upstream::Upstream,
     write,
 };
@@ -72,10 +72,7 @@ impl Setup {
     /// Assigns `openai` with all its models to the tenant, on the usual [`terms`] with these
     /// `changes`.
     pub async fn assign(&self, slug: &str, changes: Value) {
-        let mut terms = terms(&json!("all"));
-        for (field, value) in changes.as_object().expect("terms") {
-            terms[field] = value.clone();
-        }
+        let terms = with_fields(terms(&json!("all")), &changes);
         let path = format!("{}/{}", assignments(slug), self.gateway.provider);
         put(&self.anna, &path, &terms).await;
     }

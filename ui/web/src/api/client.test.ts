@@ -1,5 +1,5 @@
 import { golden } from "@gatekeeper/shared/fixtures";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { ApiError, api } from "./client";
 
@@ -8,8 +8,6 @@ function answer(respond: () => Response | Promise<Response>) {
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
-
-afterEach(() => vi.unstubAllGlobals());
 
 test.each([
   ["GET", () => api.get("admin/users"), null, undefined],

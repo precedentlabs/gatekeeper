@@ -11,7 +11,6 @@ import type {
 import { golden } from "@gatekeeper/shared/fixtures";
 import { Toaster } from "@gatekeeper/shared/components/toast";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { createMemoryRouter, Outlet } from "react-router";
@@ -21,6 +20,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { API } from "../../api/client";
 import { queryClient } from "../../api/query";
 import { ScopeContext } from "../../api/scope";
+import { inScope, reload } from "../../test-queries";
 import { Users } from "../admin/Users";
 import { Opened } from "./Opened";
 import { Tenants } from "./Tenants";
@@ -114,12 +114,7 @@ function write(method: string, parts: string[], body: object | undefined): Respo
   return Response.json(tenants[index]);
 }
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
+afterEach(() => vi.useRealTimers());
 
 function open(path: string) {
   const router = createMemoryRouter(
@@ -149,23 +144,13 @@ function open(path: string) {
     { initialEntries: [path] },
   );
   render(
-    <QueryClientProvider client={queryClient}>
+    <>
       <RouterProvider router={router} />
       <Toaster />
-    </QueryClientProvider>,
+    </>,
+    { wrapper: inScope() },
   );
   return router;
-}
-
-/** Another service admin changed something, and it is loaded again. */
-async function reload() {
-  await act(async () => {
-    await queryClient.refetchQueries();
-    // The queries tell the page in a timer of their own.
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setTimeout(resolve);
-    await promise;
-  });
 }
 
 const type = (label: string, value: string) =>
@@ -366,7 +351,7 @@ test.each(["here", "by someone else"])(
     }
     await waitFor(() => expect(router.state.location.pathname).toBe("/service/tenants"));
 
-    await user.click(button("New tenant"));
+    await user.click(await screen.findByRole("button", { name: "New tenant" }));
     type("Name", "Acme");
     // Its own answer is still under way.
     held["GET service/tenants/acme/assignments"] = new Promise(() => {});

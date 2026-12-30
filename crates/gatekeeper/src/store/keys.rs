@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     Change, keep_an_admin, name,
-    users::{self, User},
+    users::{self, Barred, User},
 };
 use crate::{
     audit::{Actor, Kind},
@@ -53,6 +53,13 @@ pub struct KeyOwner {
     pub enabled: bool,
     /// The user's end date in Unix milliseconds.
     pub ends_at: Option<i64>,
+}
+
+impl KeyOwner {
+    /// Why the user may not get in at `now`.
+    pub fn barred(&self, now: Timestamp) -> Option<Barred> {
+        users::barred(self.enabled, self.ends_at, now)
+    }
 }
 
 impl UserKey {

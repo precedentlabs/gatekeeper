@@ -12,6 +12,8 @@ import { formatCount } from "@gatekeeper/shared/format";
 import { formatMicroUsd, parseUsd } from "@gatekeeper/shared/money";
 import { useState } from "react";
 
+import { isWholeNumber } from "./WholeNumberField";
+
 /** What a limit counts: requests or calls, tokens, or money. */
 export type LimitUnit = "count" | "tokens" | "usd";
 
@@ -30,9 +32,8 @@ function parse(unit: LimitUnit, text: string, min: number): Parsed {
     if ("error" in parsed) return parsed;
     return parsed.micro ? { value: parsed.micro } : { error: "Enter an amount above 0." };
   }
-  const n = Number(text);
-  return /^\d+$/.test(text) && n >= min && n <= MAX[unit]
-    ? { value: n }
+  return isWholeNumber(text, min, MAX[unit])
+    ? { value: Number(text) }
     : { error: `Enter a whole number from ${min} to ${formatCount(MAX[unit])}.` };
 }
 

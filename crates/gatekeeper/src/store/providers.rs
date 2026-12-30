@@ -710,7 +710,7 @@ mod tests {
     }
 
     async fn set_key(state: &AppState, id: i64, api_key: &'static str) -> Result<(), ApiError> {
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(&state.db, move |t| {
             let mut update = testing::endpoint("gpu");
             update.auth_style = AuthStyle::Bearer;
@@ -734,7 +734,7 @@ mod tests {
 
     /// The credential that discovery sends, and whether the endpoint is used.
     async fn sent(state: &AppState, id: i64) -> (Option<String>, bool) {
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         let all = state.db.read(move |conn| upstreams(conn, &cipher)).await;
         let mut all = all.expect("a valid query").into_iter();
         let endpoint = all.find(|endpoint| endpoint.id == id).expect("stored");
@@ -781,7 +781,7 @@ mod tests {
         .expect("a valid statement");
         assert_eq!(sent(&state, other).await, (None, false));
         // Whoever asks about it is told why.
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         let asked = db.read(move |conn| upstream(conn, &cipher, other)).await;
         assert!(matches!(
             asked,
@@ -849,7 +849,7 @@ mod tests {
         let credential = Some(format!("Bearer {SECRET}"));
         assert_eq!(sent(&state, gpu).await, (credential, true));
 
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(db, move |t| {
             let update = EndpointUpdate {
                 base_url: "http://other/v1",

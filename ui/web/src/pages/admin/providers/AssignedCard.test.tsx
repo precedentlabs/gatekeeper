@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
 import type { AssignedProvider } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { cleanup, render, screen, within } from "@testing-library/react";
-import { afterEach, expect, test } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import { expect, test } from "vitest";
 
 import { AssignedCard } from "./AssignedCard";
-
-afterEach(cleanup);
 
 const [openai, , mistral] = golden.assigned_providers as AssignedProvider[];
 

@@ -26,7 +26,7 @@ use gatekeeper::{
     ssh::Timing,
     state::AppState,
     store::{
-        invites::{self, NewInvite},
+        invites::{self, NewInvite, Origin},
         keys::{self, NewKey},
         tenants::{self, TenantUpdate},
         users,
@@ -194,18 +194,16 @@ impl Server {
     pub async fn invite(&self, login: &str, is_admin: bool) -> Invite {
         let user_id = self.user(login).await;
         let (state, _) = self.whose(login);
-        let host_fingerprint = state.shared.host_fingerprint;
-        let tenant = Arc::clone(&state.standing.load().slug);
-        let address = self.running.address().to_string().parse().expect("valid");
-        let created = write(&state, move |t| {
-            let new = NewInvite {
-                user_id,
-                is_admin,
-                tenant: &tenant,
-                address: &address,
-                host_fingerprint,
-            };
-            invites::create(t, Timestamp::now(), Actor::default(), &new)
+        let new = NewInvite {
+            user_id,
+            is_admin,
+            origin: Origin {
+                address: self.running.address().to_string().parse().expect("valid"),
+                ..state.invite_origin()
+            },
+        };
+        let created = write(&state, |t| {
+            invites::create(t, Timestamp::now(), Actor::default(), new)
         });
         created.await.invite
     }

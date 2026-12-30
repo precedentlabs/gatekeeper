@@ -63,7 +63,5 @@ fn check_optional(text: &str, max: usize) -> Option<&str> {
 
 fn check(name: &str, max: usize) -> Option<&str> {
     let name = name.trim();
-    let is_valid =
-        !name.is_empty() && name.chars().count() <= max && !name.contains(display::is_unsafe);
-    is_valid.then_some(name)
+    (!name.is_empty() && display::is_valid_name(name, max)).then_some(name)
 }

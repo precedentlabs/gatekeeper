@@ -59,6 +59,19 @@ pub const ADMIN_ROUTES: [(Method, &str); 46] = [
     (Method::PUT, "settings"),
 ];
 
+/// The object with some of its fields changed.
+pub fn with_fields(mut object: Value, changes: &Value) -> Value {
+    for (name, value) in changes.as_object().expect("an object") {
+        object[name] = value.clone();
+    }
+    object
+}
+
+/// A change of a user without a display name and groups.
+pub fn user_change(enabled: bool, ends_at: Option<i64>) -> Value {
+    json!({"display_name": "", "enabled": enabled, "ends_at": ends_at, "group_ids": []})
+}
+
 /// `ui/shared/fixtures/<name>.json`.
 #[expect(clippy::disallowed_methods, reason = "a small file, in a test")]
 pub fn fixture(name: &str) -> Value {

@@ -1,19 +1,12 @@
 // @vitest-environment jsdom
 import type { ApiErrorBody } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
-import { queryClient } from "../../api/query";
+import { inScope } from "../../test-queries";
 import { Prices } from "./Prices";
-
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
 
 test("saves the edited rows together, marks the refused one and keeps what was typed", async () => {
   const sent: unknown[] = [];
@@ -28,11 +21,7 @@ test("saves the edited rows together, marks the refused one and keeps what was t
     return Response.json({ error } satisfies { error: Partial<ApiErrorBody["error"]> }, { status: 400 });
   });
   const user = userEvent.setup();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <Prices />
-    </QueryClientProvider>,
-  );
+  render(<Prices />, { wrapper: inScope() });
 
   const input = (label: string) => screen.getByRole<HTMLInputElement>("textbox", { name: label });
   await screen.findByRole("textbox", { name: "Input price of gpt-5" });
@@ -105,11 +94,7 @@ test("a refusal for missing prices marks the sent rows that lack one", async () 
     return Response.json({ error: { code: "prices_missing", message } }, { status: 409 });
   });
   const user = userEvent.setup();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <Prices />
-    </QueryClientProvider>,
-  );
+  render(<Prices />, { wrapper: inScope() });
 
   const input = (label: string) => screen.getByRole<HTMLInputElement>("textbox", { name: label });
   await screen.findByRole("textbox", { name: "Input price of gpt-5" });

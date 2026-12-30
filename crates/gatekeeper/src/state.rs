@@ -29,7 +29,7 @@ use crate::{
     public_ip::{self, NotPublic, PublicOnly},
     realm::{Realm, Refusal, Standing},
     seal::Cipher,
-    store::{mirror, settings},
+    store::{invites::Origin, mirror, settings},
     tenants::Tenants,
 };
 
@@ -141,7 +141,7 @@ pub struct AppState {
     /// A join or a look at an invite holds a permit until its answer is worked out. There is no
     /// second one of all realms: a realm whose database is stuck must not hold up the others.
     pub joins: Arc<Semaphore>,
-    pub cipher: Arc<Cipher>,
+    pub cipher: Cipher,
     /// What the policies have counted; goes on over a [`Self::reload`].
     pub counters: Counters,
     /// Of the realm's own endpoints.
@@ -181,7 +181,7 @@ impl AppState {
             user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
             user_lists: UserLists::default(),
             joins: Arc::new(Semaphore::new(MAX_JOINS)),
-            cipher: Arc::new(cipher),
+            cipher,
             counters: Counters::default(),
             balancer,
             proxy: ProxyState::default(),
@@ -205,6 +205,15 @@ impl AppState {
         match self.realm {
             Realm::Service => None,
             Realm::Tenant(_) => Some(Arc::clone(&self.standing.load().slug)),
+        }
+    }
+
+    /// For an invite that is created now.
+    pub fn invite_origin(&self) -> Origin {
+        Origin {
+            tenant: self.standing.load().slug.as_ref().to_owned(),
+            address: PublicAddress::clone(&self.shared.public_address.load()),
+            host_fingerprint: self.shared.host_fingerprint,
         }
     }
 
@@ -275,7 +284,7 @@ impl AppState {
         if let Realm::Tenant(id) = self.realm {
             self.mirror(id).await?;
         }
-        let cipher = Arc::clone(&self.cipher);
+        let cipher = self.cipher.clone();
         let (shared, realm) = (Arc::clone(&self.shared), self.realm);
         let read = self.db.read(move |conn| -> rusqlite::Result<_> {
             let snapshot = Snapshot::read(conn, &cipher, realm, &shared.globals.load())?;

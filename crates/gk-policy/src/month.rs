@@ -1,11 +1,12 @@
 //! What is limited per calendar month, and the months.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, num::NonZeroU64, str::FromStr};
 
 use jiff::{Timestamp, ZonedDateTime, civil::Date, tz::TimeZone};
 use serde::Serialize;
 
-use crate::compile::NANO_PER_MICRO;
+/// The API has budgets in micro-USD, spending is counted in nano-USD.
+const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 /// One value for each thing that is limited per month.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,6 +39,11 @@ impl MonthlyKind {
     }
 }
 
+/// A budget in micro-USD, as the API has it, in nano-USD, as it is counted.
+pub const fn counted_budget(micro_usd: NonZeroU64) -> NonZeroU64 {
+    micro_usd.saturating_mul(NANO_PER_MICRO)
+}
+
 impl<T> Monthly<T> {
     pub const fn get(&self, kind: MonthlyKind) -> &T {
         match kind {
@@ -47,7 +53,7 @@ impl<T> Monthly<T> {
         }
     }
 
-    pub(crate) const fn get_mut(&mut self, kind: MonthlyKind) -> &mut T {
+    pub const fn get_mut(&mut self, kind: MonthlyKind) -> &mut T {
         match kind {
             MonthlyKind::Budget => &mut self.budget,
             MonthlyKind::TokensIn => &mut self.tokens_in,

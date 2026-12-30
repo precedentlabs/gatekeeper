@@ -2,13 +2,12 @@
 import type { SeatInvite } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { queryClient } from "../../api/query";
-import { type Base, ScopeContext } from "../../api/scope";
+import type { Base } from "../../api/scope";
+import { inScope } from "../../test-queries";
 import { Users } from "./Users";
 
 // Summer time begins and ends here. Stubbed before the date formats are made.
@@ -48,21 +47,10 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
+afterEach(() => vi.useRealTimers());
 
 function show(base: Base = "admin/") {
-  render(
-    <QueryClientProvider client={queryClient}>
-      <ScopeContext value={base}>
-        <Users />
-      </ScopeContext>
-    </QueryClientProvider>,
-  );
+  render(<Users />, { wrapper: inScope(base) });
   return userEvent.setup();
 }
 
