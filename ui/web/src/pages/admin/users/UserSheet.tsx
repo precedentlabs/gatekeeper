@@ -24,6 +24,7 @@ import {
   useUpdateUserKey,
   useUserKeys,
 } from "../../../api/users";
+import { dateInput, midnightOf } from "../../../api/usage";
 import { CheckList } from "@gatekeeper/shared/components/check-list";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
@@ -39,25 +40,41 @@ type UserSheetProps = {
 function Profile({ user, groups }: { user: User; groups: Group[] }) {
   const isOfService = useIsService();
   const update = useUpdateUser();
-  const [displayName, setDisplayName] = useState(user.display_name);
-  const [groupIds, setGroupIds] = useState(user.group_ids);
+  // Only what was edited: another admin may change the rest while the sheet is open.
+  const [edits, setEdits] = useState<{ displayName?: string; groupIds?: number[]; day?: string }>({});
+  const storedDay = user.ends_at === null ? "" : dateInput.format(user.ends_at);
+  const { displayName = user.display_name, groupIds = user.group_ids, day = storedDay } = edits;
+  // An unchanged day keeps the stored time, which may end that day in another time zone.
+  const endsAt = day === storedDay ? user.ends_at : endOfDay(day);
 
   function save(event: FormEvent) {
     event.preventDefault();
     update.mutate(
-      { id: user.id, enabled: user.enabled, display_name: displayName, group_ids: groupIds },
-      { onSuccess: () => toast.success("User saved") },
+      {
+        id: user.id,
+        enabled: user.enabled,
+        display_name: displayName,
+        group_ids: groupIds,
+        ends_at: endsAt,
+      },
+      {
+        onSuccess: () => {
+          toast.success("User saved");
+          // Unless something was edited since.
+          setEdits((now) => (now === edits ? {} : now));
+        },
+      },
     );
   }
 
   return (
     <form onSubmit={save} className="flex flex-col items-start gap-3">
-      <Field label="Display name" error={update.error?.message}>
+      <Field label="Display name">
         {(control) => (
           <Input
             {...control}
             value={displayName}
-            onChange={(event) => setDisplayName(event.target.value)}
+            onChange={(event) => setEdits({ ...edits, displayName: event.target.value })}
           />
         )}
       </Field>
@@ -66,15 +83,40 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
           legend="Groups"
           items={groups.map((group) => ({ id: group.id, label: group.name }))}
           selected={groupIds}
-          onChange={setGroupIds}
+          onChange={(groupIds) => setEdits({ ...edits, groupIds })}
           empty="There are no groups yet."
         />
+      )}
+      <Field
+        label="Access ends"
+        help={endsAt === null ? "Access has no end." : `Until ${formatDateTime(endsAt)}.`}
+      >
+        {(control) => (
+          <Input
+            {...control}
+            type="date"
+            max="9999-12-29"
+            className="w-40"
+            value={day}
+            onChange={(event) => setEdits({ ...edits, day: event.target.value })}
+          />
+        )}
+      </Field>
+      {update.error && (
+        <p role="alert" className="text-label text-danger">
+          {update.error.message}
+        </p>
       )}
       <Button type="submit" size="small" disabled={update.isPending}>
         Save
       </Button>
     </form>
   );
+}
+
+/** The last millisecond of that day in the browser's time zone; `null` without a day. */
+function endOfDay(day: string): number | null {
+  return day ? midnightOf(day, 1) - 1 : null;
 }
 
 function PasteKeyDialog({ userId, onClose }: { userId: number; onClose: () => void }) {

@@ -51,6 +51,8 @@ pub struct KeyOwner {
     pub user_id: i64,
     pub username: String,
     pub enabled: bool,
+    /// The user's end date in Unix milliseconds.
+    pub ends_at: Option<i64>,
 }
 
 impl UserKey {
@@ -91,7 +93,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<UserKey, ApiError> {
 
 pub fn owner(conn: &Connection, fingerprint: &str) -> rusqlite::Result<Option<KeyOwner>> {
     conn.prepare_cached(
-        "SELECT user_key.id, is_admin, user_id, username, enabled \
+        "SELECT user_key.id, is_admin, user_id, username, enabled, ends_at \
          FROM user_key JOIN user ON user.id = user_id WHERE fingerprint = ?1",
     )?
     .query_row([fingerprint], |row| {
@@ -101,6 +103,7 @@ pub fn owner(conn: &Connection, fingerprint: &str) -> rusqlite::Result<Option<Ke
             user_id: row.get(2)?,
             username: row.get(3)?,
             enabled: row.get(4)?,
+            ends_at: row.get(5)?,
         })
     })
     .optional()
@@ -240,7 +243,7 @@ mod tests {
     use russh::keys::{Algorithm, PrivateKey};
 
     use super::{
-        super::testing::{ADMIN, NOW, add_key, add_user, audit, key, open, set_enabled, write},
+        super::testing::{ADMIN, NOW, add_key, add_user, audit, key, open, set_access, write},
         *,
     };
     use crate::db::Db;
@@ -251,6 +254,37 @@ mod tests {
             update(t, NOW, ADMIN, id, &KeyUpdate { name, is_admin })
         })
         .await
+    }
+
+    /// The end of 2099.
+    const FAR: Option<i64> = Some(4_102_444_800_000);
+
+    /// Every change that would take the admin key `first` of `alice` is refused.
+    async fn the_key_of_alice_stays(
+        db: &Db,
+        (alice, first): (i64, i64),
+        of_bob: (bool, Option<i64>),
+    ) {
+        let entries = audit(db).await.len();
+        for (case, result) in [
+            ("disabled", set_access(db, alice, (false, None)).await),
+            ("an end date", set_access(db, alice, (true, FAR)).await),
+            ("demoted", set(db, first, "first", false).await),
+            (
+                "deleted",
+                write(db, move |t| delete(t, NOW, ADMIN, first)).await,
+            ),
+            (
+                "owner deleted",
+                write(db, move |t| users::delete(t, NOW, ADMIN, alice)).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(ApiError::LastAdminKey)),
+                "{case}, bob {of_bob:?}"
+            );
+        }
+        assert_eq!(audit(db).await.len(), entries);
     }
 
     #[tokio::test]
@@ -287,8 +321,8 @@ mod tests {
         let db = open(&dir);
         let [alice, bob] = [add_user(&db, "alice").await, add_user(&db, "bob").await];
         // Before the first admin has joined there is nothing to protect.
-        set_enabled(&db, bob, false).await.expect("allowed");
-        set_enabled(&db, bob, true).await.expect("allowed");
+        set_access(&db, bob, (false, None)).await.expect("allowed");
+        set_access(&db, bob, (true, None)).await.expect("allowed");
 
         let first = add_key(&db, alice, "first", (key(), true))
             .await
@@ -296,28 +330,17 @@ mod tests {
         let second = add_key(&db, bob, "second", (key(), true))
             .await
             .expect("a new key");
-        set_enabled(&db, bob, false).await.expect("alice is left");
 
-        let entries = audit(&db).await.len();
-        for (case, result) in [
-            ("disabled", set_enabled(&db, alice, false).await),
-            ("demoted", set(&db, first, "first", false).await),
-            (
-                "deleted",
-                write(&db, move |t| delete(t, NOW, ADMIN, first)).await,
-            ),
-            (
-                "owner deleted",
-                write(&db, move |t| users::delete(t, NOW, ADMIN, alice)).await,
-            ),
-        ] {
-            assert!(matches!(result, Err(ApiError::LastAdminKey)), "{case}");
+        // Neither a disabled owner's admin key keeps the door open, nor one with an end date,
+        // however far.
+        for of_bob in [(false, None), (true, FAR)] {
+            set_access(&db, bob, of_bob).await.expect("alice is left");
+            the_key_of_alice_stays(&db, (alice, first), of_bob).await;
         }
-        assert_eq!(audit(&db).await.len(), entries);
         let first = db.read(move |conn| get(conn, first)).await;
         assert!(first.is_ok_and(|key| key.is_admin), "rolled back");
 
-        // A disabled owner's admin key is not what keeps the door open.
+        // A disabled owner's admin key, or one with an end date, can go.
         write(&db, move |t| delete(t, NOW, ADMIN, second))
             .await
             .expect("alice is left");

@@ -141,9 +141,11 @@ impl Tenants {
         }
     }
 
-    /// Closes the connections of the tenants that are over at `now`.
+    /// Closes the connections of the tenants and of the users that are over at `now`.
     pub fn close_ended(&self, now: Timestamp) {
+        self.service.state.conns.close_ended(now);
         for open in self.realms.load().by_slug.values() {
+            open.served.state.conns.close_ended(now);
             close_refused(&open.served.state, now);
         }
     }
@@ -322,6 +324,7 @@ mod tests {
         let holder = Holder {
             user_id: 1,
             key_id: 1,
+            ends_at: None,
         };
         let conn = state.conns.register(holder, None).expect("the first one");
 
@@ -345,5 +348,28 @@ mod tests {
         let exported = exported.expect("the export file");
         assert!(exported.contains("connection.closed"), "{exported}");
         assert!(!files::tenant_folder(config, 1).exists());
+    }
+
+    #[tokio::test]
+    async fn users_are_cut_off_at_their_end_date_in_every_realm() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = testing::tenants(&dir);
+        let end = Timestamp::constant(1_800_000_000, 0);
+        let realms = tenants.realms();
+        let conns: Vec<_> = realms
+            .iter()
+            .map(|state| {
+                let holder = Holder {
+                    user_id: 1,
+                    key_id: 1,
+                    ends_at: Some(end),
+                };
+                state.conns.register(holder, None).expect("the first one")
+            })
+            .collect();
+
+        tenants.close_ended(end);
+        let closed = conns.iter().map(|conn| conn.close.is_cancelled());
+        assert_eq!(closed.collect::<Vec<_>>(), [true, true]);
     }
 }

@@ -17,6 +17,12 @@ const HOUR = 3_600_000;
 export const midnight = (date: Date, days: number) =>
   new Date(date.getFullYear(), date.getMonth(), date.getDate() + days).getTime();
 
+/** Local midnight `days` after `day`, the value of a date input. */
+export const midnightOf = (day: string, days: number) => midnight(new Date(`${day}T00:00`), days);
+
+/** `YYYY-MM-DD` of the local day, the value of a date input. */
+export const dateInput = new Intl.DateTimeFormat("sv-SE");
+
 export function resolveRange(range: Range, now: number): UsageQuery {
   if (range === "24h") {
     const to = Math.ceil(now / HOUR) * HOUR;
@@ -27,8 +33,8 @@ export function resolveRange(range: Range, now: number): UsageQuery {
     const days = range === "7d" ? 7 : 30;
     return { from: midnight(today, 1 - days), to: midnight(today, 1), bucket: "day" };
   }
-  const from = new Date(`${range.from}T00:00`).getTime();
-  const to = midnight(new Date(`${range.to}T00:00`), 1);
+  const from = midnightOf(range.from, 0);
+  const to = midnightOf(range.to, 1);
   return { from, to, bucket: to - from > 49 * HOUR ? "day" : "hour" };
 }
 

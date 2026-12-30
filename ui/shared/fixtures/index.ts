@@ -275,6 +275,7 @@ export const golden = {
       display_name: "Alice Martin",
       enabled: true,
       created_at: 1_796_120_000_000,
+      ends_at: null,
       group_ids: [1],
     },
     {
@@ -283,6 +284,7 @@ export const golden = {
       display_name: "Bob Keller",
       enabled: true,
       created_at: 1_796_206_400_000,
+      ends_at: null,
       group_ids: [1, 2],
     },
     {
@@ -291,6 +293,7 @@ export const golden = {
       display_name: "Carol Weiss",
       enabled: false,
       created_at: 1_796_292_800_000,
+      ends_at: 1_814_399_999_999,
       group_ids: [],
     },
   ] satisfies User[],

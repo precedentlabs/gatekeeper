@@ -451,6 +451,7 @@ mod tests {
         let holder = Holder {
             user_id: 1,
             key_id: 1,
+            ends_at: None,
         };
         let conn = state.conns.register(holder, None).expect("the first one");
         state.standing.store(Arc::new(Standing {

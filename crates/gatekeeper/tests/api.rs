@@ -28,6 +28,7 @@ use harness::{
     management::{ADMIN_ROUTES, call, delete, fixture, get, post, put, refused},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
+    within,
 };
 use http::Method;
 use jiff::{SignedDuration, Timestamp};
@@ -590,7 +591,8 @@ async fn accounts_are_managed_and_their_rules_hold() {
     )
     .await;
     assert_eq!(team, json!({"id": 1, "name": "team", "user_ids": [1]}));
-    let new = json!({"username": "bob", "display_name": " Bob ", "group_ids": [1]});
+    let new =
+        json!({"username": "bob", "display_name": " Bob ", "ends_at": null, "group_ids": [1]});
     let bob = post(&admin, "admin/users", &new).await;
     assert_eq!(
         (&bob["id"], &bob["display_name"], &bob["group_ids"]),
@@ -601,7 +603,7 @@ async fn accounts_are_managed_and_their_rules_hold() {
         &admin,
         Method::POST,
         "admin/users",
-        Some(r#"{"username":"=cmd","display_name":"","group_ids":[]}"#),
+        Some(r#"{"username":"=cmd","display_name":"","ends_at":null,"group_ids":[]}"#),
     )
     .await;
     assert_eq!(status, 400);
@@ -609,10 +611,13 @@ async fn accounts_are_managed_and_their_rules_hold() {
     assert!(message.contains("a-z, 0-9"), "{message}");
     let long = "x".repeat(101);
     for name in [long.as_str(), "a\u{202e}b", "a\nb"] {
-        let body = json!({"username": "eve", "display_name": name, "group_ids": []}).to_string();
+        let body =
+            json!({"username": "eve", "display_name": name, "ends_at": null, "group_ids": []})
+                .to_string();
         let answer = refused(&admin, Method::POST, "admin/users", &body).await;
         assert_eq!(answer, (400, "invalid_request".to_owned()), "{name:?}");
-        let body = json!({"display_name": name, "enabled": true, "group_ids": []}).to_string();
+        let body = json!({"display_name": name, "enabled": true, "ends_at": null, "group_ids": []})
+            .to_string();
         let answer = refused(&admin, Method::PUT, "admin/users/2", &body).await;
         assert_eq!(answer.0, 400, "{name:?}");
     }
@@ -678,7 +683,12 @@ async fn the_last_admin_key_stays() {
         (
             Method::PUT,
             "admin/users/1",
-            r#"{"display_name":"","enabled":false,"group_ids":[]}"#,
+            r#"{"display_name":"","enabled":false,"ends_at":null,"group_ids":[]}"#,
+        ),
+        (
+            Method::PUT,
+            "admin/users/1",
+            r#"{"display_name":"","enabled":true,"ends_at":4102444800000,"group_ids":[]}"#,
         ),
         (Method::DELETE, "admin/users/1", ""),
         (
@@ -705,7 +715,7 @@ async fn disabling_and_deleting_cut_the_tunnel_at_once() {
     let admin = server.connect("alice", true).await;
     let names = ["disabled", "deleted", "keyless"];
     let _clients = join_all(names.map(|name| server.connect(name, false))).await;
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+    let disable = json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
     for (n, name) in (1..).zip(names) {
         let id = server.user(name).await;
         let path = format!("admin/users/{id}");
@@ -721,6 +731,67 @@ async fn disabling_and_deleting_cut_the_tunnel_at_once() {
         assert_eq!(closed.len(), n, "{name}");
         assert_eq!(closed[n - 1].username.as_deref(), Some(name));
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_end_date_is_a_time_or_null_and_always_said() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let bob = format!("admin/users/{}", server.user("bob").await);
+    for ends_at in ["", r#""ends_at":9223372036854775807,"#] {
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "admin/users",
+                format!(r#"{{"username":"eve","display_name":"",{ends_at}"group_ids":[]}}"#),
+            ),
+            (
+                Method::PUT,
+                &bob,
+                format!(r#"{{"display_name":"","enabled":true,{ends_at}"group_ids":[]}}"#),
+            ),
+        ] {
+            let answer = refused(&admin, method, path, &body).await;
+            assert_eq!(answer, (400, "invalid_request".to_owned()), "{body}");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_tunnel_closes_when_the_access_of_its_user_ends() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let _bob = server.connect("bob", false).await;
+    let _carol = server.connect("carol", false).await;
+    let [bob, carol] = [server.user("bob").await, server.user("carol").await];
+    let until_then = async |user: i64, end: i64| {
+        let change = json!({"display_name": "", "enabled": true, "ends_at": end, "group_ids": []});
+        let saved = put(&admin, &format!("admin/users/{user}"), &change).await;
+        assert_eq!(saved["ends_at"], end);
+    };
+
+    // The tunnel was opened without an end date, so the new one has to reach it.
+    let end = (Timestamp::now() + SignedDuration::from_secs(2)).as_millisecond();
+    until_then(bob, end).await;
+    let closed = server.audited(Kind::ConnectionClosed, 1).await;
+    assert!(Timestamp::now().as_millisecond() >= end, "not before");
+    assert_eq!(closed[0].username.as_deref(), Some("bob"));
+    assert_eq!(detail(&closed[0])["reason"], "access_ended");
+    let refused = server.audited(Kind::LoginRefused, 1).await;
+    assert_eq!(detail(&refused[0])["reason"], "access_ended");
+
+    // A date that has passed already closes at once.
+    until_then(carol, 1).await;
+    let closed = server.audited(Kind::ConnectionClosed, 2);
+    let closed = within(Duration::from_secs(1), "carol's tunnel", closed).await;
+    assert_eq!(detail(&closed[1])["reason"], "access_ended");
+
+    let review = get(&admin, "admin/access-review").await;
+    let users = review["users"].as_array().expect("users").iter();
+    let enabled: Vec<_> = users.map(|user| user["enabled"].as_bool()).collect();
+    assert_eq!(enabled, [Some(true), Some(false), Some(false)]);
     server.stop().await;
 }
 
@@ -742,7 +813,8 @@ async fn a_change_takes_effect_when_its_sender_leaves_at_once() {
         let keys = get(&admin, &path).await;
         format!("{path}/{}", keys[0]["id"])
     };
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": []}).to_string();
+    let disable =
+        json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []}).to_string();
     for (n, sender, method, path, body, is_done) in [
         (
             1,
@@ -842,7 +914,8 @@ async fn admins_who_end_their_own_connection_get_the_answer_first() {
             }
             "keyless" => delete(&own, &key).await,
             "disabled" => {
-                let change = json!({"display_name": "", "enabled": false, "group_ids": []});
+                let change =
+                    json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
                 assert_eq!(put(&own, &user, &change).await["enabled"], false);
             }
             _ => delete(&own, &user).await,
@@ -944,7 +1017,8 @@ fn reports_cannot_keep_a_disabled_user_connected() {
         })
         .await;
 
-        let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+        let disable =
+            json!({"display_name": "", "enabled": false, "ends_at": null, "group_ids": []});
         let cut = async {
             bob.reached("cut off", |state| *state != TunnelState::Connected)
                 .await;
@@ -2176,10 +2250,13 @@ async fn providers_and_the_review_name_users_without_a_token() {
     switch["per_user_token"] = true.into();
     let on = put(&admin, "admin/providers/1", &switch).await;
     assert_eq!(on["tokens_missing"], json!([bob]));
-    // A disabled user needs none, but the review says what is missing.
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": [1]});
-    put(&admin, "admin/users/2", &disable).await;
-    assert_eq!(missing().await, json!([]));
+    // A user who is disabled or past the end date needs none, but the review says what is missing.
+    for (enabled, ends_at) in [(false, None), (true, Some(1))] {
+        let change = json!({"display_name": "", "enabled": enabled, "ends_at": ends_at,
+                            "group_ids": [1]});
+        put(&admin, "admin/users/2", &change).await;
+        assert_eq!(missing().await, json!([]), "{change}");
+    }
     assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);
     server.stop().await;
 }

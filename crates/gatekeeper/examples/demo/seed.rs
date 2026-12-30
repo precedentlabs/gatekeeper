@@ -204,7 +204,7 @@ pub async fn service_admin(state: &AppState) -> anyhow::Result<Login> {
     let public_key = key.public_key().clone();
     let add = move |t: &Transaction<'_>| {
         let (now, by) = (Timestamp::now(), Actor::default());
-        let user_id = users::create(t, now, by, (username, "Anna Berger"), None)?;
+        let user_id = users::create(t, now, by, (username, "Anna Berger", None), None)?;
         let key = NewKey {
             name: "laptop",
             public_key: &public_key,
@@ -257,7 +257,7 @@ fn add_people(
         } = person;
         let user_id = match users::by_username(t, username) {
             Err(ApiError::NotFound) => {
-                users::create(t, at, Actor::default(), (username, name), None)
+                users::create(t, at, Actor::default(), (username, name, None), None)
             }
             user => user.map(|user| user.id),
         }?;

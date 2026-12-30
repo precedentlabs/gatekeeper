@@ -405,7 +405,7 @@ test("a service admin gets only admin invites and admin keys", async () => {
   expect(posts.map(({ path, body }) => [path.replace(/\d+/, "N"), body])).toEqual([
     ["service/users/N/keys", { name: "desk", public_key: "ssh-mldsa87-p384 AAAA", is_admin: true }],
     ["service/users/N/invites", { is_admin: true }],
-    ["service/users", { username: "dora", display_name: "", group_ids: [] }],
+    ["service/users", { username: "dora", display_name: "", group_ids: [], ends_at: null }],
     ["service/users/N/invites", { is_admin: true }],
   ]);
 });

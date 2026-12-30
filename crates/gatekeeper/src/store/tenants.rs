@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Change, name, name_is_free};
-use crate::{audit::Actor, error::ApiError, realm::Standing};
+use crate::{audit::Actor, end_date, error::ApiError, realm::Standing};
 
 #[derive(Serialize)]
 pub struct Tenant {
@@ -202,13 +202,7 @@ fn set_terms(
     mut old: Value,
     terms: &TenantUpdate,
 ) -> Result<(Value, Value), ApiError> {
-    if let Some(ms) = terms.ends_at
-        && Timestamp::from_millisecond(ms).is_err()
-    {
-        return Err(ApiError::InvalidRequest(
-            "The end date is not a valid time.",
-        ));
-    }
+    end_date::parse(terms.ends_at)?;
     transaction
         .prepare_cached(
             "UPDATE tenant SET name = ?2, company = ?3, contact = ?4, email = ?5, note = ?6, \

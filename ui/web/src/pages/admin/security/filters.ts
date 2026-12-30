@@ -1,6 +1,6 @@
 /** The log filters as the page address keeps them and as the server takes them. */
 
-import { midnight } from "../../../api/usage";
+import { midnightOf } from "../../../api/usage";
 
 export const RANGES = {
   "24h": { label: "Last 24 hours", days: 1 },
@@ -49,11 +49,11 @@ export const filterParams = (filters: Record<string, string>) =>
 export function apiParams({ range, from, to, kind, severity, user, ip }: Filters, now: number) {
   const since =
     range === "custom"
-      ? from && String(midnight(new Date(`${from}T00:00`), 0))
+      ? from && String(midnightOf(from, 0))
       : range && String(now - RANGES[range].days * 86_400_000);
   return filterParams({
     from: since,
-    to: to && String(midnight(new Date(`${to}T00:00`), 1)),
+    to: to && String(midnightOf(to, 1)),
     kind,
     severity,
     user_id: user,

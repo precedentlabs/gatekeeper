@@ -21,8 +21,8 @@ use crate::{audit::Audit, error::ApiError, ssh::Identity};
 /// Who asks for what.
 pub(super) struct Caller {
     pub(super) identity: Identity,
-    method: Method,
-    path: String,
+    pub(super) method: Method,
+    pub(super) path: String,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Caller {

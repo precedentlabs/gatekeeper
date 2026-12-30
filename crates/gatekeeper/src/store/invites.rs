@@ -10,6 +10,7 @@ use super::{keys, severity, users};
 use crate::{
     audit::{self, Actor, Event, Kind},
     config::PublicAddress,
+    end_date,
     error::ApiError,
 };
 
@@ -104,7 +105,7 @@ pub fn redeem(
     let invite = transaction
         .prepare_cached(
             "SELECT invite.id, user_id, username, is_admin, expires_at, used_at IS NOT NULL, \
-             enabled FROM invite JOIN user ON user.id = user_id WHERE code_hash = ?1",
+             enabled, ends_at FROM invite JOIN user ON user.id = user_id WHERE code_hash = ?1",
         )?
         .query_row([code_hash(redemption.code)], |row| {
             Ok((
@@ -115,10 +116,12 @@ pub fn redeem(
                 row.get::<_, i64>(4)?,
                 row.get::<_, bool>(5)?,
                 row.get::<_, bool>(6)?,
+                row.get::<_, Option<i64>>(7)?,
             ))
         })
         .optional()?;
-    let Some((id, user_id, username, is_admin, expires_at, is_used, enabled)) = invite else {
+    let Some((id, user_id, username, is_admin, expires_at, is_used, enabled, ends_at)) = invite
+    else {
         return Ok(Redeemed::Refused {
             reason: "unknown",
             invite: None,
@@ -129,7 +132,7 @@ pub fn redeem(
         Some("used")
     } else if expires_at <= now_ms {
         Some("expired")
-    } else if !enabled {
+    } else if !enabled || end_date::is_over(ends_at, now) {
         Some("user_disabled")
     } else {
         None
@@ -179,7 +182,7 @@ fn append(
 #[cfg(test)]
 mod tests {
     use super::{
-        super::testing::{NOW, add_user, audit, invite, key, open, set_enabled, write},
+        super::testing::{NOW, add_user, audit, invite, key, open, set_access, write},
         *,
     };
     use crate::db::Db;
@@ -244,9 +247,14 @@ mod tests {
         let db = open(&dir);
         let bob = add_user(&db, "bob").await;
         let code = invite(&db, NOW, false).await.expect("creates").invite.code;
-        for (enabled, expected) in [(false, "user_disabled"), (true, "joined")] {
-            set_enabled(&db, bob, enabled).await.expect("bob exists");
-            assert_eq!(join(&db, code, NOW).await, expected);
+        let now = NOW.as_millisecond();
+        for (access, expected) in [
+            ((false, None), "user_disabled"),
+            ((true, Some(now)), "user_disabled"),
+            ((true, Some(now + 1)), "joined"),
+        ] {
+            set_access(&db, bob, access).await.expect("bob exists");
+            assert_eq!(join(&db, code, NOW).await, expected, "{access:?}");
         }
     }
 

@@ -35,6 +35,7 @@ export function NewUserDialog({ groups, onCreated, onClose }: NewUserDialogProps
           username,
           display_name: displayName,
           group_ids: groupIds,
+          ends_at: null,
         });
         onCreated(user, adminInvite);
       }}

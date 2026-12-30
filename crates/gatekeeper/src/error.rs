@@ -64,7 +64,7 @@ pub enum ApiError {
     InvalidPolicy(GraphError),
     #[error("The policy was changed by someone else.")]
     PolicyChanged,
-    #[error("The last admin key cannot be removed.")]
+    #[error("An enabled user without an end date must keep an admin key.")]
     LastAdminKey,
     #[error("This needs a service admin.")]
     ServiceAdminRequired,

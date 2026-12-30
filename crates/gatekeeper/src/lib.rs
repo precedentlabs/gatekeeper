@@ -10,6 +10,7 @@ pub mod config;
 pub mod conns;
 pub mod db;
 pub mod discovery;
+pub mod end_date;
 pub mod error;
 pub mod export;
 pub mod files;

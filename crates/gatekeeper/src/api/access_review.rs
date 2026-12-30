@@ -155,11 +155,12 @@ impl AccessReview {
             let groups = groups
                 .iter()
                 .filter(|group| group.user_ids.contains(&user.id));
+            let enabled = user.is_enabled_at(now);
             reviewed.push(AccessUser {
                 user_id: user.id,
                 username: user.username,
                 display_name: user.display_name,
-                enabled: user.enabled,
+                enabled,
                 groups: groups.map(|group| group.name.clone()).collect(),
                 last_login,
                 keys: keys

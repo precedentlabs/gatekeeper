@@ -490,7 +490,7 @@ async fn a_quota_stops_what_is_new_and_removes_nothing() {
     let server = Server::start().await;
     let anna = server.connect("service/anna", true).await;
     let alice = server.connect("a/alice", true).await;
-    let user = |name: &str| json!({"username": name, "display_name": "", "group_ids": []});
+    let user = |name: &str| json!({"username": name, "display_name": "", "ends_at": null, "group_ids": []});
     let provider =
         |name: &str| json!({"name": name, "per_user_token": false, "tokens_on_new_host": null});
     post(&alice, "admin/providers", &provider("zero")).await;

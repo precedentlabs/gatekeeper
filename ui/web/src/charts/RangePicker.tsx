@@ -9,12 +9,9 @@ import {
 import { formatDate } from "@gatekeeper/shared/format";
 import { useState } from "react";
 
-import { midnight, type Range, resolveRange } from "../api/usage";
+import { dateInput, midnight, type Range, resolveRange } from "../api/usage";
 
 const PRESETS = { "24h": "Last 24 hours", "7d": "Last 7 days", "30d": "Last 30 days" };
-
-/** `YYYY-MM-DD` of the local day, the value of a date input. */
-const dateInput = new Intl.DateTimeFormat("sv-SE");
 
 /** "last 7 days", or the two dates of a custom range. */
 export function rangeLabel(range: Range): string {

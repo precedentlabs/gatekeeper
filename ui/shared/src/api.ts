@@ -99,13 +99,15 @@ export type User = {
   display_name: string;
   enabled: boolean;
   created_at: number;
+  /** From then on the user counts as disabled; `null` is no end. */
+  ends_at: number | null;
   group_ids: number[];
 };
 
-export type UserCreate = Pick<User, "username" | "display_name" | "group_ids">;
+export type UserCreate = Pick<User, "username" | "display_name" | "ends_at" | "group_ids">;
 
 /** The username is fixed: it is the SSH user name in every issued profile. */
-export type UserUpdate = Pick<User, "display_name" | "enabled" | "group_ids">;
+export type UserUpdate = Pick<User, "display_name" | "enabled" | "ends_at" | "group_ids">;
 
 export type UserKey = {
   id: number;

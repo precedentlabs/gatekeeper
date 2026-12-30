@@ -24,6 +24,7 @@ use super::{Channels, Handler, Login, Server};
 use crate::{
     attempts::network,
     audit::{Actor, Event, Kind, REASON, Severity},
+    end_date,
     store::keys,
 };
 
@@ -128,7 +129,8 @@ impl Server {
 enum End {
     Client,
     Keepalive,
-    /// The tenant was suspended or is over, the user was disabled, or the key deleted or changed.
+    /// The tenant was suspended or is over, the user was disabled or is past the end date, or the
+    /// key was deleted or changed.
     Revoked,
     Shutdown,
 }
@@ -237,9 +239,13 @@ impl Connection {
             End::Revoked => {
                 let fingerprint = Arc::clone(&login.identity.key_fingerprint);
                 let owner = state.db.read(move |conn| keys::owner(conn, &fingerprint));
-                match (state.refusal(Timestamp::now()), owner.await) {
+                let now = Timestamp::now();
+                match (state.refusal(now), owner.await) {
                     (Some(refusal), _) => refusal.reason(),
                     (None, Ok(Some(owner))) if !owner.enabled => "disabled",
+                    (None, Ok(Some(owner))) if end_date::is_over(owner.ends_at, now) => {
+                        "access_ended"
+                    }
                     _ => "key_removed",
                 }
             }

@@ -144,7 +144,8 @@ fn must_exist(conn: &Connection, query: &'static str, id: i64) -> Result<(), Api
     }
 }
 
-/// Runs `change` and refuses it when it takes the last admin key that can log in.
+/// Runs `change` and refuses it when it takes the last admin key that can log in and whose user has
+/// no end date.
 fn keep_an_admin(
     transaction: &Transaction<'_>,
     change: &str,
@@ -154,7 +155,7 @@ fn keep_an_admin(
         transaction
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM user_key JOIN user ON user.id = user_id \
-                 WHERE is_admin AND enabled)",
+                 WHERE is_admin AND enabled AND ends_at IS NULL)",
             )?
             .query_row([], |row| row.get::<_, bool>(0))
     };
@@ -223,7 +224,7 @@ pub mod testing {
 
     pub async fn add_user(db: &Db, username: &'static str) -> i64 {
         write(db, move |t| {
-            users::create(t, NOW, ADMIN, (username, ""), None)
+            users::create(t, NOW, ADMIN, (username, "", None), None)
         })
         .await
         .expect("a new user")
@@ -247,10 +248,15 @@ pub mod testing {
         .await
     }
 
-    pub async fn set_enabled(db: &Db, user_id: i64, enabled: bool) -> Result<(), ApiError> {
+    pub async fn set_access(
+        db: &Db,
+        user_id: i64,
+        (enabled, ends_at): (bool, Option<i64>),
+    ) -> Result<(), ApiError> {
         let update = UserUpdate {
             display_name: String::new(),
             enabled,
+            ends_at,
         };
         write(db, move |t| users::update(t, NOW, ADMIN, user_id, &update)).await
     }
@@ -260,7 +266,7 @@ pub mod testing {
         write(db, move |t| {
             let user_id = match users::by_username(t, "bob") {
                 Ok(user) => user.id,
-                Err(_) => users::create(t, now, ADMIN, ("bob", ""), None)?,
+                Err(_) => users::create(t, now, ADMIN, ("bob", "", None), None)?,
             };
             let new = NewInvite {
                 user_id,

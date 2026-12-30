@@ -38,6 +38,8 @@ struct NewUser {
     username: String,
     display_name: String,
     group_ids: Vec<i64>,
+    #[serde(deserialize_with = "Option::deserialize")] // a plain `Option` may be missing
+    ends_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -125,8 +127,8 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, Api
 async fn create(commit: Commit, JsonBody(new): JsonBody<NewUser>) -> Result<Json<User>, ApiError> {
     let state = Arc::clone(&commit.state);
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
-        let names = (&*new.username, &*new.display_name);
-        let id = users::create(t, now, actor, names, state.standing.load().max_users)?;
+        let fields = (&*new.username, &*new.display_name, new.ends_at);
+        let id = users::create(t, now, actor, fields, state.standing.load().max_users)?;
         groups::set_of_user(t, now, actor, id, &new.group_ids)?;
         Ok(id)
     };
@@ -141,12 +143,13 @@ async fn update(
     let user = commit.run_and_cut(move |t, now, actor| {
         users::update(t, now, actor, id, &changed.user)?;
         groups::set_of_user(t, now, actor, id, &changed.group_ids)?;
-        let cut = if changed.user.enabled {
-            Cut::Nothing
+        let user = User::read(t, id)?;
+        let cut = if user.user.is_enabled_at(now) {
+            Cut::Until(id)
         } else {
             Cut::User(id)
         };
-        Ok((User::read(t, id)?, cut))
+        Ok((user, cut))
     });
     user.await.map(Json)
 }

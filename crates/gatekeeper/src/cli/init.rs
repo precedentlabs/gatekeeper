@@ -94,7 +94,8 @@ impl Args {
         let db = files::database(&config, Realm::Service)?;
         let created = db.write(move |transaction| {
             let (now, actor) = (Timestamp::now(), Actor::default());
-            let user_id = users::create(transaction, now, actor, (&self.admin, &self.admin), None)?;
+            let names = (&*self.admin, &*self.admin, None);
+            let user_id = users::create(transaction, now, actor, names, None)?;
             let new = NewInvite {
                 user_id,
                 is_admin: true,

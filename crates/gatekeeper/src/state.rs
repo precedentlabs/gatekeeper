@@ -21,6 +21,7 @@ use crate::{
     conns::{self, Conns},
     db::Db,
     discovery::user_lists::UserLists,
+    end_date,
     error::ApiError,
     proxy::{ProxyState, balance::Balancer},
     public_ip::{self, NotPublic, PublicOnly},
@@ -187,10 +188,7 @@ impl AppState {
         let standing = self.standing.load();
         if standing.suspended {
             Some(Refusal::Suspended)
-        } else if standing
-            .ends_at
-            .is_some_and(|end| end <= now.as_millisecond())
-        {
+        } else if end_date::is_over(standing.ends_at, now) {
             Some(Refusal::Ended)
         } else {
             None

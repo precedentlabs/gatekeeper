@@ -14,6 +14,7 @@ use super::extract::Caller;
 use crate::{
     audit::Actor,
     conns::Conns,
+    end_date,
     error::ApiError,
     realm::Realm,
     ssh::Identity,
@@ -25,18 +26,20 @@ use crate::{
 /// answer must reach the client first, and nothing tells when it has.
 const LAST_ANSWER: Duration = Duration::from_millis(500);
 
-/// The connections that a change ends.
+/// The connections that a change ends, at once or later.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cut {
     Nothing,
     User(i64),
     Key(i64),
+    /// Those of the user end at the stored end date.
+    Until(i64),
 }
 
 /// What the key that asks for a change must still be allowed when it is made. The [`Identity`] is
 /// from the login, and a change that took the right away may have been committed since.
 pub(super) trait Right: Send + Sync + 'static {
-    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError>;
+    fn check(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<(), ApiError>;
 }
 
 /// To change everything: an admin key.
@@ -124,9 +127,9 @@ impl<R: Right> Commit<R> {
         + 'static,
     ) -> Result<T, ApiError> {
         let (state, caller) = (Arc::clone(&self.state), Arc::clone(&self.caller));
-        self.run_and(change, move |(answer, cut)| {
-            close(&state.conns, &caller.identity, cut);
-            ready(Ok(answer))
+        self.run_and(change, async move |(answer, cut)| {
+            close(&state, &caller.identity, cut).await?;
+            Ok(answer)
         })
         .await
     }
@@ -167,7 +170,8 @@ impl<R: Right> Commit<R> {
 }
 
 /// Closes the connections that a committed change ends. A login that comes now asks the database.
-fn close(conns: &Arc<Conns>, asking: &Identity, cut: Cut) {
+async fn close(state: &AppState, asking: &Identity, cut: Cut) -> Result<(), ApiError> {
+    let conns = &state.conns;
     let &Identity {
         conn_id,
         user_id,
@@ -178,6 +182,7 @@ fn close(conns: &Arc<Conns>, asking: &Identity, cut: Cut) {
         Cut::Nothing => {}
         Cut::User(id) => conns.close_user(id, Some(conn_id)),
         Cut::Key(id) => conns.close_key(id, Some(conn_id)),
+        Cut::Until(id) => set_stored_end(state, id).await?,
     }
     // In a tenant they are those of someone else when a service admin asks, but no connection there
     // has the id of the one to close.
@@ -185,6 +190,23 @@ fn close(conns: &Arc<Conns>, asking: &Identity, cut: Cut) {
         // Detached: it ends by itself, whether or not anyone still waits for the answer.
         tokio::spawn(close_later(Arc::clone(conns), conn_id));
     }
+    Ok(())
+}
+
+/// Reads the end date again, on the writer thread: changes made at once come here in any order, and
+/// the last one must set what was committed last.
+async fn set_stored_end(state: &AppState, user_id: i64) -> Result<(), ApiError> {
+    let conns = Arc::clone(&state.conns);
+    let set = move |t: &Transaction<'_>| match store::users::get(t, user_id) {
+        Ok(user) => {
+            conns.set_end(user_id, end_date::parse(user.ends_at)?);
+            Ok(())
+        }
+        // Deleted since, which closes them.
+        Err(ApiError::NotFound) => Ok(()),
+        Err(error) => Err(error),
+    };
+    state.db.write(set).await
 }
 
 /// Commits `change` if the key that asks for it still has the right.
@@ -202,8 +224,9 @@ async fn write<R: Right, T: Send + 'static>(
         let write = move |t: &Transaction<'_>| {
             // Only now, or the queue of one tenant would hold up every change of the service.
             let unchanged = runtime.block_on(rights.read_owned());
-            service_db.read_blocking(|conn| R::check(conn, &asking.identity))?;
-            let answer = change(t, Timestamp::now(), (&asking.identity).into())?;
+            let now = Timestamp::now();
+            service_db.read_blocking(|conn| R::check(conn, &asking.identity, now))?;
+            let answer = change(t, now, (&asking.identity).into())?;
             // Along with the answer, because the commit comes after this.
             Ok::<_, ApiError>((answer, unchanged))
         };
@@ -215,8 +238,9 @@ async fn write<R: Right, T: Send + 'static>(
         Realm::Tenant(_) => None,
     };
     let write = move |t: &Transaction<'_>| {
-        R::check(t, &asking.identity)?;
-        change(t, Timestamp::now(), (&asking.identity).into())
+        let now = Timestamp::now();
+        R::check(t, &asking.identity, now)?;
+        change(t, now, (&asking.identity).into())
     };
     state.db.write(write).await
 }
@@ -227,8 +251,8 @@ async fn close_later(conns: Arc<Conns>, conn_id: u64) {
 }
 
 impl Right for Admin {
-    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError> {
-        match usable_key(conn, identity) {
+    fn check(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<(), ApiError> {
+        match usable_key(conn, identity, now) {
             Ok(key) if key.is_admin => Ok(()),
             Ok(_) | Err(ApiError::NotFound) => Err(ApiError::AdminKeyRequired),
             Err(error) => Err(error),
@@ -237,15 +261,16 @@ impl Right for Admin {
 }
 
 impl Right for Own {
-    fn check(conn: &Connection, identity: &Identity) -> Result<(), ApiError> {
-        usable_key(conn, identity).map(drop)
+    fn check(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<(), ApiError> {
+        usable_key(conn, identity, now).map(drop)
     }
 }
 
-/// The key of the connection as stored now; `NotFound` once it is deleted or its user disabled.
-fn usable_key(conn: &Connection, identity: &Identity) -> Result<UserKey, ApiError> {
+/// The key of the connection as stored now; `NotFound` once it is deleted, or its user disabled or
+/// past the end date.
+fn usable_key(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<UserKey, ApiError> {
     let key = store::keys::get(conn, identity.key_id)?;
-    if store::users::get(conn, key.user_id)?.enabled {
+    if store::users::get(conn, key.user_id)?.is_enabled_at(now) {
         Ok(key)
     } else {
         Err(ApiError::NotFound)
@@ -256,5 +281,144 @@ fn usable_key(conn: &Connection, identity: &Identity) -> Result<UserKey, ApiErro
 fn log(what: &'static str, error: &ApiError) {
     if let ApiError::Internal(error) = error {
         tracing::error!(error = format!("{error:#}"), "{what}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, thread};
+
+    use http::Method;
+    use jiff::SignedDuration;
+    use tokio::{runtime::Runtime, sync::oneshot};
+
+    use super::*;
+    use crate::{
+        conns::Holder,
+        server::testing,
+        store::{
+            testing::{NOW, add_key, add_user, key, open, set_access},
+            users::{self, UserUpdate},
+        },
+    };
+
+    fn identity(user_id: i64, key_id: i64) -> Identity {
+        Identity {
+            realm: Realm::Tenant(1),
+            user_id,
+            username: "bob".into(),
+            key_id,
+            key_fingerprint: "SHA512:x".into(),
+            is_admin_key: true,
+            conn_id: 1,
+            ip: [192, 0, 2, 1].into(),
+        }
+    }
+
+    /// The codes with which `identity` is refused a change of its own and one as an admin, just
+    /// before, at and just after [`NOW`].
+    fn refusals(conn: &Connection, identity: &Identity) -> [[Option<&'static str>; 2]; 3] {
+        [-1, 0, 1].map(|after| {
+            let now = NOW + SignedDuration::from_millis(after);
+            let checks = [
+                Own::check(conn, identity, now),
+                Admin::check(conn, identity, now),
+            ];
+            checks.map(|checked| checked.err().map(|error| error.status_and_code().1))
+        })
+    }
+
+    #[tokio::test]
+    async fn no_change_is_made_from_the_end_date_of_the_user_on() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = open(&dir);
+        let bob = add_user(&db, "bob").await;
+        // Before there is any admin, so that bob may have an end date.
+        let end = Some(NOW.as_millisecond());
+        set_access(&db, bob, (true, end)).await.expect("allowed");
+        let key_id = add_key(&db, bob, "laptop", (key(), true))
+            .await
+            .expect("a new key");
+        let identity = identity(bob, key_id);
+        let checked = db.read(move |conn| Ok::<_, ApiError>(refusals(conn, &identity)));
+        let refused = [Some("not_found"), Some("admin_key_required")];
+        assert_eq!(
+            checked.await.expect("a valid query"),
+            [[None, None], refused, refused],
+            "before, at and after the date"
+        );
+    }
+
+    /// Gives the user an end date. `before` runs in the transaction.
+    async fn change_end(
+        state: Arc<AppState>,
+        admin: Identity,
+        (user_id, ends_at): (i64, Option<i64>),
+        before: impl FnOnce() + Send + 'static,
+    ) -> Result<(), ApiError> {
+        let caller = Caller {
+            identity: admin,
+            method: Method::PUT,
+            path: String::new(),
+        };
+        let commit = Commit::<Admin> {
+            state,
+            caller: Arc::new(caller),
+            right: PhantomData,
+        };
+        let update = UserUpdate {
+            display_name: String::new(),
+            enabled: true,
+            ends_at,
+        };
+        let change = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
+            before();
+            users::update(t, now, actor, user_id, &update)?;
+            Ok(((), Cut::Until(user_id)))
+        };
+        commit.run_and_cut(change).await
+    }
+
+    /// The runtime has one thread. The test holds it from before the older change is committed until
+    /// the newer one is in force, so the older one closes connections last.
+    #[tokio::test]
+    async fn open_connections_get_the_end_date_that_was_committed_last() {
+        let end = Timestamp::constant(4_102_444_800, 0);
+        let date = Some(end.as_millisecond());
+        for (older, newer) in [(None, date), (date, None)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let state = testing::state(&dir);
+            let [alice, bob] = [
+                add_user(&state.db, "alice").await,
+                add_user(&state.db, "bob").await,
+            ];
+            let key_id = add_key(&state.db, alice, "laptop", (key(), true)).await;
+            let admin = identity(alice, key_id.expect("a new key"));
+            let holder = Holder {
+                user_id: bob,
+                key_id: 0,
+                ends_at: None,
+            };
+            let conn = state.conns.register(holder, None).expect("the first one");
+
+            let (running, is_running) = oneshot::channel();
+            let (go, may_go) = mpsc::channel();
+            let wait = move || assert!(running.send(()).is_ok() && may_go.recv().is_ok());
+            let first = change_end(Arc::clone(&state), admin.clone(), (bob, older), wait);
+            let first = tokio::spawn(first);
+            is_running.await.expect("the older change runs");
+            go.send(()).expect("it waits");
+            let second = change_end(Arc::clone(&state), admin.clone(), (bob, newer), || ());
+            let second = thread::spawn(|| Runtime::new().expect("a runtime").block_on(second));
+            second.join().expect("no panic").expect("a valid change");
+            first.await.expect("no panic").expect("a valid change");
+
+            state.conns.close_ended(end);
+            let is_closed = conn.close.is_cancelled();
+            assert_eq!(is_closed, newer.is_some(), "{older:?}, then {newer:?}");
+
+            let deleted_since = close(&state, &admin, Cut::Until(99)).await;
+            deleted_since.expect("nothing is left to do");
+        }
     }
 }

@@ -15,6 +15,7 @@ use crate::{
     attempts::network,
     audit::{Actor, Event, Kind, REASON, Severity},
     conns::{Full, Holder},
+    end_date,
     realm::{Realm, Refusal},
     state::AppState,
     store::keys::{self, KeyOwner},
@@ -35,15 +36,21 @@ pub(super) enum Source {
     Username(Realm, Box<str>),
 }
 
-/// Why `owner`'s key may not log in to the realm of `state` as `username` now.
-fn refusal(state: &AppState, owner: Option<&KeyOwner>, username: &str) -> Option<&'static str> {
+/// Why `owner`'s key may not log in to the realm of `state` as `username` at `now`.
+fn refusal(
+    state: &AppState,
+    owner: Option<&KeyOwner>,
+    username: &str,
+    now: Timestamp,
+) -> Option<&'static str> {
     match owner {
         None => Some("unknown_key"),
         Some(owner) if owner.username != username => Some("wrong_user"),
         Some(owner) if !owner.enabled => Some("user_disabled"),
+        Some(owner) if end_date::is_over(owner.ends_at, now) => Some("access_ended"),
         // Service admins have no everyday keys: there is nothing that one could be used for.
         Some(owner) if state.realm == Realm::Service && !owner.is_admin => Some("not_an_admin_key"),
-        Some(_) => state.refusal(Timestamp::now()).map(Refusal::reason),
+        Some(_) => state.refusal(now).map(Refusal::reason),
     }
 }
 
@@ -146,7 +153,8 @@ impl Handler {
             move |conn| keys::owner(conn, &fingerprint)
         });
         let owner = owner.await.context("looking up a key")?;
-        if let Some(reason) = refusal(&realm.state, owner.as_ref(), username) {
+        let now = Timestamp::now();
+        if let Some(reason) = refusal(&realm.state, owner.as_ref(), username, now) {
             let of = (&*fingerprint, owner.as_ref());
             self.refuse_login(&realm.state, username, reason, of);
             return Ok(None);
@@ -211,6 +219,7 @@ impl Handler {
         let holder = Holder {
             user_id: verified.user_id,
             key_id: verified.key_id,
+            ends_at: end_date::parse(verified.ends_at)?,
         };
         let max = state.standing.load().max_connections;
         let conn = state.conns.register(holder, max).map_err(|full| {
@@ -241,12 +250,18 @@ impl Handler {
             .context("looking up a key again")?;
         // A key that was deleted and added again is not the one that `conn` is registered for.
         let owner = owner.filter(|owner| owner.key_id == verified.key_id);
-        if let Some(reason) = refusal(state, owner.as_ref(), &verified.username) {
+        if let Some(reason) = refusal(state, owner.as_ref(), &verified.username, now) {
             let of = (&*fingerprint, owner.as_ref());
             self.refuse_login(state, &verified.username, reason, of);
             anyhow::bail!("the key or its tenant was changed during the login");
         }
         let owner = owner.context("the key is gone")?;
+        // `conn` is closed at the date that it was registered with, unless a change after this
+        // second look sets another one.
+        anyhow::ensure!(
+            owner.ends_at == verified.ends_at,
+            "the end date was changed during the login"
+        );
 
         let identity = Identity {
             realm: state.realm,
@@ -310,7 +325,7 @@ mod tests {
         realm::Standing,
         server,
         ssh::{Channels, Timing},
-        store::testing::{ADMIN, NOW, add_key, add_user, key, write},
+        store::testing::{ADMIN, NOW, add_key, add_user, key, set_access, write},
     };
 
     /// A server without a listener.
@@ -347,8 +362,15 @@ mod tests {
             .expect("deletes");
         register().await.expect("a new key");
 
+        let undated = owner().await;
+        let later = Timestamp::now() + SignedDuration::from_hours(1);
+        set_access(db, bob, (true, Some(later.as_millisecond())))
+            .await
+            .expect("allowed");
+
         for (case, verified, suspended, expected) in [
             ("deleted key", deleted, false, false),
+            ("end date set meanwhile", undated, false, false),
             ("current key", owner().await, false, true),
             ("suspended tenant", owner().await, true, false),
         ] {
@@ -367,6 +389,30 @@ mod tests {
             let result = handler.log_in(verified, b"SSH-2.0-test").await;
             assert_eq!(result.is_ok(), expected, "{case}");
             assert_eq!(login.try_recv().is_ok(), expected, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_login_is_refused_from_the_end_date_of_the_user_on() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let server = server(&dir);
+        let acme = server.tenants.get("acme").expect("a tenant");
+        let owner = KeyOwner {
+            key_id: 1,
+            is_admin: false,
+            user_id: 1,
+            username: "bob".to_owned(),
+            enabled: true,
+            ends_at: Some(NOW.as_millisecond()),
+        };
+        for (case, after, expected) in [
+            ("before", -1, None),
+            ("at", 0, Some("access_ended")),
+            ("after", 1, Some("access_ended")),
+        ] {
+            let now = NOW + SignedDuration::from_millis(after);
+            let refused = refusal(&acme.state, Some(&owner), "bob", now);
+            assert_eq!(refused, expected, "{case} the date");
         }
     }
 

@@ -168,7 +168,8 @@ impl Server {
         let username = username.to_owned();
         write(&state, move |t| match users::by_username(t, &username) {
             Err(ApiError::NotFound) => {
-                users::create(t, Timestamp::now(), Actor::default(), (&username, ""), None)
+                let new = (&*username, "", None);
+                users::create(t, Timestamp::now(), Actor::default(), new, None)
             }
             user => user.map(|user| user.id),
         })

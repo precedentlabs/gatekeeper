@@ -108,6 +108,7 @@ pub mod early {
                     let update = UserUpdate {
                         display_name: String::new(),
                         enabled: false,
+                        ends_at: None,
                     };
                     server
                         .write(move |t| users::update(t, now, actor, user_id, &update))

@@ -417,7 +417,8 @@ pub mod realms {
         let config = Config::load(&file).expect("valid");
         let tenant = files::database(&config, Realm::Tenant(1)).expect("opens beside the server");
         let add = |t: &Transaction<'_>| {
-            users::create(t, Timestamp::now(), Actor::default(), ("root", ""), None)
+            let new = ("root", "", None);
+            users::create(t, Timestamp::now(), Actor::default(), new, None)
         };
         tenant.write(add).await.expect("a new user");
         (serve, invite, config)
@@ -464,6 +465,7 @@ pub mod realms {
             let update = UserUpdate {
                 display_name: mark.to_owned(),
                 enabled: true,
+                ends_at: None,
             };
             users::update(t, now, by, 1, &update)?;
             let group = GroupUpdate {
@@ -494,6 +496,7 @@ async fn disable(server: &Server, user_id: i64) {
     let update = UserUpdate {
         display_name: String::new(),
         enabled: false,
+        ends_at: None,
     };
     server
         .write(move |t| users::update(t, Timestamp::now(), Actor::default(), user_id, &update))
@@ -1002,6 +1005,7 @@ async fn a_refused_login_names_its_reason() {
             let holder = Holder {
                 user_id: dave_id,
                 key_id: dave_key,
+                ends_at: None,
             };
             conns.register(holder, None).expect("below the limit")
         })
@@ -1255,7 +1259,9 @@ async fn tenants_with_the_same_names_and_ids_see_only_their_own() {
             assert_eq!(is_foreign, [false, false], "{path}: {answer}");
         }
     }
-    let change = serde_json::json!({"display_name": "", "enabled": false, "group_ids": []});
+    let change = serde_json::json!(
+        {"display_name": "", "enabled": false, "ends_at": null, "group_ids": []}
+    );
     let other = server.connect("a/bob", false).await;
     let bob = server.user("a/bob").await;
     let disabled = clients[0]

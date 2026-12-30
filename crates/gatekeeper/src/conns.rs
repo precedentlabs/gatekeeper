@@ -1,4 +1,5 @@
-//! Live tunnel connections, so that a disabled user or a deleted key is cut off at once.
+//! Live tunnel connections, so that a disabled user or a deleted key is cut off at once, and a user
+//! whose end date passes soon after.
 
 use std::sync::{
     Arc,
@@ -9,6 +10,8 @@ use foldhash::{HashMap, HashSet};
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+
+use crate::end_date;
 
 /// Connections of one key at once. Not per user: a stolen key must not lock its owner out of the
 /// others.
@@ -35,6 +38,8 @@ struct Conn {
 pub struct Holder {
     pub user_id: i64,
     pub key_id: i64,
+    /// The user's end date.
+    pub ends_at: Option<Timestamp>,
 }
 
 /// Which limit a connection is beyond.
@@ -115,6 +120,22 @@ impl Conns {
         self.close(|_, _| true);
     }
 
+    /// Closes the connections of the users whose end date has come at `now`.
+    pub fn close_ended(&self, now: Timestamp) {
+        self.close(|_, conn| {
+            end_date::is_over(conn.holder.ends_at.map(Timestamp::as_millisecond), now)
+        });
+    }
+
+    /// Call on the writer thread with the stored end date: the last call must have the last one.
+    pub fn set_end(&self, user_id: i64, ends_at: Option<Timestamp>) {
+        for conn in self.open.lock().values_mut() {
+            if conn.holder.user_id == user_id {
+                conn.holder.ends_at = ends_at;
+            }
+        }
+    }
+
     pub fn close_conn(&self, conn_id: u64) {
         self.close(|id, _| id == conn_id);
     }
@@ -153,8 +174,16 @@ mod tests {
 
     const STARTED: Timestamp = Timestamp::constant(1_800_000_000, 0);
 
+    const fn holder(user_id: i64, key_id: i64, ends_at: Option<Timestamp>) -> Holder {
+        Holder {
+            user_id,
+            key_id,
+            ends_at,
+        }
+    }
+
     fn register(conns: &Arc<Conns>, user_id: i64, key_id: i64) -> ConnGuard {
-        let conn = conns.register(Holder { user_id, key_id }, None);
+        let conn = conns.register(holder(user_id, key_id, None), None);
         conn.expect("below the limit")
     }
 
@@ -201,11 +230,7 @@ mod tests {
     fn a_key_has_at_most_16_connections_until_one_is_dropped() {
         let conns = Arc::new(Conns::new(ids(STARTED)));
         let mut open: Vec<_> = (0..16).map(|_| register(&conns, 1, 10)).collect();
-        let holder = Holder {
-            user_id: 1,
-            key_id: 10,
-        };
-        let refused = conns.register(holder, Some(16)).err();
+        let refused = conns.register(holder(1, 10, None), Some(16)).err();
         assert_eq!(refused, Some(Full::Key), "one too many");
         let other = register(&conns, 1, 11);
         open.pop();
@@ -220,12 +245,32 @@ mod tests {
     #[test]
     fn all_keys_together_have_at_most_the_quota() {
         let conns = Arc::new(Conns::new(ids(STARTED)));
-        let register = |key_id| conns.register(Holder { user_id: 1, key_id }, Some(2));
+        let register = |key_id| conns.register(holder(1, key_id, None), Some(2));
         let first = register(1).expect("below the quota");
         let _second = register(2).expect("below the quota");
         assert_eq!(register(3).err(), Some(Full::Tenant));
         drop(first);
         register(3).expect("there is a place again");
+    }
+
+    #[test]
+    fn a_connection_closes_at_the_end_date_that_its_user_has_then() {
+        use jiff::SignedDuration;
+
+        let conns = Arc::new(Conns::new(ids(STARTED)));
+        let end = STARTED;
+        let users = [(1, Some(end)), (2, None), (3, Some(end))].map(|(user_id, ends_at)| {
+            let conn = conns.register(holder(user_id, user_id, ends_at), None);
+            conn.expect("below the limit")
+        });
+        let closed = || users.each_ref().map(|conn| conn.close.is_cancelled());
+        conns.set_end(2, Some(end));
+        conns.set_end(3, None);
+
+        conns.close_ended(end - SignedDuration::from_millis(1));
+        assert_eq!(closed(), [false, false, false]);
+        conns.close_ended(end);
+        assert_eq!(closed(), [true, true, false]);
     }
 
     #[test]

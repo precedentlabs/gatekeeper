@@ -86,6 +86,7 @@ None. The pinned seams below take its place.
 | `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
 | `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`, `remove_tenant`: a tenant's row, folder and database |
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
+| `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database |
@@ -829,7 +830,7 @@ impl Tenants { pub fn new(service: Served, tenants: impl IntoIterator<Item = Ser
 // conns.rs: one `Conns` per realm, all with Shared.conn_ids
 pub fn register(self: &Arc<Self>, who: Holder, max: Option<u32>) -> Result<ConnGuard, Full>; // Full::{Key, Tenant}
 pub struct Holder { pub user_id: i64, pub key_id: i64, pub ends_at: Option<Timestamp> }
-pub fn close_all(&self);  pub fn close_ended(&self, now: Timestamp);  pub fn first_visit(&self, conn_id: u64, tenant: i64) -> bool;
+pub fn close_all(&self);  pub fn close_ended(&self, now: Timestamp);  pub fn set_end(&self, user: i64, ends_at: Option<Timestamp>);  pub fn first_visit(&self, conn_id: u64, tenant: i64) -> bool;
 
 // seal.rs: associated data = b"service" or b"tenant" ++ id (big-endian i64), then today's bytes
 impl MasterKey { pub fn load(path: &Path) -> anyhow::Result<Self>; pub fn cipher(&self, realm: Realm) -> Cipher; }

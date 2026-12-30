@@ -21,6 +21,7 @@ import { Loaded } from "../../api/Loaded";
 import { useGroups } from "../../api/groups";
 import { useUpdateUser, useUsers } from "../../api/users";
 import { useIsService } from "../../api/scope";
+import { isAccessOver } from "../../policy/catalog";
 import { InviteDialog } from "./users/InviteDialog";
 import { NewUserDialog } from "./users/NewUserDialog";
 import { UserSheet } from "./users/UserSheet";
@@ -40,6 +41,7 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
     id: user.id,
     display_name: user.display_name,
     group_ids: user.group_ids,
+    ends_at: user.ends_at,
     enabled,
   });
 
@@ -83,17 +85,24 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
                 )}
                 <TableCell>{formatDate(user.created_at)}</TableCell>
                 <TableCell>
-                  <Switch
-                    aria-label={`${user.username} enabled`}
-                    checked={user.enabled}
-                    onCheckedChange={(enabled) =>
-                      enabled
-                        ? update.mutate(enabling(user, true), {
-                            onError: (error) => toast.error(error.message),
-                          })
-                        : setDisabling(user)
-                    }
-                  />
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      aria-label={`${user.username} enabled`}
+                      checked={user.enabled}
+                      onCheckedChange={(enabled) =>
+                        enabled
+                          ? update.mutate(enabling(user, true), {
+                              onError: (error) => toast.error(error.message),
+                            })
+                          : setDisabling(user)
+                      }
+                    />
+                    {user.ends_at !== null && (
+                      <span className="text-label text-muted">
+                        {isAccessOver(user) ? "Access ended" : "Until"} {formatDate(user.ends_at)}
+                      </span>
+                    )}
+                  </div>
                 </TableCell>
                 <TableCell numeric>
                   <Button
