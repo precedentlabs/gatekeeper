@@ -1163,5 +1163,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
+| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs. An event that says nothing new would tell a user that someone else crossed a limit |
 
-**Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed).
+**Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed). Limit events (R9): a=no b=yes c=yes (3 crates) d=no → refactor first (the two stored facts of a limit's row go into `Snapshot`, the event stream parser into `gk-proto`; the user agreed), then the feature; no decomposition, two units in sequence.
