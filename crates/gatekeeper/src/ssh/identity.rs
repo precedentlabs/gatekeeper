@@ -22,6 +22,8 @@ pub struct Identity {
     pub is_admin_key: bool,
     pub conn_id: u64,
     pub ip: IpAddr,
+    /// Cached `ip.to_string()`; must match `ip`.
+    pub ip_str: Arc<str>,
 }
 
 /// The unregistered key behind a join-only connection. Never an [`Identity`].

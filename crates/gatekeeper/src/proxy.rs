@@ -377,6 +377,7 @@ mod tests {
             is_admin_key: false,
             conn_id: 1,
             ip: [192, 0, 2, 1].into(),
+            ip_str: "192.0.2.1".into(),
         };
         (state, identity)
     }

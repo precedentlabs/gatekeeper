@@ -102,7 +102,7 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
         ":cost_nusd": completion.cost_nusd,
         ":estimated": completion.estimated,
         ":conn_id": saturated(identity.conn_id),
-        ":ip": identity.ip.to_string(),
+        ":ip": &*identity.ip_str,
         ":user_agent": user_agent,
         ":bytes_in": saturated(completion.bytes_in),
         ":bytes_out": saturated(completion.bytes_out),
@@ -138,6 +138,7 @@ pub mod testing {
                 is_admin_key: false,
                 conn_id: 3,
                 ip: [192, 0, 2, 1].into(),
+                ip_str: "192.0.2.1".into(),
             },
             model: Arc::new(Model {
                 id: 4,
@@ -192,19 +193,30 @@ mod tests {
             user_agent: Some(HeaderValue::from_bytes(&user_agent).expect("a valid value")),
             ..testing::completion()
         };
-        let line = write(&db, move |t| {
-            insert(t, &[completion])?;
+        let mut ipv6 = testing::completion();
+        ipv6.identity.ip = std::net::IpAddr::V6("2001:db8::1".parse().expect("IPv6"));
+        ipv6.identity.ip_str = "2001:db8::1".into();
+        let lines = write(&db, move |t| {
+            insert(t, &[completion, ipv6])?;
             Ok(Stream::Usage
                 .lines_after(t, None, 0)?
-                .expect("a record")
+                .expect("two records")
                 .lines)
         });
-        let line = line.await.expect("stored");
-        let line: serde_json::Value = serde_json::from_slice(&line).expect("JSON");
+        let lines = lines.await.expect("stored");
+        let mut rows = lines
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<serde_json::Value>(line).expect("JSON"));
+        let first = rows.next().expect("first record");
+        let second = rows.next().expect("second record");
+        assert!(rows.next().is_none(), "exactly two records");
         for field in ["tok_in", "duration_ms", "cost_nusd"] {
-            assert_eq!(line[field], i64::MAX, "{field}");
+            assert_eq!(first[field], i64::MAX, "{field}");
         }
         let expected = format!("a\\u{{202e}}\u{fffd}{}", "x".repeat(197));
-        assert_eq!(line["user_agent"], expected);
+        assert_eq!(first["user_agent"], expected);
+        assert_eq!(first["ip"], "192.0.2.1");
+        assert_eq!(second["ip"], "2001:db8::1");
     }
 }

@@ -284,6 +284,7 @@ impl Handler {
             is_admin_key: owner.is_admin,
             conn_id: conn.conn_id,
             ip: self.ip,
+            ip_str: self.ip.to_string().into(),
         };
         state.db.write_detached("last use of a key", move |t| {
             keys::set_last_used(t, owner.key_id, now)
