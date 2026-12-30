@@ -132,7 +132,7 @@ jobs:
           mkdir target/smoke
           cd target/smoke
           # The invites it prints are credentials, even of a server that is thrown away.
-          "$binary" init --public-address gate.example:2222 --admin admin > /dev/null
+          "$binary" init --public-address gate.example:2222 --organization Example --admin admin > /dev/null
           if [ "$RUNNER_OS" = Linux ]; then
             [[ $(ldd --version) == *2.35* ]] || { echo "::error::built with another glibc than 2.35"; exit 1; }
           fi
