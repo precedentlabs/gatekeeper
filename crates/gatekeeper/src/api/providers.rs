@@ -179,9 +179,13 @@ impl Endpoint {
         Self {
             stored,
             running: load.running,
-            health: if load.healthy { "healthy" } else { "unhealthy" },
+            health: health(load.healthy),
         }
     }
+}
+
+pub(super) const fn health(is_healthy: bool) -> &'static str {
+    if is_healthy { "healthy" } else { "unhealthy" }
 }
 
 fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<WithoutToken> {

@@ -75,12 +75,8 @@ impl<R: Right> Commit<R> {
     /// Fails without the right. For a request that changes nothing but sends an API key or a user's
     /// token out: that takes the same right as a change.
     pub(super) async fn check(&self) -> Result<(), ApiError> {
-        let nothing = Self {
-            state: Arc::clone(&self.state),
-            caller: Arc::clone(&self.caller),
-            right: PhantomData,
-        };
-        nothing.run(|_, _, _| Ok(())).await
+        let (state, caller) = (Arc::clone(&self.state), Arc::clone(&self.caller));
+        in_own_task(async move { write::<R, _>(&state, &caller, |_, _, _| Ok(())).await }).await
     }
 
     /// [`Self::run_and`] for a change that ends no connection.
@@ -135,8 +131,7 @@ impl<R: Right> Commit<R> {
     }
 
     /// Commits `change`, takes the `step` that follows from what it wrote, puts it into force and
-    /// returns the answer of the step. All of it runs in a task of its own: the request is dropped
-    /// when its client goes away, and what is committed must take effect nevertheless.
+    /// returns the answer of the step. What is committed takes effect also when the client goes away.
     pub(super) async fn run_and<W, T, F>(
         self,
         change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<W, ApiError>
@@ -150,23 +145,25 @@ impl<R: Right> Commit<R> {
         F: Future<Output = Result<T, ApiError>> + Send,
     {
         let Self { state, caller, .. } = self;
-        let task = async move {
-            let written = write::<R, _>(&state, &caller, change).await;
-            let written = written.inspect_err(|error| match error {
-                // Here, because the connection is being closed, and the request goes with it.
-                ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
-                _ => log("a change failed", error),
-            })?;
+        in_own_task(async move {
+            let written = write::<R, _>(&state, &caller, change).await?;
             // Before the reload, which waits for a thread and may fail.
             let answer = step(written).await;
             let reloaded = state.reload().await;
             let answer = answer.and_then(|answer| reloaded.map(|()| answer));
             answer.inspect_err(|error| log("a change is stored but not in force", error))
-        };
-        // Detached when the request goes away; it ends by itself.
-        let task = tokio::spawn(task.in_current_span());
-        task.await.map_err(anyhow::Error::from)?
+        })
+        .await
     }
+}
+
+/// Runs `work` to its end: the request is dropped when its client goes away.
+async fn in_own_task<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    // Detached when the request goes away; it ends by itself.
+    let task = tokio::spawn(work.in_current_span());
+    task.await.map_err(anyhow::Error::from)?
 }
 
 /// Closes the connections that a committed change ends. A login that comes now asks the database.
@@ -211,6 +208,19 @@ async fn set_stored_end(state: &AppState, user_id: i64) -> Result<(), ApiError> 
 
 /// Commits `change` if the key that asks for it still has the right.
 async fn write<R: Right, T: Send + 'static>(
+    state: &AppState,
+    caller: &Arc<Caller>,
+    change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let written = transact::<R, _>(state, caller, change).await;
+    written.inspect_err(|error| match error {
+        // Here, because the connection is being closed, and the request goes with it.
+        ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
+        _ => log("a change failed", error),
+    })
+}
+
+async fn transact<R: Right, T: Send + 'static>(
     state: &AppState,
     caller: &Arc<Caller>,
     change: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<T, ApiError> + Send + 'static,

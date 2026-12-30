@@ -170,19 +170,21 @@ impl Endpoint {
     }
 }
 
-/// Every provider with its endpoints, oldest first.
+/// Every own provider with its endpoints, oldest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Provider>> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM provider ORDER BY id",
+        "SELECT {} FROM provider WHERE service_id IS NULL ORDER BY id",
         Provider::COLUMNS
     ))?
     .query_map([], |row| Provider::from_row(conn, row))?
     .collect()
 }
 
+/// `NotFound` also for the mirror of a global provider: a tenant changes none, and every change
+/// begins here, at [`provider_name`] or at the options for user tokens.
 pub fn get(conn: &Connection, id: i64) -> Result<Provider, ApiError> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM provider WHERE id = ?1",
+        "SELECT {} FROM provider WHERE id = ?1 AND service_id IS NULL",
         Provider::COLUMNS
     ))?
     .query_row([id], |row| Provider::from_row(conn, row))
@@ -192,7 +194,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Provider, ApiError> {
 
 /// The name alone: [`get`] reads all endpoints of the provider and what was discovered there.
 pub(super) fn provider_name(conn: &Connection, id: i64) -> Result<String, ApiError> {
-    conn.prepare_cached("SELECT name FROM provider WHERE id = ?1")?
+    conn.prepare_cached("SELECT name FROM provider WHERE id = ?1 AND service_id IS NULL")?
         .query_row([id], |row| row.get(0))
         .optional()?
         .ok_or(ApiError::NotFound)
@@ -255,7 +257,8 @@ pub fn set_token_options(
 ) -> Result<(), ApiError> {
     let (name, old) = transaction
         .prepare_cached(
-            "SELECT name, per_user_token, tokens_on_new_host FROM provider WHERE id = ?1",
+            "SELECT name, per_user_token, tokens_on_new_host FROM provider \
+             WHERE id = ?1 AND service_id IS NULL",
         )?
         .query_row([id], |row| {
             let old = TokenOptions {

@@ -331,12 +331,17 @@ async fn no_busy_realm_holds_up_a_suspension() {
         tokio::join!(suspended, all_closed(&c), get(&anna, TENANTS))
     };
     let answers = Box::pin(async { tokio::join!(suspend(&anna, "b", true), others) });
-    let (busy, (suspended, (), list)) = within(5 * SECOND, "the answers", answers).await;
+    // Each answer waits 2 seconds for b to reload, and 2 for the count of its users.
+    let (busy, (suspended, (), list)) = within(7 * SECOND, "the answers", answers).await;
     assert_eq!(suspended["status"], "suspended");
     for b in [&busy, &list[1]] {
         let shown = ["status", "users", "providers"].map(|field| &b[field]);
         assert_eq!(shown, [&json!("suspended"), &Value::Null, &Value::Null]);
     }
+    // A test of an endpoint changes nothing, so it does not wait for b.
+    let test = refused(&anna, Method::POST, "service/endpoints/99/test", "");
+    let test = within(SECOND, "the test of an endpoint", test).await;
+    assert_eq!(test, (404, "not_found".to_owned()));
     drop(held);
 
     suspend(&anna, "c", false).await;

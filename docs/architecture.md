@@ -89,7 +89,7 @@ None. The pinned seams below take its place.
 | `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
-| `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database |
+| `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
 | `ssh/identity.rs` | `Identity`, `JoinPeer`, `actor`: who sends a request |
@@ -103,6 +103,8 @@ None. The pinned seams below take its place.
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{tenants,users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `store/monthly_use.rs` | What the policies counted per month: written with the usage rows, restored at start, purged; the `limit.*` audit entries |
+| `store/assignments.rs` | What the service assigns to tenants: terms and chosen models |
+| `store/mirror.rs` | The mirrors of assigned providers and models in a tenant's database; the only writer of them |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `public_ip.rs` | Which addresses are public; the DNS resolver and the URL check for endpoints that may not be internal |
 | `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
@@ -123,6 +125,8 @@ None. The pinned seams below take its place.
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
+| `api/assigned.rs` | `/admin/assigned-providers` |
+| `api/service/assignments.rs` | `/service/tenants/{slug}/assignments` |
 | `api/service/tenants.rs` | `/service/tenants` |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
@@ -987,7 +991,7 @@ type AssignmentInput = { models: 'all' | number[]; rpm: Limit; concurrency: Limi
                          class: Qos; warn_percent: number }
 type Assignment = AssignmentInput & { tenant: string; provider_id: number; provider: string; monthly: MonthlyLimit[] }
 
-// GET /me/budgets. id is stable: "<block>:<user|group>:<id>:<kind>" or "assignment:<provider_id>:<kind>"
+// GET /me/budgets. id is stable: "<block>:<user|group>:<id>:<kind>" or "assignment:<provider_id>:<kind>", with the provider's id in the realm that is asked
 // limit and used: micro-USD for `budget`, else tokens; the server decides `state` on nano-USD
 type MonthlyLimit = { id: string; source: 'policy' | 'assignment'; name: string; kind: 'budget' | 'tokens_in' | 'tokens_out'; shared: boolean;
                       limit: number; used: number; month: string; resets_at: number; warn_percent: number; state: 'ok' | 'warning' | 'used_up' }
@@ -1091,7 +1095,7 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 | Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
 | Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
 | End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
-| Delete | Set `deleted_at`, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
+| Delete | Set `deleted_at` and delete its assignments, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
 
 **Shutdown order:** connections → each tenant's records task → ledger flush → audit counts of all realms → export → tenant databases → `service.db` last.
 
@@ -1107,7 +1111,7 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 
 Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file descriptors each, 1,024 descriptors at the peak after the start, which takes about a second. That is the usual soft limit of Linux and leaves no room for connections, so `serve` raises its own to the hard one before it opens a database. A hard limit below 5 descriptors per tenant plus one per connection has to be raised for the service.
 
-**One realm holds up no other one:** each shared loop gives a realm a limited time and then goes on. Export, also the last one at shutdown: 2 s for each wait for its database; a realm that took longer is tried again after 10 s. Discovery: 4 minutes per round. Retention: 5 minutes per turn.
+**One realm holds up no other one:** each shared loop gives a realm a limited time and then goes on. Export, also the last one at shutdown: 2 s for each wait for its database; a realm that took longer is tried again after 10 s. Discovery: 4 minutes per round. Retention: 5 minutes per turn. Reload of the tenants after a change in the service: 2 s each, 8 at once; the answer waits 5 s for all, and the rest goes on in a task that ends with the server. A tenant that took longer catches up with its next reload.
 
 **Log lines:** ids start at 1 in every database, so whatever works for a realm runs in its span, `realm{name=<slug>}` or `realm{name=service}`. `Db` takes the caller's span along to its writer thread and the blocking pool; a task that is spawned for a realm has to take it along too.
 

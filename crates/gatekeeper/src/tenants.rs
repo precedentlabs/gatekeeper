@@ -6,17 +6,19 @@ use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use axum::Router;
 use foldhash::HashMap;
+use futures_util::{StreamExt as _, stream};
 use gk_proto::login;
 use jiff::Timestamp;
 use tokio::{
     sync::OwnedMutexGuard,
     task::{JoinHandle, spawn_blocking},
-    time::sleep,
+    time::{sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument as _;
 
 use crate::{
+    db::in_time,
     export, files,
     proxy::records,
     realm::{Realm, Standing},
@@ -25,6 +27,12 @@ use crate::{
     state::{AppState, AsyncLock, Shared},
     store::{self, tenants::Tenant},
 };
+
+/// How many tenants are reloaded at once after a change in the service.
+const RELOADS_AT_ONCE: usize = 8;
+
+/// How long the answer to a change in the service waits for the reload of all tenants.
+const RELOADED_WITHIN: Duration = Duration::from_secs(5);
 
 /// How often to look whether the connections of a deleted tenant are gone.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
@@ -49,7 +57,8 @@ pub struct Tenants {
     realms: ArcSwap<Realms>,
     /// See [`Self::turn`].
     changing: Arc<AsyncLock>,
-    /// Those that write the usage records of a tenant, and those that close a deleted one.
+    /// Those that write the usage records of a tenant, those that close a deleted one, and those of
+    /// [`Self::reload`].
     tasks: TaskTracker,
     stop: CancellationToken,
 }
@@ -64,7 +73,7 @@ struct Realms {
 #[derive(Clone)]
 struct Open {
     served: Arc<Served>,
-    /// Ends the task that writes the usage records.
+    /// Ends the task that writes the usage records, and the reloads of the tenant.
     stop: CancellationToken,
     records: TaskTracker,
 }
@@ -88,6 +97,12 @@ impl Tenants {
         // A test may serve the same service twice; the first one stays.
         let _ = new.service.state.tenants.set(Arc::downgrade(&new));
         new
+    }
+
+    /// The tenant with this slug if it has this `id`: a deleted one leaves its slug to a new one.
+    pub fn stored(&self, slug: &str, id: i64) -> Option<Arc<Served>> {
+        self.get(slug)
+            .filter(|served| served.state.realm == Realm::Tenant(id))
     }
 
     pub fn get(&self, slug: &str) -> Option<Arc<Served>> {
@@ -148,6 +163,22 @@ impl Tenants {
             open.served.state.conns.close_ended(now);
             close_refused(&open.served.state, now);
         }
+    }
+
+    /// Puts a change of what the service offers into force in every tenant, also in suspended ones,
+    /// whose admin pages stay open to service admins. A tenant that fails or takes too long is left
+    /// to its next reload. What is not done after [`RELOADED_WITHIN`] goes on without the caller;
+    /// [`Self::end_records`] ends it and waits for that. Changes may overtake each other here: each
+    /// tenant takes what is in force when its turn comes, so no older state replaces a newer one.
+    pub(crate) async fn reload(&self) {
+        let open: Vec<_> = self.realms.load().by_slug.values().cloned().collect();
+        let all = stream::iter(open).for_each_concurrent(RELOADS_AT_ONCE, async |open| {
+            let state = &open.served.state;
+            let reloaded = reload(state).instrument(state.span());
+            open.stop.run_until_cancelled(reloaded).await;
+        });
+        // An error is a panic, which is logged where it happens.
+        let _ = timeout(RELOADED_WITHIN, self.tasks.spawn(all)).await;
     }
 
     fn change(&self, change: impl Fn(&mut Realms)) {
@@ -264,12 +295,22 @@ impl Tenants {
         (slug, open)
     }
 
-    /// Waits until every usage record is queued for its database and no deleted tenant is being
-    /// closed. Only once no connection is left: one that still ran could not store its records.
+    /// Waits until every usage record is queued for its database, no deleted tenant is being closed
+    /// and none is reloaded. Only once no connection is left: one that still ran could not store its
+    /// records.
     pub async fn end_records(&self) {
         self.stop.cancel();
         self.tasks.close();
         self.tasks.wait().await;
+    }
+}
+
+async fn reload(state: &AppState) {
+    if let Err(error) = in_time(state.reload_alone()).await {
+        tracing::error!(
+            error = format!("{error:#}"),
+            "a change of the service is not in force in a tenant yet"
+        );
     }
 }
 
@@ -305,14 +346,63 @@ pub(crate) fn open_tenant(
 #[cfg(test)]
 mod tests {
     use serde_json::Map;
-    use tokio::time::timeout;
 
     use super::*;
     use crate::{
         audit::{Actor, Event, Kind, Severity},
         conns::Holder,
+        db::DATABASE_WITHIN,
         server::testing,
+        store::testing::write,
     };
+
+    /// Reloads tenants that are all busy until the answer to the change, or until the stop of the
+    /// server that comes then: the seconds that this takes, and how many tenants are reloaded in
+    /// the end. The clock stands still while nothing waits for it but a time limit, and then jumps
+    /// there.
+    async fn reload_busy(is_stopped: bool) -> (u64, usize) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (service, acme) = testing::states(&dir);
+        let shared = &acme.shared;
+        let key = files::master_key(&shared.config).expect("a key");
+        // Two rounds give up after 2 seconds each, and the third one runs at the fifth. All have
+        // the same file.
+        let states: Vec<_> = (0..3 * RELOADS_AT_ONCE)
+            .map(|n| {
+                let standing = Standing {
+                    slug: n.to_string().into(),
+                    ..Standing::service()
+                };
+                let state = open_tenant(Arc::clone(shared), &key, 1, standing);
+                Arc::new(state.expect("a database"))
+            })
+            .collect();
+        let set = "INSERT INTO setting (key, value) VALUES ('warn_percent', '50')";
+        write(&acme.db, |t| Ok(t.execute(set, [])?))
+            .await
+            .expect("a valid statement");
+        let served = states.iter().map(|state| Served::new(Arc::clone(state)));
+        let tenants = Tenants::new(Served::new(service), served);
+
+        let held: Vec<_> = states.iter().map(|state| state.db.hold_reads()).collect();
+        let start = tokio::time::Instant::now();
+        tenants.reload().await;
+        if is_stopped {
+            tenants.end_records().await;
+        }
+        let waited = start.elapsed().as_secs();
+        drop(held);
+        // Not before the reads that run have ended.
+        sleep(DATABASE_WITHIN).await;
+        let levels = states.iter().map(|state| state.live.load().warn_percent);
+        (waited, levels.filter(|percent| *percent == 50).count())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_tenants_hold_up_a_change_for_5_seconds_and_the_rest_goes_on_until_the_stop() {
+        assert_eq!(reload_busy(false).await, (5, RELOADS_AT_ONCE));
+        assert_eq!(reload_busy(true).await, (5, 0));
+    }
 
     #[tokio::test]
     async fn a_tenant_is_removed_once_the_end_of_its_last_connection_is_exported() {

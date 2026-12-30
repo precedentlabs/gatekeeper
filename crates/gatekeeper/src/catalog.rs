@@ -193,6 +193,16 @@ pub struct Model {
     pub routes: Vec<Route>,
 }
 
+impl Model {
+    /// What it can be asked through one of its enabled endpoints.
+    pub fn apis(&self) -> ApiSet {
+        let enabled = self.routes.iter().filter(|route| route.endpoint.enabled);
+        enabled
+            .flat_map(|route| route.endpoint.apis.iter())
+            .collect()
+    }
+}
+
 /// Every published model.
 #[derive(Default)]
 pub struct Catalog {

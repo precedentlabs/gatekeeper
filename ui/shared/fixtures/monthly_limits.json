@@ -13,7 +13,7 @@
     "state": "warning"
   },
   {
-    "id": "assignment:1:budget",
+    "id": "assignment:5:budget",
     "source": "assignment",
     "name": "openai",
     "kind": "budget",
@@ -26,7 +26,7 @@
     "state": "ok"
   },
   {
-    "id": "assignment:1:tokens_out",
+    "id": "assignment:5:tokens_out",
     "source": "assignment",
     "name": "openai",
     "kind": "tokens_out",

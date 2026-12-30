@@ -14,7 +14,7 @@
     },
     "monthly": [
       {
-        "id": "assignment:1:budget",
+        "id": "assignment:5:budget",
         "source": "assignment",
         "name": "openai",
         "kind": "budget",
@@ -27,7 +27,7 @@
         "state": "ok"
       },
       {
-        "id": "assignment:1:tokens_out",
+        "id": "assignment:5:tokens_out",
         "source": "assignment",
         "name": "openai",
         "kind": "tokens_out",
@@ -130,9 +130,7 @@
         "public_name": "mistral-large",
         "display_name": "Mistral Large",
         "description": "",
-        "apis": [
-          "chat"
-        ],
+        "apis": [],
         "price_in": 2000000,
         "price_cache_read": 200000,
         "price_cache_write": 0,

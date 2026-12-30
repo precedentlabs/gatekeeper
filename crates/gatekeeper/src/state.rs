@@ -10,6 +10,7 @@ use arc_swap::ArcSwap;
 use foldhash::HashMap;
 use gk_policy::{Counters, Engine, PolicySet};
 use jiff::{Timestamp, tz::TimeZone};
+use rusqlite::Transaction;
 use russh::keys::ssh_key::Fingerprint;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tracing::Span;
@@ -27,11 +28,11 @@ use crate::{
     public_ip::{self, NotPublic, PublicOnly},
     realm::{Realm, Refusal, Standing},
     seal::Cipher,
-    store::settings,
+    store::{mirror, settings},
     tenants::Tenants,
 };
 
-pub use crate::snapshot::Snapshot;
+pub use crate::snapshot::{Globals, Snapshot};
 
 /// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
@@ -83,6 +84,11 @@ pub struct Shared {
     /// that it has forbidden can still be made. A change in a tenant takes it when its turn at the
     /// tenant's writer has come, so whoever holds it for writing must not wait for such a writer.
     pub rights: Arc<Rights>,
+    /// What the service offers its tenants, put into force by the [`AppState::reload`] of the
+    /// service.
+    pub globals: ArcSwap<Globals>,
+    /// Of the service's endpoints, which the tenants share.
+    pub balancer: Arc<Balancer>,
 }
 
 impl Shared {
@@ -91,6 +97,7 @@ impl Shared {
         service_db: Arc<Db>,
         host_fingerprint: Fingerprint,
     ) -> anyhow::Result<Self> {
+        let balancer = Balancer::new(session_idle(&config));
         Ok(Self {
             zone: TimeZone::get(&config.timezone).context("the timezone of the config")?,
             public_address: ArcSwap::from_pointee(config.public_address.clone()),
@@ -102,6 +109,8 @@ impl Shared {
             service_db,
             conn_ids: conns::ids(Timestamp::now()),
             rights: Arc::default(),
+            globals: ArcSwap::default(),
+            balancer: Arc::new(balancer),
         })
     }
 }
@@ -124,6 +133,7 @@ pub struct AppState {
     pub cipher: Arc<Cipher>,
     /// What the policies have counted; goes on over a [`Self::reload`].
     pub counters: Counters,
+    /// Of the realm's own endpoints.
     pub balancer: Arc<Balancer>,
     pub proxy: ProxyState,
     /// Load it once per request: two loads may see different states.
@@ -142,7 +152,10 @@ impl AppState {
         db: Arc<Db>,
         cipher: Cipher,
     ) -> Self {
-        let session_idle = Duration::from_mins(shared.config.session_idle_minutes.get().into());
+        let balancer = match realm {
+            Realm::Service => Arc::clone(&shared.balancer),
+            Realm::Tenant(_) => Arc::new(Balancer::new(session_idle(&shared.config))),
+        };
         Self {
             realm,
             standing: ArcSwap::from_pointee(standing),
@@ -154,7 +167,7 @@ impl AppState {
             user_lists: UserLists::default(),
             cipher: Arc::new(cipher),
             counters: Counters::default(),
-            balancer: Arc::new(Balancer::new(session_idle)),
+            balancer,
             proxy: ProxyState::default(),
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
@@ -216,29 +229,68 @@ impl AppState {
     }
 
     /// Puts the stored policies, groups, models, endpoints, prices, user tokens and the warning
-    /// level into force, and for the service the public address. Call it after every commit that
-    /// changes one of them. After an error the previous state stays in force; discovery calls it
-    /// again every few minutes, so a committed change is not lost.
+    /// level into force, and for the service the public address and what is assigned to tenants, with
+    /// a [`Tenants::reload`]. Call it after every commit that changes one of them. After an error the
+    /// previous state stays in force; discovery calls it again every few minutes, so a committed
+    /// change is not lost.
     pub async fn reload(&self) -> Result<(), ApiError> {
+        self.reload_alone().await?;
+        if let Some(tenants) = self.tenants.get().and_then(Weak::upgrade) {
+            tenants.reload().await;
+        }
+        Ok(())
+    }
+
+    /// [`Self::reload`] of this realm only.
+    pub(crate) async fn reload_alone(&self) -> Result<(), ApiError> {
         let _turn = self.reload.lock().await;
+        if let Realm::Tenant(id) = self.realm {
+            self.mirror(id).await?;
+        }
         let cipher = Arc::clone(&self.cipher);
         let (shared, realm) = (Arc::clone(&self.shared), self.realm);
         let read = self.db.read(move |conn| -> rusqlite::Result<_> {
-            let address = match realm {
-                Realm::Service => Some(settings::public_address(conn, &shared.config)?),
+            let snapshot = Snapshot::read(conn, &cipher)?;
+            let of_service = match realm {
+                Realm::Service => Some((
+                    settings::public_address(conn, &shared.config)?,
+                    Globals::read(conn, &snapshot.catalog, &shared.zone)?,
+                )),
                 Realm::Tenant(_) => None,
             };
-            Ok((Snapshot::read(conn, &cipher)?, address))
+            Ok((snapshot, of_service))
         });
-        let (snapshot, address) = read.await?;
-        if let Some(address) = address {
-            self.shared.public_address.store(Arc::new(address));
-        }
+        let (snapshot, of_service) = read.await?;
         // Before any request sees the new endpoints: the balancer refuses those it does not know.
         self.balancer.refresh(&snapshot.catalog);
         self.live.store(Arc::new(snapshot));
+        if let Some((address, globals)) = of_service {
+            self.shared.public_address.store(Arc::new(address));
+            self.shared.globals.store(Arc::new(globals));
+        }
         Ok(())
     }
+
+    /// Brings the mirrors of the tenant `id` in line with what is assigned to it.
+    async fn mirror(&self, id: i64) -> Result<(), ApiError> {
+        let shared = Arc::clone(&self.shared);
+        let is_current =
+            move |conn: &_| mirror::is_current(conn, shared.globals.load().offered(id));
+        // A busy writer holds up only a tenant with something to write.
+        if !self.db.read(is_current).await? {
+            let shared = Arc::clone(&self.shared);
+            // What is assigned when its turn comes: a reload that was given up leaves its write in
+            // the queue, and that must not bring an older state back.
+            let write =
+                move |t: &Transaction<'_>| mirror::write(t, shared.globals.load().offered(id));
+            self.db.write(write).await?;
+        }
+        Ok(())
+    }
+}
+
+fn session_idle(config: &Config) -> Duration {
+    Duration::from_mins(config.session_idle_minutes.get().into())
 }
 
 /// Waits for a permit of a realm and then for one of all realms: a realm with too many of its own

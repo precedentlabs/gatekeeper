@@ -130,7 +130,7 @@ impl Path {
 
 impl Assigned {
     /// The month is counted also without a limit, so that one set later covers all of it.
-    fn limits(&self, now: Timestamp) -> Limits {
+    pub(crate) fn limits(&self, now: Timestamp) -> Limits {
         let of = Counted::Assigned {
             provider: self.provider,
         };

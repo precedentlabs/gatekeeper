@@ -75,10 +75,7 @@ pub fn valid_name(name: &str) -> Result<&str, ApiError> {
 }
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Tenant> {
-    let limit = |column| -> rusqlite::Result<_> {
-        let max: Option<u32> = row.get(column)?;
-        Ok(max.map_or(Limit::Unlimited, Limit::Max))
-    };
+    let limit = |column| row.get::<_, Option<u32>>(column).map(Limit::from);
     Ok(Tenant {
         id: row.get(0)?,
         slug: row.get(1)?,
@@ -99,14 +96,6 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Tenant> {
     })
 }
 
-/// `None` is unlimited.
-const fn max(limit: Limit<u32>) -> Option<u32> {
-    match limit {
-        Limit::Unlimited => None,
-        Limit::Max(max) => Some(max),
-    }
-}
-
 impl From<&Tenant> for Standing {
     fn from(tenant: &Tenant) -> Self {
         let terms = &tenant.terms;
@@ -115,9 +104,9 @@ impl From<&Tenant> for Standing {
             name: terms.name.as_str().into(),
             suspended: tenant.suspended,
             ends_at: terms.ends_at,
-            max_users: max(terms.max_users),
-            max_connections: max(terms.max_connections),
-            max_providers: max(terms.max_providers),
+            max_users: terms.max_users.max(),
+            max_connections: terms.max_connections.max(),
+            max_providers: terms.max_providers.max(),
             public_only: terms.public_only,
         }
     }
@@ -217,9 +206,9 @@ fn set_terms(
             name::contact(&terms.email)?,
             name::note(&terms.note)?,
             terms.ends_at,
-            max(terms.max_users),
-            max(terms.max_connections),
-            max(terms.max_providers),
+            terms.max_users.max(),
+            terms.max_connections.max(),
+            terms.max_providers.max(),
             terms.public_only,
         ])?;
     let mut new = json!(get(transaction, id)?.terms);
@@ -252,8 +241,9 @@ pub fn suspend(
     Change::edited("tenant", &old.slug, old_fields, new).append(transaction, now, actor)
 }
 
-/// The row stays without its contact fields, for invoices. The caller knows that another tenant is
-/// served. Commit, then call [`Tenants::close`](crate::tenants::Tenants::close).
+/// The row stays without its contact fields, for invoices; what was assigned to it goes. The caller
+/// knows that another tenant is served. Commit, then call
+/// [`Tenants::close`](crate::tenants::Tenants::close).
 pub fn delete(
     transaction: &Transaction<'_>,
     now: Timestamp,
@@ -264,6 +254,9 @@ pub fn delete(
     if !old.suspended {
         return Err(ApiError::TenantActive);
     }
+    transaction
+        .prepare_cached("DELETE FROM assignment WHERE tenant_id = ?1")?
+        .execute([id])?;
     transaction
         .prepare_cached(
             "UPDATE tenant SET deleted_at = ?2, company = '', contact = '', email = '', note = '' \

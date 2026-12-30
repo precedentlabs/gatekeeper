@@ -67,15 +67,10 @@ async fn show(
     let now = Timestamp::now();
     let mut models: Vec<_> = models
         .into_iter()
-        .map(|(model, paths)| {
-            let enabled = model.routes.iter().filter(|route| route.endpoint.enabled);
-            Listed {
-                model,
-                apis: enabled
-                    .flat_map(|route| route.endpoint.apis.iter())
-                    .collect(),
-                paths,
-            }
+        .map(|(model, paths)| Listed {
+            model,
+            apis: model.apis(),
+            paths,
         })
         .collect();
     models.sort_unstable_by_key(|listed| &*listed.model.public_name);

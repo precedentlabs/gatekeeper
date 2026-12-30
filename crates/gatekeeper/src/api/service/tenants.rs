@@ -21,7 +21,7 @@ use crate::{
     db::in_time,
     error::ApiError,
     files,
-    realm::{Realm, Refusal},
+    realm::Refusal,
     state::AppState,
     store::{
         providers,
@@ -70,9 +70,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 impl Tenant {
     async fn new(tenants: &Tenants, stored: tenants::Tenant) -> Self {
-        let served = tenants.get(&stored.slug);
-        let Some(served) = served.filter(|served| served.state.realm == Realm::Tenant(stored.id))
-        else {
+        let Some(served) = tenants.stored(&stored.slug, stored.id) else {
             return Self {
                 stored,
                 status: "unavailable",

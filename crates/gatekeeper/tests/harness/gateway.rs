@@ -167,30 +167,7 @@ impl Gateway {
         blocks: Vec<(Target, BlockSettings)>,
         links: &[(usize, usize)],
     ) -> Uuid {
-        let blocks: Vec<Block> = blocks
-            .into_iter()
-            .map(|(target, settings)| Block {
-                id: Uuid::new_v4(),
-                target,
-                settings,
-                x: 0.0,
-                y: 0.0,
-            })
-            .collect();
-        let link = |&(from, to): &(usize, usize)| Edge {
-            from: blocks[from].id,
-            to: blocks[to].id,
-        };
-        let policy = Policy {
-            id: Uuid::nil(),
-            name: Uuid::new_v4().to_string(),
-            timezone: "UTC".to_owned(),
-            enabled: true,
-            sort: 0,
-            version: 0,
-            edges: links.iter().map(link).collect(),
-            blocks,
-        };
+        let policy = policy(blocks, links);
         let id = write(&self.state, move |t| {
             policies::create(t, Timestamp::now(), Actor::default(), policy)
         })
@@ -475,4 +452,32 @@ fn endpoint_update<'a>(
 /// For [`Gateway::endpoint`].
 pub fn one_slot(endpoint: &mut EndpointUpdate<'_>) {
     endpoint.max_running = Some(NonZeroU32::MIN);
+}
+
+/// A new policy with links between blocks named by their position.
+pub fn policy(blocks: Vec<(Target, BlockSettings)>, links: &[(usize, usize)]) -> Policy {
+    let blocks: Vec<Block> = blocks
+        .into_iter()
+        .map(|(target, settings)| Block {
+            id: Uuid::new_v4(),
+            target,
+            settings,
+            x: 0.0,
+            y: 0.0,
+        })
+        .collect();
+    let link = |&(from, to): &(usize, usize)| Edge {
+        from: blocks[from].id,
+        to: blocks[to].id,
+    };
+    Policy {
+        id: Uuid::nil(),
+        name: Uuid::new_v4().to_string(),
+        timezone: "UTC".to_owned(),
+        enabled: true,
+        sort: 0,
+        version: 0,
+        edges: links.iter().map(link).collect(),
+        blocks,
+    }
 }

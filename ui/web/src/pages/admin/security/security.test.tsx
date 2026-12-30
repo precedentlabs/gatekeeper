@@ -416,6 +416,19 @@ test.each([
     "bob changed prices of “gpt-5”: upstream_name “a” → “b”, price_in $1.25 → $1.5, price_out none → $10",
   ],
   [
+    "changed terms of an assignment",
+    event("admin.changed", {
+      ...bob,
+      target: "acme/openai",
+      detail: {
+        object: "assignment",
+        old: { budget: 2_000_000_000, tokens_in: 1_000 },
+        new: { budget: 2_500_000, tokens_in: 2_000 },
+      },
+    }),
+    "bob changed assignment “acme/openai”: budget $2000 → $2.5, tokens_in 1000 → 2000",
+  ],
+  [
     "an invite of a disabled user",
     event("invite.refused", { target: "carol", detail: { reason: "user_disabled" } }),
     "Refused the invite for “carol”: the user is disabled",

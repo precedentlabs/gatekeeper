@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Policies set budgets in micro-USD, spending is counted in nano-USD.
-pub(crate) const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
+pub const NANO_PER_MICRO: NonZeroU64 = NonZeroU64::new(1000).unwrap();
 
 pub struct Engine;
 
@@ -272,10 +272,7 @@ fn cap<'a, N>(
     limit: impl Fn(&BlockSettings) -> Option<Limit<N>>,
 ) -> Option<Cap<N>> {
     let (block, limit) = blocks.find_map(|block| Some((block.id, limit(&block.settings)?)))?;
-    match limit {
-        Limit::Unlimited => None,
-        Limit::Max(max) => Some(Cap { block, max }),
-    }
+    limit.max().map(|max| Cap { block, max })
 }
 
 #[cfg(test)]

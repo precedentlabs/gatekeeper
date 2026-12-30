@@ -87,6 +87,22 @@ pub enum Limit<N = NonZeroU32> {
     Max(N),
 }
 
+impl<N> Limit<N> {
+    /// `None` is unlimited.
+    pub fn max(self) -> Option<N> {
+        match self {
+            Self::Unlimited => None,
+            Self::Max(max) => Some(max),
+        }
+    }
+}
+
+impl<N> From<Option<N>> for Limit<N> {
+    fn from(max: Option<N>) -> Self {
+        max.map_or(Self::Unlimited, Self::Max)
+    }
+}
+
 /// `"any"` or a list of windows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -13,6 +13,7 @@ const shared = (path: string) => path.replace(/^service\//, "admin/");
 
 export function read(path: string, params: URLSearchParams): unknown {
   if (path === "service/tenants") return golden.tenants;
+  if (path.endsWith("/assignments")) return golden.assignments;
   if (path === "service/providers") {
     // The service's providers take no user tokens.
     return (tenant.read(shared(path), params) as Provider[]).map((provider) => ({
@@ -38,6 +39,8 @@ export function read(path: string, params: URLSearchParams): unknown {
 }
 
 export function change(method: string, path: string, body: tenant.Body): unknown {
+  if (path.includes("/assignments/"))
+    return method === "DELETE" ? undefined : { ...golden.assignments[0], ...body };
   if (path !== "service/settings") return tenant.change(method, shared(path), body);
   return Object.assign(settings, body);
 }

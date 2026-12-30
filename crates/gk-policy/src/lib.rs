@@ -15,7 +15,7 @@ use std::time::Duration;
 
 pub use compile::{Compiled, Engine};
 pub use counters::{Assigned, Counted, Counters, Crossed, Permit, Scope};
-pub use describe::{LimitUse, ModelAccess, MonthlyUse, PathAccess, Via};
+pub use describe::{LimitUse, LimitsUse, ModelAccess, MonthlyUse, PathAccess, Via};
 pub use document::{
     Block, BlockSettings, Counting, Edge, Limit, Policy, PolicySet, Qos, Target, Weekday, Window,
     Windows,

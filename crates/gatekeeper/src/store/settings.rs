@@ -225,10 +225,7 @@ pub fn update(
         set(transaction, USAGE_RETENTION_DAYS, &days)?;
     }
     if let Some(percent) = update.warn_percent {
-        let valid = u8::try_from(percent)
-            .ok()
-            .filter(|percent| WARN_PERCENTS.contains(percent));
-        new.warn_percent = valid.ok_or(ApiError::InvalidRequest(WARN_RULE))?;
+        new.warn_percent = valid_warn_percent(percent)?;
         set(transaction, WARN_PERCENT, &percent)?;
     }
     if !new.periods.is_valid() {
@@ -274,6 +271,12 @@ pub fn periods(conn: &Connection) -> rusqlite::Result<Periods> {
         audit_retention_days: days(AUDIT_RETENTION_DAYS)?,
         usage_retention_days: days(USAGE_RETENTION_DAYS)?,
     })
+}
+
+pub(super) fn valid_warn_percent(percent: impl TryInto<u8>) -> Result<u8, ApiError> {
+    let percent = percent.try_into().ok();
+    let valid = percent.filter(|percent| WARN_PERCENTS.contains(percent));
+    valid.ok_or(ApiError::InvalidRequest(WARN_RULE))
 }
 
 /// From how many percent of a policy's monthly limit on to warn.

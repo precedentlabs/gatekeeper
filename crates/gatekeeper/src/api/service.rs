@@ -1,5 +1,6 @@
 //! `/service`: what a service admin manages, and their way into the admin routes of every tenant.
 
+mod assignments;
 mod tenants;
 
 use std::sync::{Arc, Weak};
@@ -15,7 +16,9 @@ use serde_json::Map;
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
 
-use super::{Caller, Commit, Ids, JsonBody, audit, models, prices, providers, settings, users};
+use super::{
+    Caller, Commit, Cut, Ids, JsonBody, audit, models, prices, providers, settings, users,
+};
 use crate::{
     audit::{Event, Kind, Severity},
     error::ApiError,
@@ -28,6 +31,7 @@ use crate::{
 /// Without a check of the key: the login lets only admin keys into the service.
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(assignments::routes())
         .merge(audit::routes())
         .merge(models::routes())
         .merge(prices::routes())

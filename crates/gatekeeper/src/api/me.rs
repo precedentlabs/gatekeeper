@@ -10,7 +10,7 @@ use axum::{
     routing::get,
 };
 use foldhash::HashSet;
-use gk_policy::{Counted, LimitUse, MonthlyKind, PathAccess, Qos, Scope, is_reached};
+use gk_policy::{Counted, LimitUse, MonthlyKind, MonthlyUse, PathAccess, Qos, Scope, is_reached};
 use gk_proto::limits::{LimitKind, LimitState, MonthlyLimit, Source};
 use http::Method;
 use jiff::Timestamp;
@@ -224,36 +224,51 @@ fn monthly_limits(
     let paths = models.flat_map(|model| model.paths);
     for limit in paths.flat_map(|path| path.monthly) {
         // A path is limited by blocks only.
-        let Counted::Block { block, scope } = limit.of else {
+        let Counted::Block { block, .. } = limit.of else {
             continue;
         };
-        if !seen.insert((block, scope, limit.kind)) {
-            continue;
+        if seen.insert((limit.of, limit.kind)) {
+            let name = policies::block_name(conn, block)?.unwrap_or_default();
+            limits.push(monthly_limit(&limit, name, live.warn_percent));
         }
-        let (holder, holder_id) = scope_name(scope);
-        let kind = json!(limit.kind);
-        let kind = kind.as_str().unwrap_or_default();
-        limits.push(MonthlyLimit {
-            id: format!("{block}:{holder}:{holder_id}:{kind}"),
-            source: Source::Policy,
-            name: policies::block_name(conn, block)?.unwrap_or_default(),
-            kind: limit_kind(limit.kind),
-            shared: matches!(scope, Scope::Group(_)),
-            limit: limit.kind.in_api_units(limit.limit),
-            used: limit.kind.in_api_units(limit.used),
-            month: limit.month.to_string(),
-            resets_at: limit.resets.timestamp().as_millisecond(),
-            warn_percent: live.warn_percent,
-            state: if is_reached(limit.used, limit.limit, 100) {
-                LimitState::UsedUp
-            } else if is_reached(limit.used, limit.limit, live.warn_percent) {
-                LimitState::Warning
-            } else {
-                LimitState::Ok
-            },
-        });
     }
     Ok(limits)
+}
+
+/// `name` is that of the block or provider that sets the limit.
+pub(super) fn monthly_limit(limit: &MonthlyUse, name: String, warn_percent: u8) -> MonthlyLimit {
+    let kind = json!(limit.kind);
+    let kind = kind.as_str().unwrap_or_default();
+    let (id, source, shared) = match limit.of {
+        Counted::Block { block, scope } => {
+            let (holder, holder_id) = scope_name(scope);
+            let id = format!("{block}:{holder}:{holder_id}:{kind}");
+            (id, Source::Policy, matches!(scope, Scope::Group(_)))
+        }
+        Counted::Assigned { provider } => {
+            let id = format!("assignment:{provider}:{kind}");
+            (id, Source::Assignment, true)
+        }
+    };
+    MonthlyLimit {
+        id,
+        source,
+        name,
+        kind: limit_kind(limit.kind),
+        shared,
+        limit: limit.kind.in_api_units(limit.limit),
+        used: limit.kind.in_api_units(limit.used),
+        month: limit.month.to_string(),
+        resets_at: limit.resets.timestamp().as_millisecond(),
+        warn_percent,
+        state: if is_reached(limit.used, limit.limit, 100) {
+            LimitState::UsedUp
+        } else if is_reached(limit.used, limit.limit, warn_percent) {
+            LimitState::Warning
+        } else {
+            LimitState::Ok
+        },
+    }
 }
 
 pub(super) const fn limit_kind(kind: MonthlyKind) -> LimitKind {

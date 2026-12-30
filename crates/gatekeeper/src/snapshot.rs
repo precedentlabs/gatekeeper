@@ -1,17 +1,22 @@
-//! One state of the database as the requests see it: the policies, models, user tokens and warning
-//! level that [`AppState::reload`](crate::state::AppState::reload) reads.
+//! One state of the database as the requests see it, which
+//! [`AppState::reload`](crate::state::AppState::reload) reads: the policies, models, user tokens and
+//! warning level, and in the service what tenants may use.
 
 use std::sync::Arc;
 
 use foldhash::HashMap;
 use gk_policy::{Compiled, Engine, PolicySet};
+use jiff::tz::TimeZone;
 use rusqlite::Connection;
 
 use crate::{
     catalog::{Catalog, Model, UserToken},
     error::ApiError,
     seal::Cipher,
-    store::{groups, models, policies, providers, settings, user_tokens},
+    store::{
+        assignments::{self, Assignment},
+        groups, models, policies, providers, settings, user_tokens,
+    },
 };
 
 /// Policies, models, user tokens and warning level of one state of the database.
@@ -64,6 +69,56 @@ impl Snapshot {
         let token = self.tokens.get(&(user, model.provider_id));
         token.map(Some).ok_or_else(|| ApiError::UserTokenRequired {
             provider: model.provider.clone(),
+        })
+    }
+}
+
+/// The models of the service, and what is assigned of them to tenants.
+#[derive(Default)]
+pub struct Globals {
+    /// The published ones, by the service's id.
+    pub models: HashMap<i64, Arc<Model>>,
+    /// By tenant, and then ordered by the service's id of the provider.
+    pub assignments: HashMap<i64, Vec<Arc<Assignment>>>,
+}
+
+impl Globals {
+    /// `catalog` is that of the service, from the same state of its database.
+    pub(crate) fn read(
+        conn: &Connection,
+        catalog: &Catalog,
+        zone: &TimeZone,
+    ) -> rusqlite::Result<Self> {
+        let models = catalog.models();
+        Ok(Self {
+            models: models.map(|model| (model.id, Arc::clone(model))).collect(),
+            assignments: assignments::all(conn, zone)?,
+        })
+    }
+
+    pub fn assigned_to(&self, tenant: i64) -> &[Arc<Assignment>] {
+        self.assignments.get(&tenant).map_or(&[], Vec::as_slice)
+    }
+
+    /// The assignment of one provider, by the service's id.
+    pub fn assignment(&self, tenant: i64, provider_id: i64) -> Option<&Assignment> {
+        let mut assignments = self.assigned_to(tenant).iter();
+        let assignment = assignments.find(|assignment| assignment.provider_id == provider_id);
+        assignment.map(|assignment| &**assignment)
+    }
+
+    /// Each assignment of the tenant with the published models that it covers.
+    pub fn offered(
+        &self,
+        tenant: i64,
+    ) -> impl Iterator<Item = (&Assignment, impl Iterator<Item = &Model>)> {
+        self.assigned_to(tenant).iter().map(|assignment| {
+            let models = self.models.values().map(|model| &**model);
+            let covered = models.filter(|model| {
+                model.provider_id == assignment.provider_id
+                    && assignment.terms.models.contains(model.id)
+            });
+            (&**assignment, covered)
         })
     }
 }

@@ -66,8 +66,10 @@ async fn replace(
         .into_iter()
         .map(PriceRow::try_from)
         .collect::<Result<_, _>>()?;
+    let realm = commit.state.realm;
     let models = commit.run(move |t, now, actor| {
         prices::put(t, now, actor, &rows)?;
+        models::check_priced(t, realm)?;
         Ok(models::list(t)?)
     });
     models.await.map(Json)

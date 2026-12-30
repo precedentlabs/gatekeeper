@@ -15,6 +15,7 @@ use crate::{
     catalog::{self, Catalog, Route},
     error::ApiError,
     prices::Prices,
+    realm::Realm,
 };
 
 #[derive(Serialize)]
@@ -88,10 +89,10 @@ impl Model {
     }
 }
 
-/// Every model, oldest first.
+/// Every own model, oldest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Model>> {
     conn.prepare_cached(&format!(
-        "SELECT {}, {} FROM model ORDER BY id",
+        "SELECT {}, {} FROM model WHERE service_id IS NULL ORDER BY id",
         Model::COLUMNS,
         prices::COLUMNS
     ))?
@@ -99,9 +100,10 @@ pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Model>> {
     .collect()
 }
 
+/// `NotFound` also for the mirror of a global model, so that every change to one is refused.
 pub fn get(conn: &Connection, id: i64) -> Result<Model, ApiError> {
     conn.prepare_cached(&format!(
-        "SELECT {}, {} FROM model WHERE id = ?1",
+        "SELECT {}, {} FROM model WHERE id = ?1 AND service_id IS NULL",
         Model::COLUMNS,
         prices::COLUMNS
     ))?
@@ -110,14 +112,14 @@ pub fn get(conn: &Connection, id: i64) -> Result<Model, ApiError> {
     .ok_or(ApiError::NotFound)
 }
 
-/// The provider of every model.
+/// The provider of every model, mirrors too: a policy may name them.
 pub(super) fn providers(conn: &Connection) -> rusqlite::Result<HashMap<i64, i64>> {
     conn.prepare_cached("SELECT id, provider_id FROM model")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
 }
 
-/// The published models, served by `endpoints`, which has to hold every endpoint.
+/// The published own models, served by `endpoints`, which has to hold every endpoint.
 pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite::Result<Catalog> {
     let endpoints: HashMap<i64, Arc<catalog::Endpoint>> = endpoints
         .into_iter()
@@ -130,7 +132,8 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
     conn.prepare_cached(&format!(
         "SELECT model.id, provider_id, public_name, display_name, description, provider.name, \
          per_user_token, {} \
-         FROM model JOIN provider ON provider.id = provider_id WHERE published",
+         FROM model JOIN provider ON provider.id = provider_id \
+         WHERE published AND model.service_id IS NULL",
         prices::COLUMNS
     ))?
     .query_map([], |row| {
@@ -156,6 +159,22 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
         })
     })?
     .collect()
+}
+
+/// Call it after every write that publishes a model or changes prices: what an invoice names has all
+/// four prices, so nothing else is published in the service.
+pub fn check_priced(conn: &Connection, realm: Realm) -> Result<(), ApiError> {
+    let has_unpriced = || {
+        conn.prepare_cached(
+            "SELECT 1 FROM model WHERE published AND (price_in IS NULL \
+             OR price_cache_read IS NULL OR price_cache_write IS NULL OR price_out IS NULL)",
+        )?
+        .exists([])
+    };
+    if realm == Realm::Service && has_unpriced()? {
+        return Err(ApiError::PricesMissing);
+    }
+    Ok(())
 }
 
 /// Returns the id of the new model.

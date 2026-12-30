@@ -327,6 +327,13 @@ impl Balancer {
         )
     }
 
+    /// Whether the model has an enabled endpoint that works.
+    pub fn is_healthy(&self, model: &Model) -> bool {
+        let enabled = model.routes.iter().map(|route| &route.endpoint);
+        let mut enabled = enabled.filter(|endpoint| endpoint.enabled);
+        enabled.any(|endpoint| self.load(endpoint.id).healthy)
+    }
+
     /// How many requests wait for an endpoint of the provider.
     pub fn waiting(&self, provider: i64) -> usize {
         self.0

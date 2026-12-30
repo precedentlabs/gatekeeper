@@ -226,6 +226,8 @@ export function read(path: string, params: URLSearchParams): unknown {
       return usage(params);
     case "admin/audit":
       return auditPage(params);
+    case "admin/assigned-providers":
+      return golden.assigned_providers;
     case "admin/access-review":
       return { ...golden.access_review, generated_at: Date.now() };
     case "admin/settings":

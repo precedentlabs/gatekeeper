@@ -1,12 +1,12 @@
 //! What a user may use and how much of it is used up, for people to read.
 
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
     compile::{Compiled, Path},
-    counters::{Counted, Counters},
+    counters::{Assigned, Counted, Counters, Limits},
     document::Qos,
     month::{Month, MonthlyKind},
     window::Schedule,
@@ -68,6 +68,21 @@ pub struct MonthlyUse {
     pub resets: ZonedDateTime,
 }
 
+/// The limits of a path or an assignment, as [`PathAccess`] has them.
+#[derive(Debug)]
+pub struct LimitsUse {
+    pub rpm: Option<LimitUse>,
+    pub concurrency: Option<LimitUse>,
+    pub monthly: Vec<MonthlyUse>,
+}
+
+impl Assigned {
+    /// The limits that all users of the tenant share, and what they have used of them.
+    pub fn describe(&self, counters: &Counters, now: Timestamp) -> LimitsUse {
+        self.limits(now).describe(counters, &self.zone, now)
+    }
+}
+
 impl Compiled {
     /// Every model the user has a path to, by ascending id.
     pub fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess<'_>> {
@@ -83,36 +98,47 @@ impl Compiled {
     }
 }
 
-impl Path {
-    fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> PathAccess<'_> {
-        let schedule = self.schedule.as_deref();
-        let open = schedule.map_or(Ok(()), |schedule| schedule.check_open(now));
-        let limits = self.limits(user, now);
+impl Limits {
+    fn describe(&self, counters: &Counters, zone: &TimeZone, now: Timestamp) -> LimitsUse {
         let monthly = MonthlyKind::ALL.into_iter().filter_map(|kind| {
-            let charge = (*limits.monthly.get(kind))?;
+            let charge = (*self.monthly.get(kind))?;
+            let limit = charge.max?.get();
             let (month, spent) = counters.spent(charge);
             Some(MonthlyUse {
                 of: charge.of,
                 kind,
-                limit: charge.max?.get(),
+                limit,
                 used: *spent.get(kind),
                 month,
-                resets: month.end(&self.zone),
+                resets: month.end(zone),
             })
         });
-        PathAccess {
-            policy: &self.policy,
-            block: self.granted_by,
-            via: self.via,
-            rpm: limits.rpm.map(|(of, max)| LimitUse {
+        LimitsUse {
+            rpm: self.rpm.map(|(of, max)| LimitUse {
                 limit: max.get(),
                 used: counters.recent(of, now),
             }),
-            concurrency: limits.concurrency.map(|(of, max)| LimitUse {
+            concurrency: self.concurrency.map(|(of, max)| LimitUse {
                 limit: max.get(),
                 used: counters.running(of),
             }),
             monthly: monthly.collect(),
+        }
+    }
+}
+
+impl Path {
+    fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> PathAccess<'_> {
+        let schedule = self.schedule.as_deref();
+        let open = schedule.map_or(Ok(()), |schedule| schedule.check_open(now));
+        let used = self.limits(user, now).describe(counters, &self.zone, now);
+        PathAccess {
+            policy: &self.policy,
+            block: self.granted_by,
+            via: self.via,
+            rpm: used.rpm,
+            concurrency: used.concurrency,
+            monthly: used.monthly,
             schedule,
             qos: self.qos,
             open_now: open.is_ok(),
@@ -123,12 +149,15 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU32, NonZeroU64};
+
     use super::*;
     use crate::{
         compile::tests::{OPS, at, compile, direct, max, monthly_max, placed},
-        counters::tests::spent,
+        counters::tests::{assigned_without_limits, spent},
         document::{Limit, Window, Windows},
         graph::tests::{ALICE, GPT, GPT_MINI, OPENAI, TEAM, policy},
+        month::Monthly,
     };
 
     /// One line per path; `at(0)` is Monday, 12:00 UTC.
@@ -265,5 +294,41 @@ mod tests {
             [team, ops, mini_team]
         );
         assert!(compiled.describe(&counters, 3, at(1)).is_empty());
+    }
+
+    #[test]
+    fn an_assignment_shows_what_all_users_have_used_of_its_limits() {
+        let compiled = compile(vec![direct(TEAM, GPT)]);
+        let counters = Counters::default();
+        let limited = Assigned {
+            rpm: NonZeroU32::new(10),
+            concurrency: NonZeroU32::new(4),
+            monthly: Monthly {
+                tokens_out: NonZeroU64::new(70),
+                ..Monthly::default()
+            },
+            ..assigned_without_limits()
+        };
+        let running = [1, 2].map(|user| {
+            let permit = compiled.admit(&counters, user, 100, Some(&limited), at(0));
+            let permit = permit.expect("within the limits");
+            permit.charge(spent(5, 0, 20), 80);
+            permit
+        });
+        let shown = |assigned: &Assigned| {
+            let used = assigned.describe(&counters, at(1));
+            let monthly = used.monthly.iter();
+            let monthly = monthly.map(|m| (m.kind, m.used, m.limit, m.resets.date().to_string()));
+            let requests = [used.rpm, used.concurrency];
+            let requests = requests.map(|limit| limit.map(|l| (l.used, l.limit)));
+            (requests, monthly.collect::<Vec<_>>())
+        };
+        let february = "2027-02-01".to_owned();
+        let expected = vec![(MonthlyKind::TokensOut, 40, 70, february)];
+        assert_eq!(shown(&limited), ([Some((2, 10)), Some((2, 4))], expected));
+        drop(running);
+        assert_eq!(shown(&limited).0, [Some((2, 10)), Some((0, 4))]);
+        // It is still counted.
+        assert_eq!(shown(&assigned_without_limits()), ([None; 2], vec![]));
     }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonthlyLimit {
     /// Stable over months: `<block>:<user|group>:<id>:<kind>`, or
-    /// `assignment:<provider_id>:<kind>`.
+    /// `assignment:<provider_id>:<kind>` with the provider's id in the realm that is asked.
     pub id: String,
     pub source: Source,
     pub name: String,

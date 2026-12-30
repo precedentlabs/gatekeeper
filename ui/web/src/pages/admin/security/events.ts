@@ -171,6 +171,7 @@ const OBJECTS: Words<"admin.changed" | "token.changed", "object"> = {
   policy: "policy",
   setting: "settings",
   tenant: "organization",
+  assignment: "assignment",
   token: "token",
 };
 
@@ -239,7 +240,7 @@ function field(key: string, value: unknown): string {
   if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
   if (key === "ends_at" && value !== null) return number(value, formatDate);
-  return key.startsWith("price_") && typeof value === "number"
+  return (key.startsWith("price_") || key === "budget") && typeof value === "number"
     ? formatUsd(value)
     : show(value, Infinity);
 }

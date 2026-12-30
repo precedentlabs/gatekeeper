@@ -5,6 +5,7 @@
 //! extractor of [`extract`], so that what these refuse has the shape of all other errors.
 
 mod access_review;
+mod assigned;
 mod audit;
 mod commit;
 mod extract;
@@ -80,6 +81,7 @@ pub fn routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .merge(access_review::routes())
+        .merge(assigned::routes())
         .merge(audit::routes())
         .merge(groups::routes())
         .merge(models::routes())

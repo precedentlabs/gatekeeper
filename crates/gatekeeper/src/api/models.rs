@@ -38,12 +38,15 @@ async fn create(
     commit: Commit,
     JsonBody(NewModel { provider_id, model }): JsonBody<NewModel>,
 ) -> Result<Json<Model>, ApiError> {
-    commit
-        .save(
-            move |t, now, actor| models::create(t, now, actor, provider_id, &model),
-            models::get,
-        )
-        .await
+    let realm = commit.state.realm;
+    let write = commit.save(
+        move |t, now, actor| {
+            let id = models::create(t, now, actor, provider_id, &model)?;
+            models::check_priced(t, realm).map(|()| id)
+        },
+        models::get,
+    );
+    write.await
 }
 
 async fn update(
@@ -51,12 +54,15 @@ async fn update(
     Ids(id): Ids<i64>,
     JsonBody(changed): JsonBody<ModelUpdate>,
 ) -> Result<Json<Model>, ApiError> {
-    commit
-        .save(
-            move |t, now, actor| models::update(t, now, actor, id, &changed).map(|()| id),
-            models::get,
-        )
-        .await
+    let realm = commit.state.realm;
+    let write = commit.save(
+        move |t, now, actor| {
+            models::update(t, now, actor, id, &changed)?;
+            models::check_priced(t, realm).map(|()| id)
+        },
+        models::get,
+    );
+    write.await
 }
 
 async fn delete(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode, ApiError> {

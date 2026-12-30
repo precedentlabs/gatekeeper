@@ -377,7 +377,8 @@ export type AuditDetails = {
   /** An API key and the contact fields of a tenant appear only as `"changed"` in `new`. */
   "admin.changed": Changes & {
     object:
-      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting" | "tenant";
+      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting" | "tenant"
+      | "assignment";
   };
   /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
   "token.changed": Changes & { object: "token" };
@@ -575,8 +576,8 @@ export type Assignment = AssignmentInput & {
 // Monthly limits: /me/budgets
 
 /**
- * `id` is stable: `<block>:<user|group>:<id>:<kind>` or `assignment:<provider_id>:<kind>`.
- * `limit` and `used` are micro-USD for `budget`, else tokens.
+ * `id` is stable: `<block>:<user|group>:<id>:<kind>` or `assignment:<provider_id>:<kind>`, with the
+ * provider's id in the realm that is asked. `limit` and `used` are micro-USD for `budget`, else tokens.
  */
 export type MonthlyLimit = {
   id: string;
@@ -608,6 +609,7 @@ export type AssignedProvider = {
     public_name: string;
     display_name: string;
     description: string;
+    /** None of a model that is not assigned. */
     apis: Api[];
     assigned: boolean;
     /** An own model of the same public name wins. */

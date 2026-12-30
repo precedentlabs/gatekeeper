@@ -100,10 +100,10 @@ function auditEvent<K extends AuditKind>(
 /** The month of the limit fixtures and its end. */
 const MONTH = { month: "2026-12", resets_at: 1_798_761_600_000 };
 
-/** What the whole tenant shares of the assignment of `openai`. */
-const assignedLimits: MonthlyLimit[] = [
+/** What the whole tenant shares of the assignment of `openai`, which has this id in the realm. */
+const assignedLimits = (providerId: number): MonthlyLimit[] => [
   {
-    id: "assignment:1:budget",
+    id: `assignment:${providerId}:budget`,
     source: "assignment",
     name: "openai",
     kind: "budget",
@@ -115,7 +115,7 @@ const assignedLimits: MonthlyLimit[] = [
     state: "ok",
   },
   {
-    id: "assignment:1:tokens_out",
+    id: `assignment:${providerId}:tokens_out`,
     source: "assignment",
     name: "openai",
     kind: "tokens_out",
@@ -1122,7 +1122,7 @@ export const golden = {
       tokens_out: 5_000_000,
       class: "high",
       warn_percent: 80,
-      monthly: assignedLimits,
+      monthly: assignedLimits(1),
     },
     {
       tenant: "acme",
@@ -1147,7 +1147,7 @@ export const golden = {
       health: "healthy",
       rpm: { limit: 600, used: 12 },
       concurrency: { limit: 20, used: 2 },
-      monthly: assignedLimits,
+      monthly: assignedLimits(5),
       models: [
         {
           id: 5,
@@ -1228,7 +1228,7 @@ export const golden = {
           public_name: "mistral-large",
           display_name: "Mistral Large",
           description: "",
-          apis: ["chat"],
+          apis: [],
           price_in: 2_000_000,
           price_cache_read: 200_000,
           price_cache_write: 0,
@@ -1254,7 +1254,7 @@ export const golden = {
       warn_percent: 80,
       state: "warning",
     },
-    ...assignedLimits,
+    ...assignedLimits(5),
   ] satisfies MonthlyLimit[],
   seat_invites: [
     {

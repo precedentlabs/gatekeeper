@@ -3,11 +3,13 @@
 //! A function that changes something takes the acting [`Actor`] and appends its audit entry itself.
 //! After an error the caller must roll the transaction back, as `Db::write` does.
 
+pub mod assignments;
 pub mod audit;
 mod column;
 pub mod groups;
 pub mod invites;
 pub mod keys;
+pub mod mirror;
 pub mod models;
 pub mod monthly_use;
 mod name;

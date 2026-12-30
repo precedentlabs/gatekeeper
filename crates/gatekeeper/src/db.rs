@@ -282,13 +282,13 @@ impl Readers {
     }
 }
 
-/// Waits for a read or write of a realm, but not longer than [`DATABASE_WITHIN`]. A write still runs
-/// when its turn comes.
-pub(crate) async fn in_time<T>(
-    work: impl Future<Output = rusqlite::Result<T>>,
+/// Waits for a read or write of a realm, or for work of a few of them, but not longer than
+/// [`DATABASE_WITHIN`]. A write still runs when its turn comes.
+pub(crate) async fn in_time<T, E: Into<anyhow::Error>>(
+    work: impl Future<Output = Result<T, E>>,
 ) -> anyhow::Result<T> {
     let done = timeout(DATABASE_WITHIN, work).await;
-    Ok(done.context("the database is busy")??)
+    done.context("the database is busy")?.map_err(Into::into)
 }
 
 fn for_writing(conn: Connection) -> rusqlite::Result<Connection> {
