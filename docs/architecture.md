@@ -581,7 +581,7 @@ InvalidPrice { model_id: i64 }
 
 ## Queue
 
-The queue is part of the balancer, because both decide which endpoint a request gets, under one lock.
+The queue is part of the balancer, because both decide which endpoint a request gets, under the provider's shard lock.
 
 ```rust
 // gatekeeper/src/catalog.rs: Endpoint gains
@@ -893,10 +893,10 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 
 ```rust
 pub struct Want<'a> { pub tenant: i64, pub class: Qos, /* rest as today */ }
-// queue key: model.pool(); pin key gains tenant
-queues: HashMap<i64, Queue>   // by provider
-struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize,
-    sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's pinned endpoint
+// shard key: model.pool(); pin key gains tenant; session pin cache lives outside shard locks
+shards: ArcSwap<Routing>      // by_provider + by_endpoint -> Arc<ProviderShard> (one lock per provider)
+struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, tenants: HashMap<i64, TenantMeta>, waiting: usize,
+    sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's latest Pin
 impl Balancer {
     pub fn report(&self, endpoint: i64, up: bool, now: Instant);   // connect errors: for all
     pub fn report_answer(&self, endpoint: i64, tenant: Option<i64>, up: bool, now: Instant);   // the tenant if the endpoint is global
@@ -904,7 +904,7 @@ impl Balancer {
 }
 ```
 
-- `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
+- `tenants[tenant].served` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
 - **Health:** an endpoint has one for all and, while a tenant's last answers were 502, 503 or 504, one for that tenant, each with its own pause. It serves a tenant if both allow it. After a pause each tenant has one trial at a time. A good answer ends the first and that tenant's own. A tenant waits for its trial at an endpoint that the others keep full only when no other endpoint is usable, and, if the endpoint is unhealthy for all, only while another tenant has a trial there.
 - **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans once per event, not once per answer, and once more only when a moved pin concerns a request it has passed, so 200 × 256 waiters would mean a long scan under the lock.
 - **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as with the priority class of requests today.
