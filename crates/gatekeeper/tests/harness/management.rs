@@ -1,7 +1,8 @@
 //! Calls of the management API.
 
+use gk_client::limits::LimitsWatch;
 use http::Method;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Client, in_time};
 
@@ -99,6 +100,11 @@ async fn ok(client: &Client, method: Method, path: &str, body: Option<&Value>) -
 
 pub async fn get(client: &Client, path: &str) -> Value {
     ok(client, Method::GET, path, None).await
+}
+
+/// The next monthly limits that the desktop app is told of; `null` when the tunnel is over.
+pub async fn next_limits(limits: &mut LimitsWatch) -> Value {
+    json!(in_time("the monthly limits", limits.next()).await)
 }
 
 pub async fn post(client: &Client, path: &str, body: &Value) -> Value {

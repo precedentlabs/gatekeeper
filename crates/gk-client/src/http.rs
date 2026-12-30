@@ -1,15 +1,15 @@
-//! The only place where the client speaks HTTP: one request on a channel of its own.
+//! The only place where the client speaks HTTP: each request is on a channel of its own.
 
 use std::{net::Ipv4Addr, time::Duration};
 
 use bytes::Bytes;
-use gk_proto::display;
+use gk_proto::{display, sse::Framer};
 use http::{
     HeaderValue, Method, Request, StatusCode, Uri,
     header::{CONTENT_TYPE, HOST},
 };
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::client::conn::http1;
+use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
@@ -17,6 +17,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::{ClientError, session::Session};
 
+/// For a whole answer, or for the head of one that is a stream.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
@@ -29,6 +30,12 @@ struct Refusal {
 struct RefusalDetail {
     code: String,
     message: String,
+}
+
+/// The body of a 200. Dropping it closes the channel.
+struct Answer {
+    body: Incoming,
+    _connection: AbortOnDropHandle<hyper::Result<()>>,
 }
 
 /// Sends `method path`, with `body` as JSON, to `host` in the server and decodes the answer of a
@@ -44,32 +51,86 @@ pub(super) async fn exchange<T: DeserializeOwned>(
 ) -> Result<T, ClientError> {
     let request = request(method, path, body);
     let answer = async {
-        let channel = session.open(host, (Ipv4Addr::LOCALHOST, 0).into()).await?;
-        let (mut sender, connection) =
-            http1::handshake(TokioIo::new(channel.into_stream())).await?;
-        let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
-
-        let (head, body) = sender.send_request(request).await?.into_parts();
-        let body = Limited::new(body, MAX_REPLY_BYTES)
-            .collect()
-            .await
-            .map_err(|_| ClientError::UnexpectedReply)?
-            .to_bytes();
-        if head.status == StatusCode::OK {
-            return serde_json::from_slice(&body).map_err(|_| ClientError::UnexpectedReply);
-        }
-        match serde_json::from_slice(&body) {
-            Ok(Refusal {
-                error: RefusalDetail { code, message },
-            }) if !message.contains(display::is_unsafe) => {
-                Err(ClientError::Refused { code, message })
-            }
-            _ => Err(ClientError::UnexpectedReply),
-        }
+        let mut answer = send(session, host, request).await?;
+        decode(&whole(&mut answer.body).await?)
     };
     timeout(REPLY_TIMEOUT, answer)
         .await
         .map_err(|_| ClientError::Timeout)?
+}
+
+/// An answer that is a stream of server-sent events with JSON as data. Dropping it closes the
+/// channel. It does not keep the session open.
+pub(super) struct Events {
+    answer: Answer,
+    framer: Framer,
+}
+
+impl Events {
+    /// Asks for `path`; fails as [`exchange`] does.
+    pub(super) async fn open(
+        session: &Session,
+        host: &str,
+        path: &'static str,
+    ) -> Result<Self, ClientError> {
+        let request = request(Method::GET, path, None::<&()>);
+        let answer = timeout(REPLY_TIMEOUT, send(session, host, request)).await;
+        Ok(Self {
+            answer: answer.map_err(|_| ClientError::Timeout)??,
+            framer: Framer::default(),
+        })
+    }
+
+    /// Waits for the next event; of several in one piece of the body it is the newest. An event that
+    /// is too large for the [`Framer`] is passed over. The end of the stream is
+    /// [`ClientError::UnexpectedReply`], and so is an event that cannot be decoded. No event is lost
+    /// when this future is dropped.
+    pub(super) async fn next<T: DeserializeOwned>(&mut self) -> Result<T, ClientError> {
+        loop {
+            let frame = self.answer.body.frame().await;
+            let frame = frame.ok_or(ClientError::UnexpectedReply)??;
+            let mut newest = None;
+            if let Some(chunk) = frame.data_ref() {
+                self.framer.read(chunk, |data| newest = Some(decode(data)));
+            }
+            if let Some(event) = newest {
+                return event;
+            }
+        }
+    }
+}
+
+/// Sends the request on a new channel to `host`. Any other status than 200 is an error.
+async fn send(
+    session: &Session,
+    host: &str,
+    request: Request<Full<Bytes>>,
+) -> Result<Answer, ClientError> {
+    let channel = session.open(host, (Ipv4Addr::LOCALHOST, 0).into()).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(channel.into_stream())).await?;
+    let connection = AbortOnDropHandle::new(tokio::spawn(connection));
+    let (head, mut body) = sender.send_request(request).await?.into_parts();
+    if head.status == StatusCode::OK {
+        return Ok(Answer {
+            body,
+            _connection: connection,
+        });
+    }
+    match decode(&whole(&mut body).await?)? {
+        Refusal {
+            error: RefusalDetail { code, message },
+        } if !message.contains(display::is_unsafe) => Err(ClientError::Refused { code, message }),
+        _ => Err(ClientError::UnexpectedReply),
+    }
+}
+
+async fn whole(body: &mut Incoming) -> Result<Bytes, ClientError> {
+    let body = Limited::new(body, MAX_REPLY_BYTES).collect().await;
+    Ok(body.map_err(|_| ClientError::UnexpectedReply)?.to_bytes())
+}
+
+fn decode<T: DeserializeOwned>(json: &[u8]) -> Result<T, ClientError> {
+    serde_json::from_slice(json).map_err(|_| ClientError::UnexpectedReply)
 }
 
 #[expect(

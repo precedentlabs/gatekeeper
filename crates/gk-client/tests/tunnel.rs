@@ -19,8 +19,9 @@ use gk_proto::{
     join::Person,
 };
 use harness::{
-    Mode, TestServer, channels_ended, connect, in_time, is_connected, is_failed, is_reconnecting,
-    key_files, next_used, reached, read_all, skip, start,
+    LONGEST, Mode, OTHER, TestServer, channels_ended, connect, in_time, is_connected, is_failed,
+    is_reconnecting, key_files, reached, read_all, request_other, send_more, skip, start,
+    used_after_failure, used_at_once, used_while,
 };
 use socket2::{Domain, Socket, Type};
 use tokio::{
@@ -36,6 +37,7 @@ pub mod harness {
     use std::{
         fs, future, io,
         net::{Ipv4Addr, SocketAddr},
+        pin::pin,
         sync::Arc,
         time::Duration,
     };
@@ -53,7 +55,7 @@ pub mod harness {
         server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
     };
     use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf, split},
         net::{TcpListener, TcpStream},
         sync::{Notify, watch},
         time::{advance, pause, resume, timeout},
@@ -66,12 +68,14 @@ pub mod harness {
         Serve,
         /// Reads a little on `gatekeeper:80`, then answers with [`EARLY_ANSWER`] and closes.
         AnswerEarly,
-        /// Answers each request on `gatekeeper:80` with [`TestServer::answer`]; never while that
-        /// is empty.
+        /// Answers each request on `gatekeeper:80` with [`TestServer::answer`]; never if that is
+        /// empty. Each [`TestServer::release`] sends what it is then on the same channel; if it is
+        /// empty, the answer ends.
         Answer,
         /// Logs in, then refuses every channel.
         RefuseChannels,
-        /// Logs in, then does nothing more from a channel open until [`TestServer::release`].
+        /// Logs in, then does nothing more from the first channel open until
+        /// [`TestServer::release`]. Refuses the later ones.
         HoldChannelOpen,
         /// Set at the start only: offers a key exchange that the client does not.
         ForeignKeyExchange,
@@ -105,6 +109,8 @@ pub mod harness {
         /// How many connections `Stall`, `HoldChannelOpen` and `Answer` without one hold now.
         pub(super) stalled: watch::Receiver<usize>,
         pub(super) release: Arc<Notify>,
+        /// Changes when the server has sent what a `release` in [`Mode::Answer`] asked for.
+        pub(super) released: watch::Receiver<()>,
         /// How many channels to `gatekeeper:80` have ended.
         pub(super) ended_channels: watch::Receiver<usize>,
         pub(super) open_connections: watch::Receiver<usize>,
@@ -129,6 +135,7 @@ pub mod harness {
             let addr = listener.local_addr().expect("bound");
             let (mode, mode_changes) = watch::channel(mode);
             let (stalling, stalled) = watch::channel(0);
+            let (releases, released) = watch::channel(());
             let (channel_ends, ended_channels) = watch::channel(0);
             let (open, open_connections) = watch::channel(0);
             let seen = Arc::default();
@@ -140,6 +147,8 @@ pub mod harness {
                 mode: mode_changes,
                 stalling,
                 release: Arc::clone(&release),
+                releases,
+                has_held: false,
                 channel_ends,
             };
             // Ends with the runtime of the test.
@@ -152,6 +161,7 @@ pub mod harness {
                 answer,
                 stalled,
                 release,
+                released,
                 ended_channels,
                 open_connections,
             }
@@ -229,6 +239,8 @@ pub mod harness {
         answer: Arc<Mutex<String>>,
         stalling: watch::Sender<usize>,
         release: Arc<Notify>,
+        releases: watch::Sender<()>,
+        has_held: bool,
         channel_ends: watch::Sender<usize>,
     }
 
@@ -260,10 +272,11 @@ pub mod harness {
             _session: &mut Session,
         ) -> Result<(), russh::Error> {
             let mode = *self.mode.borrow();
-            if mode == Mode::RefuseChannels {
+            if mode == Mode::RefuseChannels || self.has_held {
                 return Ok(());
             }
             if mode == Mode::HoldChannelOpen {
+                self.has_held = true;
                 self.stalling.send_modify(|count| *count += 1);
                 self.release.notified().await;
                 self.stalling.send_modify(|count| *count -= 1);
@@ -310,10 +323,33 @@ pub mod harness {
                 channel.write_all(answer.as_bytes()).await.expect("sent");
             }
             self.stalling.send_modify(|count| *count += is_held);
+            let (mut requests, answers) = split(channel);
+            let mut rest = Vec::new();
             // An end of the connection counts too.
-            let _ = channel.read_to_end(&mut Vec::new()).await;
+            let mut closed = pin!(requests.read_to_end(&mut rest));
+            tokio::select! {
+                _ = &mut closed => {}
+                () = answer_more(answers, self), if is_held == 0 => {
+                    let _ = closed.await;
+                }
+            }
             self.stalling.send_modify(|count| *count -= is_held);
         }
+    }
+
+    /// Sends the answer as it is at each `release`, up to an empty one, which ends it.
+    async fn answer_more(mut channel: WriteHalf<ChannelStream<Msg>>, handler: &Handler) {
+        loop {
+            handler.release.notified().await;
+            let more = handler.answer.lock().clone();
+            if more.is_empty() {
+                break;
+            }
+            channel.write_all(more.as_bytes()).await.expect("sent");
+            handler.releases.send_replace(());
+        }
+        channel.shutdown().await.expect("sent");
+        handler.releases.send_replace(());
     }
 
     /// Echoes until the end of the input, then still says goodbye.
@@ -398,16 +434,70 @@ pub mod harness {
         text
     }
 
-    pub(super) async fn next_used(limits: &mut LimitsWatch) -> u64 {
-        let limits = in_time("the limits", limits.next()).await;
-        limits.expect("the tunnel runs")[0].used
-    }
-
     /// Waits until the client has closed `count` channels in all.
     pub(super) async fn channels_ended(server: &mut TestServer, count: usize) {
         let ended = server.ended_channels.wait_for(|ended| *ended == count);
         let ended = in_time(&format!("the end of channel {count}"), ended).await;
         ended.expect("the server runs");
+    }
+
+    /// Sends more on the open stream, in a message of its own; an empty text ends it.
+    pub(super) async fn send_more(server: &mut TestServer, text: String) {
+        server.released.mark_unchanged();
+        *server.answer.lock() = text;
+        server.release.notify_one();
+        let sent = in_time("more of the answer", server.released.changed()).await;
+        sent.expect("the server runs");
+    }
+
+    pub(super) const OTHER: &str = "GET /other HTTP/1.1";
+
+    /// The longest pause of [`LimitsWatch`].
+    pub(super) const LONGEST: Duration = Duration::from_secs(30);
+
+    /// What `limits` says within a time that none of the long pauses fits in.
+    pub(super) async fn used_at_once(limits: &mut LimitsWatch) -> u64 {
+        let next = timeout(Duration::from_secs(10), limits.next()).await;
+        next.expect("at once").expect("the tunnel runs")[0].used
+    }
+
+    /// What `limits` says while `meanwhile` lets time pass.
+    pub(super) async fn used_while(
+        limits: &mut LimitsWatch,
+        meanwhile: impl Future<Output = ()>,
+    ) -> u64 {
+        // The time that is skipped counts too.
+        let next = timeout(4 * LONGEST, limits.next());
+        let (next, ()) = tokio::join!(next, meanwhile);
+        next.expect("in time").expect("the tunnel runs")[0].used
+    }
+
+    /// What `limits` says when the channels after number `ended` of the stream that is open now get
+    /// `answers`, one after the other. Each pause passes at once.
+    pub(super) async fn used_after_failure(
+        server: &mut TestServer,
+        limits: &mut LimitsWatch,
+        ended: usize,
+        answers: Vec<String>,
+    ) -> u64 {
+        let retries = async {
+            for (ended, answer) in (ended..).zip(answers) {
+                channels_ended(server, ended).await;
+                *server.answer.lock() = answer;
+                skip(LONGEST).await;
+            }
+        };
+        used_while(limits, retries).await
+    }
+
+    /// Sends [`OTHER`] on a local connection and reads the start of its answer.
+    pub(super) async fn request_other(tunnel: &Tunnel) {
+        let mut local = connect(tunnel).await;
+        let request = format!("{OTHER}\r\n\r\n");
+        local.write_all(request.as_bytes()).await.expect("sent");
+        in_time("an answer", local.read_u8())
+            .await
+            .expect("an answer");
     }
 
     pub(super) const fn is_connected(state: &TunnelState) -> bool {
@@ -1017,54 +1107,125 @@ async fn a_look_at_an_invite_tells_whose_it_is() {
     }
 }
 
-/// An answer with one limit of which `used` is used.
-fn limits_answer(used: u64) -> String {
-    let limit = format!(
-        r#"{{"id":"b:user:7:budget","source":"policy","name":"Team","kind":"budget",
-            "shared":false,"limit":100,"used":{used},"month":"2027-01",
-            "resets_at":1801440000000,"warn_percent":80,"state":"ok"}}"#
-    );
-    answer("200 OK", &format!("[{limit}]"))
+/// An event with one limit of which `used` is used.
+fn limits_event(used: u64) -> String {
+    let limit = r#"{"id":"b:user:7:budget","source":"policy","name":"Team","kind":"budget","#;
+    let rest = r#""month":"2027-01","resets_at":1801440000000,"warn_percent":80,"state":"ok"}"#;
+    format!("data: [{limit}\"shared\":false,\"limit\":100,\"used\":{used},{rest}]\n\n")
+}
+
+/// The start of a stream of events, with the first one.
+fn limits_stream(used: u64) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{}",
+        limits_event(used)
+    )
 }
 
 #[tokio::test]
-async fn the_limits_are_asked_after_each_connect_and_every_5_minutes() {
+async fn the_limits_are_followed_on_one_stream_that_is_opened_again_when_it_fails() {
+    const STREAM: &str = "GET /gatekeeper/api/me/budgets/events HTTP/1.1";
     let mut server = TestServer::start(Mode::Answer).await;
-    *server.answer.lock() = limits_answer(1);
+    *server.answer.lock() = limits_stream(1);
     let tunnel = start(server.profile());
     let mut limits = tunnel.limits();
-    assert_eq!(next_used(&mut limits).await, 1);
-    channels_ended(&mut server, 1).await;
+    assert_eq!(used_at_once(&mut limits).await, 1);
+    send_more(&mut server, limits_event(2) + &limits_event(3)).await;
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 3, "the newest of two");
+    for sent in 4..=8 {
+        send_more(&mut server, limits_event(sent)).await;
+        assert_eq!(used_while(&mut limits, skip(LONGEST)).await, sent);
+    }
 
-    let early = async {
-        skip(Duration::from_secs(290)).await;
-        timeout(Duration::from_millis(300), limits.next()).await
-    };
-    assert!(early.await.is_err(), "asked again before 5 minutes");
-    *server.answer.lock() = answer(
-        "403 Forbidden",
-        r#"{"error":{"message":"No.","code":"forbidden"}}"#,
-    );
-    let refused_then_answered = async {
+    // However fast the server sends, the pauses have grown to at least 15 s by now.
+    let meanwhile = async {
+        // More than the HTTP library reads in one piece.
+        for sent in 9..=100 {
+            send_more(&mut server, limits_event(sent)).await;
+        }
+        // Its answer comes after them, so all have arrived, and the client has read them.
+        *server.answer.lock() = answer("200 OK", "");
+        request_other(&tunnel).await;
         skip(Duration::from_secs(10)).await;
-        channels_ended(&mut server, 2).await;
-        *server.answer.lock() = limits_answer(3);
-        skip(Duration::from_secs(300)).await;
+        // The client has to run to close the channel, so the pauses that have run out are seen.
+        channels_ended(&mut server, 1).await;
     };
-    // 310 of these seconds are skipped.
-    let answered = timeout(Duration::from_secs(330), limits.next());
-    let (answered, ()) = tokio::join!(answered, refused_then_answered);
-    let used = answered.expect("in time").expect("the tunnel runs")[0].used;
-    assert_eq!(used, 3, "a refusal is not the end");
-    channels_ended(&mut server, 3).await;
+    tokio::select! {
+        early = limits.next() => panic!("before the pause was over: {early:?}"),
+        () = meanwhile => {}
+    }
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 100, "only the newest of those that came in the pause");
+    // After a silence longer than the pause, the next list is not held back.
+    skip(LONGEST).await;
+    send_more(&mut server, limits_event(101)).await;
+    assert_eq!(used_at_once(&mut limits).await, 101);
+    let requests = std::mem::take(&mut server.seen.lock().requests);
+    assert_eq!(requests, [STREAM, OTHER]);
+
+    let refusal = r#"{"error":{"message":"No.","code":"forbidden"}}"#;
+    let refusal = answer("403 Forbidden", refusal);
+    let ok = vec![limits_stream(6)];
+    for (ended, case, text, answers) in [
+        (2, "the end", "", ok.clone()),
+        (3, "no list", "data: {}\n\n", ok),
+        (
+            4,
+            "the end and a refusal",
+            "",
+            vec![refusal, limits_stream(6)],
+        ),
+    ] {
+        send_more(&mut server, text.to_owned()).await;
+        let used = used_after_failure(&mut server, &mut limits, ended, answers).await;
+        assert_eq!(used, 6, "{case}");
+    }
+    let too_large = format!("data: {}\n\n", " ".repeat(1 << 20));
+    send_more(&mut server, too_large + &limits_event(7)).await;
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 7, "a too large event is passed over");
+
+    // It ends in the pause, with a list that waits.
+    send_more(&mut server, limits_event(99)).await;
+    send_more(&mut server, String::new()).await;
+    let used = used_after_failure(&mut server, &mut limits, 6, vec![limits_stream(6)]).await;
+    assert_eq!(used, 6, "a failure drops the list that waits");
+
+    // A failure is followed by a pause too.
+    skip(LONGEST).await;
+    send_more(&mut server, String::new()).await;
+    let meanwhile = async {
+        channels_ended(&mut server, 7).await;
+        skip(Duration::from_secs(2)).await;
+        *server.answer.lock() = answer("200 OK", "");
+        request_other(&tunnel).await;
+    };
+    tokio::select! {
+        early = limits.next() => panic!("{early:?}"),
+        () = meanwhile => {}
+    }
+    *server.answer.lock() = limits_stream(8);
+    assert_eq!(used_while(&mut limits, skip(LONGEST)).await, 8);
+    let requests = std::mem::take(&mut server.seen.lock().requests);
+    assert_eq!(requests[..5], [STREAM; 5]);
+    assert_eq!(requests[5..], [OTHER, STREAM]);
 
     server.mode.send_replace(Mode::Down);
     reached(&tunnel, "lost", is_reconnecting).await;
-    *server.answer.lock() = limits_answer(4);
+    *server.answer.lock() = limits_stream(9);
     server.mode.send_replace(Mode::Answer);
-    assert_eq!(next_used(&mut limits).await, 4, "after a reconnect");
-    let request = "GET /gatekeeper/api/me/budgets HTTP/1.1";
-    assert_eq!(server.seen.lock().requests, [request; 4]);
+    assert_eq!(used_at_once(&mut limits).await, 9, "after a reconnect");
+    send_more(&mut server, limits_event(10)).await;
+    let used = used_at_once(&mut limits).await;
+    assert_eq!(used, 10, "the pauses start over");
+
+    // `limits` has an open stream and nobody waits for it.
+    tunnel.stop().await;
+    let closed = server.open_connections.wait_for(|count| *count == 0);
+    let closed = in_time("the end of the connection", closed).await;
+    closed.expect("the server runs");
+    assert_eq!(in_time("the end", limits.next()).await, None);
 }
 
 #[tokio::test]
@@ -1122,16 +1283,13 @@ async fn a_service_admin_is_not_asked_for_limits() {
     let connected = async {
         reached(&tunnel, "connected", is_connected).await;
         // Its channel is opened after one for the limits would be.
-        let mut local = connect(&tunnel).await;
-        let request = b"GET /other HTTP/1.1\r\n\r\n";
-        local.write_all(request).await.expect("sent");
-        local.read_u8().await.expect("an answer");
+        request_other(&tunnel).await;
     };
     tokio::select! {
         answered = limits.next() => panic!("{answered:?}"),
         () = connected => {}
     }
-    assert_eq!(server.seen.lock().requests, ["GET /other HTTP/1.1"]);
+    assert_eq!(server.seen.lock().requests, [OTHER]);
     tunnel.stop().await;
     assert_eq!(in_time("the end", limits.next()).await, None);
 }

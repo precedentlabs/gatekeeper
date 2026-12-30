@@ -46,7 +46,7 @@ None. The pinned seams below take its place.
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
 | `login.rs` | `<realm>/<name>`: `SERVICE`, `parse`, `format` |
 | `join.rs` | Bodies and answers of `POST /join/preview` and `POST /join` |
-| `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` |
+| `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` and of its stream |
 | `sse.rs` | `Framer`: splits a server-sent event stream into events and forwards it with them edited |
 | `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log; `NAME_CHARS`: the longest name of an organization |
 | `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
@@ -72,11 +72,11 @@ None. The pinned seams below take its place.
 | `profile.rs` | `client.toml` read/write |
 | `keys.rs` | Generate, encrypt, load |
 | `session.rs` | One authenticated russh connection |
-| `http.rs` | One HTTP request on an own channel of a `Session` and its decoded answer |
+| `http.rs` | HTTP requests, each on an own channel of a `Session`: `exchange`, one decoded answer; `Events`, an answer that is a stream of server-sent events |
 | `tunnel.rs` | Listener, reconnect loop, status |
 | `backoff.rs` | Delay sequence |
 | `join.rs` | Preview of an invite and join exchange, `default_name` |
-| `limits.rs` | `LimitsWatch`: asks for the monthly limits after each connect and every 5 minutes |
+| `limits.rs` | `LimitsWatch`: keeps the stream of the monthly limits open while the tunnel is connected, with the pauses of `backoff.rs` after each list and failure; reads on in a pause and keeps the newest list |
 
 **`crates/gatekeeper/src/`** (lib plus a thin `main.rs`; `tests/` needs the lib target)
 
@@ -91,7 +91,7 @@ None. The pinned seams below take its place.
 | `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |
 | `own_task.rs` | `in_own_task`: work of a request that goes on when its client hangs up |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
-| `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
+| `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span`, the signal `limits_changed` (R9 in section 9) |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and what monthly limits show (warning level, names, mirrors), of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
 | `ledger.rs` | `Ledger`: what tenants use of global models until it is written, its writer, and whether it can be written |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
@@ -209,6 +209,7 @@ impl Db {
 pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Arc<Cipher>,
     pub host_fingerprint: Fingerprint,        // goes into every invite
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
+    pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
     pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
@@ -992,7 +993,7 @@ CREATE TABLE ledger (tenant_id INTEGER NOT NULL, day TEXT NOT NULL, provider_id 
 | Connection | Routes under `/gatekeeper/api` |
 |---|---|
 | Service admin | `/me`, `/me/keys`; `/service/{users,providers,endpoints,models,prices,audit,settings}…` (today's modules); `/service/tenants`, `/service/tenants/{slug}/assignments`, `/service/invoices`, `/service/usage`; `/service/tenants/{slug}/admin/*` |
-| Tenant | Today's, plus `GET /me/budgets`, `GET /admin/assigned-providers`, `/admin/seat-invites`. `/service/*` answers 403 `service_admin_required` and is audited as `admin.denied` |
+| Tenant | Today's, plus `GET /me/budgets`, `GET /me/budgets/events`, `GET /admin/assigned-providers`, `/admin/seat-invites`. `/service/*` answers 403 `service_admin_required` and is audited as `admin.denied` |
 
 ```ts
 type Me = { role: 'user' | 'admin' | 'service'; user_id: number; username: string; display_name: string; key_id: number;
@@ -1012,7 +1013,8 @@ type AssignmentInput = { models: 'all' | number[]; rpm: Limit; concurrency: Limi
                          class: Qos; warn_percent: number }
 type Assignment = AssignmentInput & { tenant: string; provider_id: number; provider: string; monthly: MonthlyLimit[] }
 
-// GET /me/budgets. id is stable: "<block>:<user|group>:<id>:<kind>" or "assignment:<provider_id>:<kind>", with the provider's id in the realm that is asked
+// GET /me/budgets: MonthlyLimit[]. GET /me/budgets/events: text/event-stream, the `data` of each event is a whole MonthlyLimit[]; no names, ids or comments
+// id is stable: "<block>:<user|group>:<id>:<kind>" or "assignment:<provider_id>:<kind>", with the provider's id in the realm that is asked
 // limit and used: micro-USD for `budget`, else tokens; the server decides `state` on nano-USD
 type MonthlyLimit = { id: string; source: 'policy' | 'assignment'; name: string; kind: 'budget' | 'tokens_in' | 'tokens_out'; shared: boolean;
                       limit: number; used: number; month: string; resets_at: number; warn_percent: number; state: 'ok' | 'warning' | 'used_up' }
@@ -1166,6 +1168,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
-| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs. An event that says nothing new would tell a user that someone else crossed a limit |
+| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs. Measured with 1,000 streams, 50 models and 3 limits per user (release build, 12 cores): all have looked after 40 ms, and the request that crosses the level loses at most 0.4 ms. An event that says nothing new would tell a user that someone else crossed a limit |
 
 **Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed). Limit events (R9): a=no b=yes c=yes (3 crates) d=no → refactor first (the two stored facts of a limit's row go into `Snapshot`, the event stream parser into `gk-proto`; the user agreed), then the feature; no decomposition, two units in sequence.

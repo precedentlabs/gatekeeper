@@ -55,7 +55,7 @@ pub enum Change {
     Status(Status),
     /// A connection was added, edited or deleted.
     Profiles,
-    /// The monthly limits of a connection, as the server has just answered.
+    /// The monthly limits of a connection, as the server has just sent them.
     Limits {
         id: String,
         limits: Vec<MonthlyLimit>,

@@ -265,10 +265,14 @@ impl Meter {
         let charged = permit.map_or_else(Charged::default, |permit| {
             let spent = usage.spent(cost_nusd);
             let warn_percent = self.state.live.load().warn_percent;
+            let crossed = permit.charge(spent, warn_percent);
+            if !crossed.is_empty() {
+                self.state.limits_changed.send_replace(());
+            }
             Charged {
                 spent,
                 of: permit.charges(),
-                crossed: permit.charge(spent, warn_percent),
+                crossed,
             }
         });
         Completion {

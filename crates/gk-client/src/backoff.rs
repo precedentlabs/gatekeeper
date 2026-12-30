@@ -1,15 +1,15 @@
-//! How long to wait before each reconnect.
+//! How long to wait before each new attempt, or between two lists of limits.
 
 use std::ops::RangeInclusive;
 
-/// Counts the attempts since the last lasting session.
+/// Counts the pauses since it was created.
 #[derive(Default)]
 pub(super) struct Backoff {
     attempt: u32,
 }
 
 impl Backoff {
-    /// The number of the next attempt, from 1, and the milliseconds to wait before it.
+    /// The number of the next pause, from 1, and its length in milliseconds.
     pub(super) fn advance(&mut self) -> (u32, u64) {
         self.attempt = self.attempt.saturating_add(1);
         (self.attempt, rand::random_range(delay_ms(self.attempt)))

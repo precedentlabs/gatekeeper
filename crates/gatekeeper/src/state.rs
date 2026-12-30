@@ -12,7 +12,7 @@ use gk_policy::{Counters, Engine, PolicySet};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::Transaction;
 use russh::keys::ssh_key::Fingerprint;
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, watch};
 use tracing::Span;
 
 use crate::{
@@ -149,6 +149,10 @@ pub struct AppState {
     pub proxy: ProxyState,
     /// Load it once per request: two loads may see different states.
     pub live: ArcSwap<Snapshot>,
+    /// A charge that brought a monthly limit to its warning level or used it up sends it, and so does
+    /// every [`Self::reload`]: always after that is in force. Each open stream of
+    /// `/me/budgets/events` waits for it, then works out its user's limits.
+    pub limits_changed: watch::Sender<()>,
     /// Keeps an older read of the database from replacing a newer one.
     reload: AsyncLock,
     /// Set only for the service, once they are served.
@@ -189,6 +193,7 @@ impl AppState {
                 block_names: HashMap::default(),
                 mirrored: Vec::new(),
             }),
+            limits_changed: watch::Sender::default(),
             reload: AsyncLock::default(),
             tenants: OnceLock::new(),
             shared,
@@ -295,6 +300,7 @@ impl AppState {
             self.shared.public_address.store(Arc::new(address));
             self.shared.globals.store(Arc::new(globals));
         }
+        self.limits_changed.send_replace(());
         Ok(())
     }
 

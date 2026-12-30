@@ -9,7 +9,7 @@ use gk_policy::BlockSettings;
 use harness::{
     Server, audit, detail,
     gateway::{Gateway, chat, ok, text},
-    management::{call, delete, fixture, get, post, put, refused},
+    management::{call, delete, fixture, get, next_limits, post, put, refused},
     new_key, pass, until,
     upstream::Upstream,
     within, write,
@@ -263,12 +263,14 @@ async fn a_suspended_or_ended_tenant_has_no_connections_until_it_is_resumed() {
         (false, ended, "tenant_ended"),
     ] {
         let bob = server.client("b/bob", Arc::clone(&key));
-        bob.connected().await;
+        let mut limits = bob.tunnel.limits();
+        assert_eq!(next_limits(&mut limits).await, json!([]));
         let answer = set(suspended, ends_at).await;
         assert_eq!(answer["status"], reason.trim_start_matches("tenant_"));
         all_closed(&b).await;
         // The client tries again and hears that it may not.
         bob.failed().await;
+        assert_eq!(next_limits(&mut limits).await, Value::Null);
         assert_eq!(last_reason(&b, Kind::ConnectionClosed).await, reason);
         assert_eq!(last_reason(&b, Kind::LoginRefused).await, reason);
         set(false, end).await;

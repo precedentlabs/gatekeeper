@@ -1,13 +1,17 @@
 //! Monthly limits of policies through real tunnels: charged by requests, stored, shown and audited.
 
-use budgets::{gateway_with_model, monthly, policy, raise_budget, refused_message, spend_once};
+use std::time::Duration;
+
+use budgets::{
+    gateway_with_model, monthly, policy, raise_budget, refused_message, seen_at_signal, spend_once,
+};
 use gatekeeper::{audit::Kind, prices::Prices};
 use gk_policy::{Counting, Spent, Target};
 use harness::{
     detail,
     gateway::{MESSAGE, STREAM, chat, settings, status, text},
-    management::{call, get, put},
-    refusal,
+    management::{call, get, next_limits, put},
+    pass, refusal,
     upstream::{Reply, gate},
 };
 use http::Method;
@@ -19,11 +23,17 @@ pub mod harness;
 /// What the tests share.
 #[cfg(test)]
 pub mod budgets {
-    use std::num::NonZeroU64;
+    use std::{
+        num::NonZeroU64,
+        pin::pin,
+        sync::Arc,
+        task::{Context, Wake},
+    };
 
-    use gatekeeper::{audit::Actor, store::policies};
+    use gatekeeper::{audit::Actor, state::AppState, store::policies};
     use gk_policy::{Limit, Policy};
     use jiff::Timestamp;
+    use parking_lot::Mutex;
     use serde_json::Value;
     use uuid::Uuid;
 
@@ -72,6 +82,43 @@ pub mod budgets {
             .write(move |t| policies::update(t, Timestamp::now(), Actor::default(), raised))
             .await;
         gateway.reload().await;
+    }
+
+    /// Looks at the first limit of a user in the moment in which it is woken.
+    struct Looker {
+        state: Arc<AppState>,
+        user: i64,
+        seen: Mutex<Option<(u64, u64)>>,
+    }
+
+    impl Wake for Looker {
+        fn wake(self: Arc<Self>) {
+            let (live, counters) = (self.state.live.load(), &self.state.counters);
+            let access = live.policy.describe(counters, self.user, Timestamp::now());
+            let limit = &access[0].paths[0].monthly[0];
+            *self.seen.lock() = Some((limit.limit, limit.used));
+        }
+    }
+
+    /// The user's limit and its use as they were when `change` told the streams to look; `None` if it
+    /// did not.
+    pub async fn seen_at_signal(
+        gateway: &Gateway,
+        user: &str,
+        change: impl Future<Output = ()>,
+    ) -> Option<(u64, u64)> {
+        let looker = Arc::new(Looker {
+            state: Arc::clone(&gateway.state),
+            user: gateway.server.user(user).await,
+            seen: Mutex::default(),
+        });
+        let mut signal = gateway.state.limits_changed.subscribe();
+        let mut signal = pin!(signal.changed());
+        let waker = Arc::clone(&looker).into();
+        let is_sent = signal.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(is_sent.is_pending());
+        change.await;
+        looker.seen.lock().take()
     }
 
     /// The message of a request that a monthly limit refuses, which reaches no endpoint.
@@ -209,9 +256,55 @@ async fn a_shared_group_limit_shows_the_groups_use_to_each_member() {
     for name in ["alice", "bob"] {
         let member = gateway.server.connect(name, false).await;
         assert_eq!(get(&member, "me/budgets").await, rows, "{name}");
-        let followed = member.tunnel.limits().next().await;
-        assert_eq!(json!(followed), rows, "{name}, as the desktop app asks");
+        let followed = next_limits(&mut member.tunnel.limits()).await;
+        assert_eq!(followed, rows, "{name}, as the desktop app is told");
     }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_member_is_told_when_another_one_brings_their_shared_limit_to_its_level_or_end() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let group_id = gateway.group("team", ["alice", "bob"]).await;
+    let shared = settings(|s| {
+        s.counting = Counting::Shared;
+        s.budget = Some(monthly(40));
+    });
+    let group = (Target::Group { group_id }, shared);
+    let id = gateway.policy(vec![group, gateway.pool()], &[(0, 1)]).await;
+    let alice = gateway.server.connect("alice", false).await;
+    let bob = gateway.server.connect("bob", false).await;
+    gateway.set_spent("alice", Spent::default()).await;
+    let admin = gateway.server.connect("alice", true).await;
+    put(&admin, "admin/settings", &json!({"warn_percent": 50})).await;
+    let mut limits = bob.tunnel.limits();
+    let mut told = async || {
+        let limits = next_limits(&mut limits).await;
+        ["limit", "used", "state"].map(|field| limits[0][field].clone())
+    };
+
+    assert_eq!(told().await, [json!(40), json!(0), json!("ok")]);
+    for (count, state) in [
+        (1, None),
+        (2, Some("warning")),
+        (3, None),
+        (4, Some("used_up")),
+    ] {
+        let spend = spend_once(&gateway, &upstream, &alice, count);
+        let seen = seen_at_signal(&gateway, "bob", spend).await;
+        let used = 11 * u64::try_from(count).expect("small");
+        assert_eq!(seen, state.map(|_| (40_000, used * 1000)), "{count}");
+        if state.is_some() {
+            assert_eq!(told().await, [json!(40), json!(used), json!(state)]);
+        }
+    }
+    let raise = raise_budget(&gateway, id, 100);
+    let seen = seen_at_signal(&gateway, "bob", raise).await;
+    assert_eq!(seen, Some((100_000, 44_000)));
+    // The client's third pause on this stream, of up to 4 s.
+    pass(Duration::from_secs(4)).await;
+    assert_eq!(told().await, [json!(100), json!(44), json!("ok")]);
+    // With the stream still open.
     gateway.stop().await;
 }
 

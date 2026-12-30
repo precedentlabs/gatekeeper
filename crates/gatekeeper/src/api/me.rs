@@ -6,12 +6,13 @@ use axum::{
     Extension, Json, Router,
     extract::{Request, State},
     middleware::{self, Next},
-    response::{IntoResponse as _, Response},
+    response::{IntoResponse as _, Response, Sse, sse::Event},
     routing::get,
 };
 use foldhash::HashSet;
+use futures_util::{Stream, stream};
 use gk_policy::{Counted, LimitUse, PathAccess, Qos};
-use gk_proto::limits::MonthlyLimit;
+use gk_proto::limits::{LimitState, MonthlyLimit};
 use http::Method;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -90,6 +91,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
     account_routes()
         .route("/me/models", get(models))
         .route("/me/budgets", get(budgets))
+        .route("/me/budgets/events", get(budget_events))
         .route("/me/usage", get(my_usage))
         .merge(tokens::own_routes())
         .route_layer(middleware::from_fn_with_state(changes, limit_changes))
@@ -206,6 +208,40 @@ async fn budgets(
     Json(own_limits(&state, &identity, Timestamp::now()))
 }
 
+/// Sends what [`budgets`] answers: at once, and again when the [`states`] of the limits are others
+/// than those sent last. An event for less would tell the user that someone else has reached a limit.
+async fn budget_events(
+    State(state): State<Arc<AppState>>,
+    Extension(identity): Extension<Identity>,
+) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
+    let mut changed = state.limits_changed.subscribe();
+    changed.mark_changed();
+    let start = (state, identity, changed, None::<Vec<MonthlyLimit>>);
+    Sse::new(stream::unfold(
+        start,
+        async |(state, identity, mut changed, sent)| loop {
+            // The signal counts as seen from here on, so one that comes during the work is not lost.
+            changed.changed().await.ok()?;
+            let limits = own_limits(&state, &identity, Timestamp::now());
+            if sent
+                .as_ref()
+                .is_none_or(|sent| states(sent) != states(&limits))
+            {
+                let event = Event::default().json_data(&limits);
+                break Some((event, (state, identity, changed, Some(limits))));
+            }
+        },
+    ))
+}
+
+/// What a user is told about: which limits there are, their state and when their month ends.
+fn states(limits: &[MonthlyLimit]) -> HashSet<(&str, LimitState, i64)> {
+    let states = limits
+        .iter()
+        .map(|limit| (&*limit.id, limit.state, limit.resets_at));
+    states.collect()
+}
+
 /// The monthly limits of all paths of the user, one for each counter, and with an admin key those of
 /// everything that is assigned to the tenant.
 fn own_limits(state: &AppState, identity: &Identity, now: Timestamp) -> Vec<MonthlyLimit> {
@@ -233,6 +269,8 @@ fn own_limits(state: &AppState, identity: &Identity, now: Timestamp) -> Vec<Mont
 
 #[cfg(test)]
 mod tests {
+    use axum::body::BodyDataStream;
+    use futures_util::{FutureExt as _, StreamExt as _};
     use gk_policy::{Limit, Monthly, Scope, Target};
     use serde_json::{Value, json};
     use uuid::Uuid;
@@ -243,12 +281,111 @@ mod tests {
         server::testing::state,
         store::{
             groups::{self, GroupUpdate},
+            policies,
             testing::{
                 ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, policy,
                 write,
             },
         },
     };
+
+    /// The states in the event that was sent since the last call.
+    fn sent(events: &mut BodyDataStream) -> Option<Vec<String>> {
+        let event = events.next().now_or_never()?;
+        let event = event.expect("goes on").expect("an event");
+        let json = event.strip_prefix(b"data: ").expect("data");
+        let limits: Vec<Value> = serde_json::from_slice(json).expect("one line of JSON");
+        let states = limits
+            .iter()
+            .map(|limit| limit["state"].as_str().expect("text").to_owned());
+        Some(states.collect())
+    }
+
+    #[tokio::test]
+    async fn an_event_is_sent_at_once_and_when_a_limit_is_in_another_state_or_month() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let user_id = add_user(db, "bob").await;
+        let provider_id = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, provider_id, "gpu").await;
+        add_model(db, provider_id, "m", &[gpu]).await;
+        let (mut ids, mut blocks) = (Vec::new(), Vec::new());
+        for (sort, name) in (0..).zip(["first", "second"]) {
+            let targets = [Target::User { user_id }, Target::Provider { provider_id }];
+            let mut policy = policy(name, &targets, &[(0, 1)]);
+            policy.sort = sort;
+            let budget = 100.try_into().expect("above 0");
+            policy.blocks[0].settings.budget = Some(Limit::Max(budget));
+            policy.blocks[1].settings.all_models = true;
+            blocks.push(policy.blocks[0].id);
+            ids.push(add_policy(db, policy).await.expect("valid").id);
+        }
+        state.reload().await.expect("reloads");
+        let of = Counted::Block {
+            block: blocks[0],
+            scope: Scope::User(user_id),
+        };
+        let spend = |month: &str, percent: u64| {
+            let spent = Monthly {
+                budget: percent * 1000,
+                ..Monthly::default()
+            };
+            state
+                .counters
+                .restore(of, month.parse().expect("a month"), spent);
+            state.limits_changed.send_replace(());
+        };
+        spend("9000-01", 0);
+        let identity = identity(user_id, 0);
+        let events = budget_events(State(Arc::clone(&state)), Extension(identity.clone())).await;
+        let mut events = events.into_response().into_body().into_data_stream();
+
+        assert_eq!(sent(&mut events), Some(vec!["ok".to_owned(); 2]), "at once");
+        assert_eq!(sent(&mut events), None, "without a signal");
+        for (case, month, used, expected) in [
+            ("only used further", "9000-01", [50, 50], None),
+            ("at the level", "9000-01", [80, 80], Some("warning")),
+            ("used further at the level", "9000-01", [90, 90], None),
+            (
+                "raised, then used up",
+                "9000-01",
+                [10, 100],
+                Some("used_up"),
+            ),
+            ("there and back", "9000-01", [10, 100], None),
+            (
+                "used up in the next month",
+                "9000-02",
+                [100, 100],
+                Some("used_up"),
+            ),
+        ] {
+            // Two signals before the stream is read.
+            spend(month, used[0]);
+            spend(month, used[1]);
+            let expected = expected.map(|state| vec![state.to_owned(), "ok".to_owned()]);
+            assert_eq!(sent(&mut events), expected, "{case}");
+            assert_eq!(sent(&mut events), None, "{case}, again");
+        }
+        write(db, |t| {
+            Ok(t.execute("UPDATE policy SET sort = 1 - sort", [])?)
+        })
+        .await
+        .expect("another order");
+        state.reload().await.expect("reloads");
+        let limits = own_limits(&state, &identity, Timestamp::now());
+        assert_eq!(limits[1].state, LimitState::UsedUp, "the order is another");
+        assert_eq!(sent(&mut events), None, "the same limits in another order");
+
+        let second = ids[1];
+        write(db, move |t| policies::delete(t, NOW, ADMIN, second))
+            .await
+            .expect("deleted");
+        state.reload().await.expect("reloads");
+        let expected = Some(vec!["used_up".to_owned()]);
+        assert_eq!(sent(&mut events), expected, "a limit was removed");
+    }
 
     #[tokio::test]
     async fn the_limits_have_the_shape_that_the_apps_expect() {

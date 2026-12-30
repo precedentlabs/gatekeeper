@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gatekeeper::{catalog::Api, config::Config, ssh::Timing, state::AppState};
-use gk_policy::{Counted, Spent, Target};
+use gk_policy::{BlockSettings, Counted, Spent, Target};
 use serde_json::{Value, json};
 
 use super::{
@@ -114,6 +114,11 @@ pub fn provider_named(name: &str) -> Value {
 /// Lets the user ask for every model of the provider, 100 times a minute.
 pub async fn grant(admin: &Client, user_id: i64, provider_id: &Value) {
     let user = gateway::settings(|s| s.rpm = Some(gateway::max(100)));
+    grant_with(admin, user_id, user, provider_id).await;
+}
+
+/// Stores a policy: the user, with these settings, may ask for every model of the provider.
+pub async fn grant_with(admin: &Client, user_id: i64, user: BlockSettings, provider_id: &Value) {
     let provider_id = provider_id.as_i64().expect("an id");
     let provider = gateway::settings(|s| s.all_models = true);
     let blocks = vec![

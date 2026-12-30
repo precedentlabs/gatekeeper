@@ -1,4 +1,5 @@
-//! Monthly limits of money and tokens: the rows that `GET /me/budgets` answers.
+//! Monthly limits of money and tokens: the rows that `GET /me/budgets` answers and
+//! `GET /me/budgets/events` sends.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +41,7 @@ pub enum LimitKind {
     TokensOut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitState {
     Ok,

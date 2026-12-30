@@ -18,9 +18,9 @@ const FILE_NAME: &str = "notified.json";
 const HALF_MONTH_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 /// Services that show notifications on Linux may read markup in them.
 const READS_MARKUP: bool = cfg!(target_os = "linux");
-/// The most limits of one answer that get a notification each; more are told in one.
+/// The most limits of one list that get a notification each; more are told in one.
 const SHOWN_SINGLY: usize = 3;
-/// A server answers what it likes, so what it can have recorded is bounded: the notices of one
+/// A server sends what it likes, so what it can have recorded is bounded: the notices of one
 /// tenant on one server, and the characters of a limit's `id`.
 const MAX_NOTICES: usize = 1000;
 const MAX_ID_CHARS: usize = 200;

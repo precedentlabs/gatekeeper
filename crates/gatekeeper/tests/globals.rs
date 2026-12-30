@@ -1,6 +1,8 @@
 //! Global providers through real tunnels: a service admin assigns them, the admins of the tenants
 //! see what is theirs of them, and requests to their models are served and counted.
 
+use std::time::Duration;
+
 use gatekeeper::{
     audit::{Actor, Kind},
     store::{assignments, tenants::TenantUpdate},
@@ -13,15 +15,15 @@ use harness::{
         Setup, ZONE, assigned, assignments, grant, own_model, provider_named, terms, unpriced,
     },
     holding,
-    management::{call, delete, fixture, get, post, put, refused},
-    refusal, until,
+    management::{call, delete, fixture, get, next_limits, post, put, refused},
+    pass, refusal, until,
     upstream::{Reply, Upstream, gate},
     within, write,
 };
 use http::Method;
 use jiff::{Timestamp, ToSpan as _, civil::Date};
 use serde_json::{Value, json};
-use setup::{full_access, policy, shown, summary, without_ids};
+use setup::{full_access, limit_budget, policy, shown, summary, without_ids};
 use tokio::time::Instant;
 
 #[cfg(test)]
@@ -31,12 +33,12 @@ pub mod harness;
 pub mod setup {
     use std::time::Duration;
 
-    use gk_policy::{BlockSettings, Target};
+    use gk_policy::{BlockSettings, Limit, Target};
     use serde_json::{Value, json};
 
     use super::harness::{
         Client, gateway,
-        globals::assigned,
+        globals::{assigned, grant_with},
         management::{get, post, put},
     };
 
@@ -83,6 +85,14 @@ pub mod setup {
         });
         let policy = gateway::policy(blocks.into(), &[(0, 1), (1, 2)]);
         post(admin, "admin/policies", &json!(policy)).await
+    }
+
+    /// Stores a policy: the user may spend 1 USD a month on the first assigned provider.
+    pub async fn limit_budget(admin: &Client, user_id: i64) {
+        let provider_id = assigned(admin).await[0]["id"].take();
+        let budget = Limit::Max(1_000_000.try_into().expect("above 0"));
+        let user = gateway::settings(|s| s.budget = Some(budget));
+        grant_with(admin, user_id, user, &provider_id).await;
     }
 
     /// The only policy, after it was saved again as it is.
@@ -983,6 +993,9 @@ async fn an_assignments_limit_is_shown_to_both_admins_and_audited_when_it_is_rea
     setup.assign("a", limits).await;
     let bob = setup.bob("a", alice).await;
     setup.start_endless_month();
+    let (mut of_alice, mut of_bob) = (alice.tunnel.limits(), bob.tunnel.limits());
+    assert_eq!(next_limits(&mut of_alice).await[0]["state"], "ok");
+    assert_eq!(next_limits(&mut of_bob).await, json!([]));
 
     for (count, kind, used, state) in [
         (1, Kind::LimitWarning, 11, "warning"),
@@ -1001,6 +1014,7 @@ async fn an_assignments_limit_is_shown_to_both_admins_and_audited_when_it_is_rea
 
         let budgets = get(alice, "me/budgets").await;
         assert_eq!(budgets, assigned(alice).await[0]["monthly"], "{state}");
+        assert_eq!(next_limits(&mut of_alice).await, budgets, "{state}");
         let of_service = &get(anna, &assignments("a")).await[0]["monthly"];
         for (limits, id) in [
             (&budgets, "assignment:2:budget"),
@@ -1010,7 +1024,52 @@ async fn an_assignments_limit_is_shown_to_both_admins_and_audited_when_it_is_rea
             assert_eq!(shown, [&json!(id), &json!(used), &json!(state)]);
         }
     }
+    setup.assign("a", json!({"budget": 100})).await;
+    // The client's third pause on this stream, of up to 4 s.
+    pass(Duration::from_secs(4)).await;
+    let raised = next_limits(&mut of_alice).await;
+    assert_eq!(
+        (&raised[0]["limit"], &raised[0]["state"]),
+        (&json!(100), &json!("ok"))
+    );
+
     assert_eq!(get(&bob, "me/budgets").await, json!([]));
+    // The first event since the empty list: bob was told nothing of the organization's limit.
+    let user_id = gateway.server.user("a/bob").await;
+    limit_budget(alice, user_id).await;
+    assert_eq!(next_limits(&mut of_bob).await[0]["source"], "policy");
+    setup.gateway.stop().await;
+}
+
+#[tokio::test]
+async fn an_admin_sees_the_own_limits_first_and_then_those_of_each_provider_oldest_first() {
+    let setup = Setup::start().await;
+    let Setup {
+        gateway,
+        anna,
+        alice,
+        ..
+    } = &setup;
+    let azure = provider_named("azure");
+    let azure = &post(anna, "service/providers", &azure).await["id"];
+    let mut limited = terms(&json!("all"));
+    limited["budget"] = 10.into();
+    put(anna, &format!("{}/{azure}", assignments("a")), &limited).await;
+    setup
+        .assign("a", json!({"budget": 20, "tokens_out": 30}))
+        .await;
+    limit_budget(alice, gateway.server.user("a/alice").await).await;
+
+    let limits = get(alice, "me/budgets").await;
+    let limits = limits.as_array().expect("limits").iter();
+    let shown = limits.map(|limit| ["source", "name", "kind"].map(|field| &limit[field]));
+    let expected = [
+        ["policy", "alice", "budget"],
+        ["assignment", "openai", "budget"],
+        ["assignment", "openai", "tokens_out"],
+        ["assignment", "azure", "budget"],
+    ];
+    assert_eq!(shown.collect::<Vec<_>>(), expected);
     setup.gateway.stop().await;
 }
 

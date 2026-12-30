@@ -31,8 +31,8 @@ use crate::{
 /// How long a local connection waits for the tunnel before it gets [`UNAVAILABLE`].
 const TUNNEL_WAIT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-/// One less than the server allows channels: that one is for the client's own request. More wait
-/// in the listen backlog, so that they do not use up the file descriptors that a reconnect needs.
+/// One less than the server allows channels: that one is for the stream of monthly limits. More
+/// wait in the listen backlog, so that they do not use up the file descriptors that a reconnect needs.
 const MAX_CONNECTIONS: usize = 255;
 /// How long to read the rest of a request that has its reply; closing earlier could discard it.
 const LINGER: Duration = Duration::from_secs(5);
@@ -341,7 +341,7 @@ async fn serve(mut local: TcpStream, peer: SocketAddr, mut current: watch::Recei
 }
 
 /// Waits for a usable session. `None` when the tunnel has failed.
-pub(super) async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
+async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
     current
         .wait_for(|current| {
             current
