@@ -4,19 +4,18 @@
 use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, routing::get};
-use gk_policy::{Counted, LimitUse, MonthlyUse};
+use gk_policy::LimitUse;
 use gk_proto::limits::MonthlyLimit;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{me::monthly_limit, providers::health};
+use super::{
+    limits::{monthly_limits, used},
+    providers::health,
+};
 use crate::{
-    catalog::ApiSet,
-    error::ApiError,
-    realm::Realm,
-    snapshot::Globals,
-    state::AppState,
-    store::{assignments::Assignment, mirror},
+    catalog::ApiSet, error::ApiError, realm::Realm, snapshot::Globals, state::AppState,
+    store::mirror,
 };
 
 /// The ids are those of the tenant, as its policies use them.
@@ -54,29 +53,27 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Provider>>,
     let mirrors = state.db.read(mirror::list).await?;
     let globals = state.shared.globals.load();
     let now = Timestamp::now();
-    let shown = mirrors.into_iter().map(|mirror| {
-        let assignment = globals.assignment(tenant, mirror.service_id);
-        Provider::new(mirror, assignment, &globals, &state, now)
-    });
+    let shown = mirrors.into_iter();
+    let shown = shown.map(|mirror| Provider::new(mirror, tenant, &globals, &state, now));
     Ok(Json(shown.collect()))
 }
 
 impl Provider {
     fn new(
         mirror: mirror::Provider,
-        assignment: Option<&Assignment>,
+        tenant: i64,
         globals: &Globals,
         state: &AppState,
         now: Timestamp,
     ) -> Self {
-        let is_assigned =
-            |id| assignment.is_some_and(|assigned| assigned.terms.models.contains(id));
+        let assignment = globals.assignment(tenant, mirror.service_id);
         let mut is_healthy = false;
         let mut models = Vec::with_capacity(mirror.models.len());
         for stored in mirror.models {
-            let id = stored.service_id;
-            let global = globals.models.get(&id).filter(|_| is_assigned(id));
-            is_healthy |= global.is_some_and(|global| state.shared.balancer.is_healthy(global));
+            let global = globals.models.get(&stored.service_id);
+            let global = global.filter(|model| assignment.is_some_and(|a| a.covers(model)));
+            let balancer = &state.shared.balancer;
+            is_healthy |= global.is_some_and(|global| balancer.is_healthy(global, tenant));
             models.push(Model {
                 stored,
                 apis: global.map(|global| global.apis()).unwrap_or_default(),
@@ -85,13 +82,7 @@ impl Provider {
         }
         let (rpm, concurrency, monthly) = assignment
             .map(|assignment| {
-                let mut used = assignment.limits.describe(&state.counters, now);
-                for limit in &mut used.monthly {
-                    // The service's id would tell how many providers it has.
-                    limit.of = Counted::Assigned {
-                        provider: mirror.id,
-                    };
-                }
+                let used = used(assignment, mirror.id, state, now);
                 let monthly = monthly_limits(assignment, &used.monthly);
                 (used.rpm, used.concurrency, monthly)
             })
@@ -107,12 +98,4 @@ impl Provider {
             models,
         }
     }
-}
-
-/// The monthly limits of an assignment, of which the tenant has used `used`.
-pub(super) fn monthly_limits(assignment: &Assignment, used: &[MonthlyUse]) -> Vec<MonthlyLimit> {
-    let warn_percent = assignment.terms.warn_percent;
-    used.iter()
-        .map(|limit| monthly_limit(limit, assignment.provider.clone(), warn_percent))
-        .collect()
 }

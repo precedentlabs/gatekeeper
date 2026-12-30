@@ -38,7 +38,8 @@ const USAGE_LINES: &str = "SELECT id, json_object(
     'tok_cache_read', tok_cache_read, 'tok_cache_write', tok_cache_write, 'tok_out', tok_out,
     'cost_nusd', cost_nusd, 'estimated', json(iif(estimated, 'true', 'false')),
     'conn_id', conn_id, 'ip', ip, 'user_agent', user_agent, 'bytes_in', bytes_in,
-    'bytes_out', bytes_out) FROM usage WHERE id > ?1 ORDER BY id";
+    'bytes_out', bytes_out, 'global', json(iif(global, 'true', 'false')))
+    FROM usage WHERE id > ?1 ORDER BY id";
 
 /// An audit entry with its hash.
 #[derive(Debug, Serialize)]

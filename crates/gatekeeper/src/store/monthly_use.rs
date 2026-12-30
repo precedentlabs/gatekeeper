@@ -7,11 +7,11 @@ use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, json};
 use uuid::Uuid;
 
-use super::{column, policies, usage::saturated};
-use crate::{
-    audit::{self, Event, Kind, Severity},
-    ssh::Identity,
+use super::{
+    column, policies,
+    usage::{Completion, saturated},
 };
+use crate::audit::{self, Event, Kind, Severity};
 
 const USER: &str = "user";
 const GROUP: &str = "group";
@@ -43,20 +43,17 @@ pub const fn scope_name(scope: Scope) -> (&'static str, i64) {
     }
 }
 
-/// Adds what the request of `identity` has used to the month of each limit of its path, and writes
-/// the audit entries of the limits that this brought to their warning level or used up.
-pub fn record(
-    transaction: &Transaction<'_>,
-    identity: &Identity,
-    charged: &Charged,
-) -> rusqlite::Result<()> {
+/// Adds what the request has used to the month of each limit of its path, and writes the audit
+/// entries of the limits that this brought to their warning level or used up, those of an assignment
+/// too.
+pub fn record(transaction: &Transaction<'_>, completion: &Completion) -> rusqlite::Result<()> {
+    let charged = &completion.charged;
     for (kind, charge) in MonthlyKind::ALL.into_iter().zip(charged.of) {
-        // What an assignment counts is not stored here.
-        let Some((of @ Counted::Block { block, scope }, month)) = charge else {
-            continue;
-        };
         let amount = *charged.spent.get(kind);
-        if amount > 0 {
+        // What an assignment counts is not stored here.
+        if let Some((Counted::Block { block, scope }, month)) = charge
+            && amount > 0
+        {
             let (scope, scope_id) = scope_name(scope);
             let own = |column| i64::from(column == kind) * saturated(amount);
             transaction.prepare_cached(ADD)?.execute(params![
@@ -69,30 +66,39 @@ pub fn record(
                 own(MonthlyKind::TokensOut),
             ])?;
         }
-        let crossed = charged.crossed.iter();
-        for crossed in crossed.filter(|crossed| crossed.of == of && crossed.kind == kind) {
-            let target = policies::block_name(transaction, block)?;
-            let detail = [
-                ("limit", json!(kind)),
-                ("source", "policy".into()),
-                ("shared", matches!(scope, Scope::Group(_)).into()),
-                ("amount", kind.in_api_units(crossed.limit).into()),
-                ("used", kind.in_api_units(crossed.used).into()),
-                ("month", month.to_string().into()),
-            ];
-            let event = Event {
-                kind: if crossed.used_up {
-                    Kind::LimitUsedUp
-                } else {
-                    Kind::LimitWarning
-                },
-                severity: Severity::Warning,
-                actor: identity.into(),
-                target: target.map(Into::into),
-                detail: Map::from_iter(detail.map(|(key, value)| (key.to_owned(), value))),
-            };
-            audit::append(transaction, Timestamp::now(), &event)?;
-        }
+    }
+    for crossed in &charged.crossed {
+        let (target, source, shared) = match crossed.of {
+            Counted::Block { block, scope } => {
+                let name = policies::block_name(transaction, block)?;
+                (name, "policy", matches!(scope, Scope::Group(_)))
+            }
+            Counted::Assigned { .. } => {
+                let name = completion.model.provider.as_ref().to_owned();
+                (Some(name), "assignment", true)
+            }
+        };
+        let kind = crossed.kind;
+        let detail = [
+            ("limit", json!(kind)),
+            ("source", source.into()),
+            ("shared", shared.into()),
+            ("amount", kind.in_api_units(crossed.limit).into()),
+            ("used", kind.in_api_units(crossed.used).into()),
+            ("month", crossed.month.to_string().into()),
+        ];
+        let event = Event {
+            kind: if crossed.used_up {
+                Kind::LimitUsedUp
+            } else {
+                Kind::LimitWarning
+            },
+            severity: Severity::Warning,
+            actor: (&completion.identity).into(),
+            target: target.map(Into::into),
+            detail: Map::from_iter(detail.map(|(key, value)| (key.to_owned(), value))),
+        };
+        audit::append(transaction, Timestamp::now(), &event)?;
     }
     Ok(())
 }

@@ -222,21 +222,7 @@ impl Gateway {
 
     /// The usage records, once there are `count`. They are stored in the order of the requests' ends.
     pub async fn usage(&self, count: usize) -> Vec<Value> {
-        until("a usage record", async || {
-            let tenant = self.state.tenant();
-            let lines = write(&self.state, move |t| {
-                Ok(Stream::Usage
-                    .lines_after(t, tenant.as_deref(), 0)?
-                    .map(|chunk| chunk.lines))
-            });
-            let lines = lines.await.unwrap_or_default();
-            let lines = lines.split(|&byte| byte == b'\n').filter(|l| !l.is_empty());
-            let rows: Vec<Value> = lines
-                .map(|line| serde_json::from_slice(line).expect("JSON"))
-                .collect();
-            (rows.len() >= count).then_some(rows)
-        })
-        .await
+        usage(&self.state, count).await
     }
 
     /// The last of exactly `count` usage records, as [`row`] shows it.
@@ -265,6 +251,25 @@ impl Gateway {
         })
         .await;
     }
+}
+
+/// [`Gateway::usage`] of any tenant.
+pub async fn usage(state: &AppState, count: usize) -> Vec<Value> {
+    until("a usage record", async || {
+        let tenant = state.tenant();
+        let lines = write(state, move |t| {
+            Ok(Stream::Usage
+                .lines_after(t, tenant.as_deref(), 0)?
+                .map(|chunk| chunk.lines))
+        });
+        let lines = lines.await.unwrap_or_default();
+        let lines = lines.split(|&byte| byte == b'\n').filter(|l| !l.is_empty());
+        let rows: Vec<Value> = lines
+            .map(|line| serde_json::from_slice(line).expect("JSON"))
+            .collect();
+        (rows.len() >= count).then_some(rows)
+    })
+    .await
 }
 
 /// `<api> <status> <error> <input>/<cache read>/<cache write>/<output> <nano-USD>`, with `~`
@@ -378,6 +383,11 @@ pub fn ok() -> Reply {
     Reply::default().head(200, &[]).send(OK)
 }
 
+/// The same once the gate opens.
+pub fn ok_after(gate: &Gate) -> Reply {
+    Reply::default().wait(gate).head(200, &[]).send(OK)
+}
+
 pub fn status(status: u16) -> Reply {
     Reply::default().head(status, &[])
 }
@@ -416,7 +426,7 @@ impl Busy {
         gateway.model("m", &[endpoint]).await;
         let alice = gateway.user("alice", BlockSettings::default()).await;
         let gate = gate();
-        upstream.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
+        upstream.script(ok_after(&gate));
         let holder = spawn(chat(&alice, "m", r#","who":"alice""#));
         running(&upstream, 1).await;
         Self {

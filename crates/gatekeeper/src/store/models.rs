@@ -156,6 +156,7 @@ pub fn catalog(conn: &Connection, endpoints: Vec<catalog::Endpoint>) -> rusqlite
             per_user_token: row.get(6)?,
             prices: prices::from_row(row, 7)?,
             routes: routes.collect::<rusqlite::Result<_>>()?,
+            global: None,
         })
     })?
     .collect()

@@ -478,9 +478,9 @@ pub mod realms {
             t.execute(
                 "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
                  provider_name, api, status, duration_ms, queued_ms, tok_in, tok_cache_read, \
-                 tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, bytes_in, bytes_out) \
-                 VALUES (5, 1, 'alice', 1, 1, ?1, ?1, 'chat', 200, 5, 0, 10, 0, 0, 20, 30, 0, 7, \
-                 '192.0.2.1', 1, 1)",
+                 tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, bytes_in, bytes_out, \
+                 global) VALUES (5, 1, 'alice', 1, 1, ?1, ?1, 'chat', 200, 5, 0, 10, 0, 0, 20, 30, \
+                 0, 7, '192.0.2.1', 1, 1, 0)",
                 [mark],
             )?;
             Ok(())

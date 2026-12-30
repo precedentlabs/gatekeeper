@@ -120,6 +120,7 @@ None. The pinned seams below take its place.
 | `proxy/session_key.rs` | Session key |
 | `proxy/balance.rs` | Pins, in-flight, health |
 | `proxy/upstream.rs` | reqwest client, retry/failover |
+| `proxy/upstream_error.rs` | Errors of a global model's upstream without their text |
 | `proxy/sse.rs`, `proxy/usage.rs` | Framing; per-API usage parsing, cost |
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/records.rs` | Bounded queue of usage rows and their writer |
@@ -128,6 +129,7 @@ None. The pinned seams below take its place.
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
 | `api/assigned.rs` | `/admin/assigned-providers` |
+| `api/limits.rs` | Monthly limits of policies and assignments as the API shows them |
 | `api/service/assignments.rs` | `/service/tenants/{slug}/assignments` |
 | `api/service/tenants.rs` | `/service/tenants` |
 | `api/seats.rs` | `/admin/seat-invites` |
@@ -867,7 +869,7 @@ pub enum Scope { User(i64), Group(i64) }
 pub fn admit(&self, c: &Counters, user: i64, model: i64, assigned: Option<&Assigned>, now: Timestamp) -> Result<Permit, Denial>;
 impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;   // no allocation when nothing is crossed
               pub fn charges(&self) -> [Option<(Counted, Month)>; 3]; }               // what tenant.db stores
-pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64 }
+pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64, pub month: Month }
 impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
 Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool }
 // PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, month: Month, resets: ZonedDateTime }>
@@ -885,9 +887,15 @@ pub struct Want<'a> { pub tenant: i64, pub class: Qos, /* rest as today */ }
 queues: HashMap<i64, Queue>   // by provider
 struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize,
     sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's pinned endpoint
+impl Balancer {
+    pub fn report(&self, endpoint: i64, up: bool, now: Instant);   // connect errors: for all
+    pub fn report_answer(&self, endpoint: i64, tenant: Option<i64>, up: bool, now: Instant);   // the tenant if the endpoint is global
+    pub fn is_healthy(&self, model: &Model, tenant: i64) -> bool;   // `load` tells it for every tenant together
+}
 ```
 
 - `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
+- **Health:** an endpoint has one for all and, while a tenant's last answers were 502, 503 or 504, one for that tenant, each with its own pause. It serves a tenant if both allow it. After a pause each tenant has one trial at a time. A good answer ends the first and that tenant's own. A tenant waits for its trial at an endpoint that the others keep full only when no other endpoint is usable, and, if the endpoint is unhealthy for all, only while another tenant has a trial there.
 - **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans once per event, not once per answer, and once more only when a moved pin concerns a request it has passed, so 200 × 256 waiters would mean a long scan under the lock.
 - **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as QoS does today.
 
@@ -897,12 +905,14 @@ struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), 
 pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
 pub struct Model { /* as today */ pub prices: Prices, pub routes: Arc<[Route]>, pub global: Option<Global> }
 pub struct Global { pub provider_id: i64, pub model_id: i64, pub assignment: Arc<Assignment> }   // service ids
+// The catalog may be old: `Globals::in_force` gives each request the assignment, prices and endpoints that are in force.
 impl Model { pub fn pool(&self) -> i64; }                       // provider id at the owner
 pub struct EndpointKey { pub global: bool, pub id: i64 }        // in proxy::responses::Owner
 ```
 
 - **`EndpointKey` is a security fix.** `relay` accepts a stored response when the endpoint *id* matches. Own endpoint 3 and service endpoint 3 would match, and a tenant admin's own endpoint can return any response id, including another tenant's.
-- **`to_client`** must drop `*ratelimit*` headers for global models. They show the shared account's use.
+- **`to_client`** passes only a short list of headers for global models. The others can show the shared account, its use or the upstream's address.
+- **`upstream_error`** takes the text out of errors of global models (401 to 404, 429, 5xx, error events in a stream, and failed responses with status 200) and keeps `type` and `code` if they are plain names.
 
 ## Public addresses
 

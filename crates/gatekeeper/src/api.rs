@@ -10,6 +10,7 @@ mod audit;
 mod commit;
 mod extract;
 mod groups;
+mod limits;
 mod me;
 mod models;
 mod policies;

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, response::Response, routing::get};
+use foldhash::HashMap;
 use gk_policy::{Counters, MonthlyKind, PathAccess, Qos, Via};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::Connection;
@@ -106,10 +107,13 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 async fn review(state: &AppState) -> Result<AccessReview, ApiError> {
     let live = state.live.load_full();
-    let counters = state.counters.clone();
-    let review = state
-        .db
-        .read(move |conn| AccessReview::read(conn, &live, &counters, Timestamp::now()));
+    let globals = state.shared.globals.load_full();
+    let (counters, realm) = (state.counters.clone(), state.realm);
+    let review = state.db.read(move |conn| {
+        let mut published = by_id(&live.catalog);
+        published.retain(|_, model| globals.is_offered(realm, model));
+        AccessReview::read(conn, &live, &published, &counters, Timestamp::now())
+    });
     review.await
 }
 
@@ -129,12 +133,12 @@ impl AccessReview {
     fn read(
         conn: &Connection,
         live: &Snapshot,
+        published: &HashMap<i64, &catalog::Model>,
         counters: &Counters,
         now: Timestamp,
     ) -> Result<Self, ApiError> {
         let groups = groups::list(conn)?;
         let logins = audit::last_logins(conn)?;
-        let published = by_id(&live.catalog);
         let stale_before = (now - STALE_AFTER).as_millisecond();
         let mut reviewed = Vec::new();
         for user in users::list(conn)? {
@@ -145,7 +149,7 @@ impl AccessReview {
             let access = live.policy.describe(counters, user.id, now);
             let models = access
                 .into_iter()
-                // A policy grants published models only.
+                // A model may have been withdrawn since the policies were read.
                 .filter_map(|access| Some((*published.get(&access.model)?, access.paths)))
                 .flat_map(|(model, paths)| {
                     let token_missing = live.user_token(user.id, model).is_err();

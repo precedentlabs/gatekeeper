@@ -1,6 +1,9 @@
 //! One state of the database as the requests see it, which
 //! [`AppState::reload`](crate::state::AppState::reload) reads: the policies, models, user tokens and
 //! warning level, and in the service what tenants may use.
+//!
+//! The catalog of a tenant names its global models too, but a tenant that is busy reloads late:
+//! whether it may still use one, and on which terms, only [`Globals`] tells.
 
 use std::sync::Arc;
 
@@ -12,10 +15,11 @@ use rusqlite::Connection;
 use crate::{
     catalog::{Catalog, Model, UserToken},
     error::ApiError,
+    realm::Realm,
     seal::Cipher,
     store::{
         assignments::{self, Assignment},
-        groups, models, policies, providers, settings, user_tokens,
+        groups, mirror, models, policies, providers, settings, user_tokens,
     },
 };
 
@@ -30,8 +34,19 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn read(conn: &Connection, cipher: &Cipher) -> rusqlite::Result<Self> {
-        let catalog = models::catalog(conn, providers::served(conn, cipher)?)?;
+    pub(crate) fn read(
+        conn: &Connection,
+        cipher: &Cipher,
+        realm: Realm,
+        globals: &Globals,
+    ) -> rusqlite::Result<Self> {
+        let mut catalog = models::catalog(conn, providers::served(conn, cipher)?)?;
+        if let Realm::Tenant(tenant) = realm {
+            for provider in &mirror::list(conn)? {
+                let assigned = globals.assigned_models(tenant, provider);
+                assigned.for_each(|model| catalog.add_global(model));
+            }
+        }
         let groups = groups::list(conn)?.into_iter();
         let policies = PolicySet {
             policies: policies::list(conn)?,
@@ -101,10 +116,53 @@ impl Globals {
     }
 
     /// The assignment of one provider, by the service's id.
-    pub fn assignment(&self, tenant: i64, provider_id: i64) -> Option<&Assignment> {
+    pub fn assignment(&self, tenant: i64, provider_id: i64) -> Option<&Arc<Assignment>> {
         let mut assignments = self.assigned_to(tenant).iter();
-        let assignment = assignments.find(|assignment| assignment.provider_id == provider_id);
-        assignment.map(|assignment| &**assignment)
+        assignments.find(|assignment| assignment.provider_id == provider_id)
+    }
+
+    /// The published model with this id of the service and its assignment, if the tenant may use it.
+    fn find_offer(&self, tenant: i64, model_id: i64) -> Option<(&Arc<Assignment>, &Model)> {
+        let model = self.models.get(&model_id)?;
+        let assignment = self.assignment(tenant, model.provider_id)?;
+        assignment.covers(model).then_some((assignment, model))
+    }
+
+    /// The models of a mirrored provider that the tenant may use, under the ids of their mirrors.
+    fn assigned_models(
+        &self,
+        tenant: i64,
+        provider: &mirror::Provider,
+    ) -> impl Iterator<Item = Model> {
+        provider.models.iter().filter_map(move |mirror| {
+            let (assignment, model) = self.find_offer(tenant, mirror.service_id)?;
+            Some(model.assigned([mirror.id, provider.id], assignment))
+        })
+    }
+
+    /// Whether the realm may use a model of its catalog now; its own ones always.
+    pub fn is_offered(&self, realm: Realm, model: &Model) -> bool {
+        match (realm, &model.global) {
+            (Realm::Tenant(tenant), Some(global)) => {
+                self.find_offer(tenant, global.model_id).is_some()
+            }
+            _ => true,
+        }
+    }
+
+    /// A model of the realm's catalog with the assignment, prices and endpoints that are in force
+    /// now, however old the catalog is. `None` if the realm may not use it any more.
+    pub fn in_force(&self, realm: Realm, model: &Arc<Model>) -> Option<Arc<Model>> {
+        let (Realm::Tenant(tenant), Some(global)) = (realm, &model.global) else {
+            return Some(Arc::clone(model));
+        };
+        let (assignment, of_service) = self.find_offer(tenant, global.model_id)?;
+        // Each state of the service has assignments of its own.
+        Some(if Arc::ptr_eq(assignment, &global.assignment) {
+            Arc::clone(model)
+        } else {
+            Arc::new(of_service.assigned([model.id, model.provider_id], assignment))
+        })
     }
 
     /// Each assignment of the tenant with the published models that it covers.
@@ -114,11 +172,10 @@ impl Globals {
     ) -> impl Iterator<Item = (&Assignment, impl Iterator<Item = &Model>)> {
         self.assigned_to(tenant).iter().map(|assignment| {
             let models = self.models.values().map(|model| &**model);
-            let covered = models.filter(|model| {
-                model.provider_id == assignment.provider_id
-                    && assignment.terms.models.contains(model.id)
-            });
-            (&**assignment, covered)
+            (
+                &**assignment,
+                models.filter(|model| assignment.covers(model)),
+            )
         })
     }
 }

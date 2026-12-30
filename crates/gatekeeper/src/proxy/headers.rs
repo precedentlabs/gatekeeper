@@ -60,8 +60,25 @@ pub fn to_upstream(
 
 /// The headers of the answer to the client, without what names the upstream or the account there.
 /// Cross-origin access is never granted, whatever the upstream says.
-pub fn to_client(upstream: &HeaderMap) -> HeaderMap {
+///
+/// Of a global model's upstream (`is_global`) only a short list passes. Its other headers can show the
+/// account that tenants share, what the others use of it, or where it is, under names that differ
+/// from vendor to vendor.
+pub fn to_client(upstream: &HeaderMap, is_global: bool) -> HeaderMap {
     forwarded(upstream, |name| {
+        if is_global {
+            return !matches!(
+                name,
+                "content-type"
+                    | "content-length"
+                    | "content-encoding"
+                    | "cache-control"
+                    | "retry-after"
+                    | "x-should-retry"
+                    | "request-id"
+                    | "x-request-id"
+            );
+        }
         matches!(
             name,
             "set-cookie"
@@ -197,7 +214,7 @@ mod tests {
         let kept = map(&[("x-kept", "3")]);
         let vllm = endpoint(Kind::Vllm, Credential::None);
         assert_eq!(to_upstream(&headers, &vllm, None), kept);
-        assert_eq!(to_client(&headers), kept);
+        assert_eq!(to_client(&headers, false), kept);
     }
 
     #[test]
@@ -277,6 +294,8 @@ mod tests {
     #[test]
     fn response_headers() {
         let kept = [
+            ("cache-control", "no-cache"),
+            ("x-request-id", "r"),
             ("content-type", "text/event-stream"),
             ("content-length", "5"),
             ("content-encoding", "gzip"),
@@ -299,7 +318,25 @@ mod tests {
             ("upgrade", "h2c"),
             ("proxy-authenticate", "Basic"),
         ];
-        let upstream = map(&[&kept[..], &dropped[..]].concat());
-        assert_eq!(to_client(&upstream), map(&kept));
+        let of_the_account = [
+            ("anthropic-ratelimit-tokens-remaining", "5"),
+            ("ratelimit", "5"),
+            ("x-rate-limit-reset", "5"),
+            ("x-ratelimit-remaining-requests", "5"),
+            ("anthropic-priority-input-tokens-remaining", "9000"),
+            ("anthropic-priority-output-tokens-limit", "10000"),
+            ("anthropic-fast-input-tokens-remaining", "9000"),
+            ("anthropic-workspace-id", "wrkspc_1"),
+            ("x-litellm-model-api-base", "https://10.0.0.7/"),
+            ("x-litellm-key-spend", "12.847"),
+            ("x-litellm-model-id", "deployment-7"),
+            ("llm_provider-openai-organization", "o"),
+            ("llm_provider-anthropic-organization-id", "o"),
+            ("via", "1.1 rack-7"),
+        ];
+        let own = [&kept[..], &of_the_account].concat();
+        let upstream = map(&[&own[..], &dropped].concat());
+        assert_eq!(to_client(&upstream, false), map(&own));
+        assert_eq!(to_client(&upstream, true), map(&kept));
     }
 }

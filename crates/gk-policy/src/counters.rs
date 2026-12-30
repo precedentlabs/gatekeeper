@@ -103,6 +103,7 @@ impl Charge {
                 used_up,
                 limit,
                 used: used.end,
+                month: self.month,
             })
         })
     }
@@ -173,6 +174,8 @@ pub struct Crossed {
     /// Nano-USD or tokens, like `used`.
     pub limit: u64,
     pub used: u64,
+    /// Of the charge.
+    pub month: Month,
 }
 
 impl Permit {
@@ -918,6 +921,7 @@ pub mod tests {
                     used_up,
                     limit: if of == policy { 10 } else { 20 },
                     used,
+                    month: JANUARY,
                 })
                 .collect();
             assert_eq!(crossed, expected, "step {step}");

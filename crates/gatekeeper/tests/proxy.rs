@@ -273,7 +273,7 @@ async fn a_request_passes_with_only_the_endpoints_credential_and_is_recorded() {
         "tok_cache_read": 60, "tok_cache_write": 0, "tok_out": 7,
         "cost_nusd": 40 * 1000 + 60 * 100 + 7 * 10_000, "estimated": false,
         "conn_id": login.conn_id, "ip": "127.0.0.1", "user_agent": "codex/1",
-        "bytes_in": body.len(), "bytes_out": answer.len(),
+        "bytes_in": body.len(), "bytes_out": answer.len(), "global": false,
     });
     assert_eq!(usage, expected);
     gateway.stop().await;

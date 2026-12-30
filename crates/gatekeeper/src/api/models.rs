@@ -8,10 +8,13 @@ use axum::{
     routing::{get, put},
 };
 use http::StatusCode;
+use jiff::Timestamp;
+use rusqlite::Transaction;
 use serde::Deserialize;
 
 use super::{Commit, Cut, Ids, JsonBody};
 use crate::{
+    audit::Actor,
     error::ApiError,
     state::AppState,
     store::models::{self, Model, ModelUpdate},
@@ -38,15 +41,10 @@ async fn create(
     commit: Commit,
     JsonBody(NewModel { provider_id, model }): JsonBody<NewModel>,
 ) -> Result<Json<Model>, ApiError> {
-    let realm = commit.state.realm;
-    let write = commit.save(
-        move |t, now, actor| {
-            let id = models::create(t, now, actor, provider_id, &model)?;
-            models::check_priced(t, realm).map(|()| id)
-        },
-        models::get,
-    );
-    write.await
+    save(commit, move |t, now, actor| {
+        models::create(t, now, actor, provider_id, &model)
+    })
+    .await
 }
 
 async fn update(
@@ -54,10 +52,22 @@ async fn update(
     Ids(id): Ids<i64>,
     JsonBody(changed): JsonBody<ModelUpdate>,
 ) -> Result<Json<Model>, ApiError> {
+    save(commit, move |t, now, actor| {
+        models::update(t, now, actor, id, &changed).map(|()| id)
+    })
+    .await
+}
+
+/// Runs `write`, which returns the id of the model, unless that leaves a published model without the
+/// prices it needs.
+async fn save(
+    commit: Commit,
+    write: impl FnOnce(&Transaction<'_>, Timestamp, Actor<'_>) -> Result<i64, ApiError> + Send + 'static,
+) -> Result<Json<Model>, ApiError> {
     let realm = commit.state.realm;
     let write = commit.save(
         move |t, now, actor| {
-            models::update(t, now, actor, id, &changed)?;
+            let id = write(t, now, actor)?;
             models::check_priced(t, realm).map(|()| id)
         },
         models::get,

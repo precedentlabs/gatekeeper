@@ -140,7 +140,7 @@ CREATE TABLE usage (
     model_id        INTEGER NOT NULL,
     model_name      TEXT NOT NULL,
     provider_name   TEXT NOT NULL,
-    endpoint_id     INTEGER, -- NULL when no endpoint was asked
+    endpoint_id     INTEGER, -- NULL when no endpoint was asked, and for a global model
     endpoint_name   TEXT,
     api             TEXT NOT NULL,
     status          INTEGER NOT NULL,
@@ -158,7 +158,8 @@ CREATE TABLE usage (
     ip              TEXT NOT NULL,
     user_agent      TEXT,
     bytes_in        INTEGER NOT NULL,
-    bytes_out       INTEGER NOT NULL
+    bytes_out       INTEGER NOT NULL,
+    global          INTEGER NOT NULL -- whether the provider was a global one
 ) STRICT;
 
 CREATE INDEX usage_ts ON usage (ts);

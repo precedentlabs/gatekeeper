@@ -23,7 +23,8 @@ use super::{Failure, PARALLEL, list, log};
 use crate::{
     catalog::{AuthStyle, Credential, Endpoint, Model, Route, UserToken},
     error::ApiError,
-    state::{AppState, Snapshot, both_permits},
+    realm::Realm,
+    state::{AppState, Globals, Snapshot, both_permits},
 };
 
 /// Someone waits for the answer.
@@ -73,6 +74,9 @@ struct Names {
 /// Which models a user is shown.
 pub struct Shown<'a> {
     live: &'a Snapshot,
+    /// What the service offers now, which may be less than `live` knows.
+    globals: Arc<Globals>,
+    realm: Realm,
     user: i64,
     /// By endpoint. One that is not here is unknown.
     lists: HashMap<i64, Listing>,
@@ -155,6 +159,9 @@ impl Shown<'_> {
     /// The one rule for every list of models. The user must have a path to the model. A request for
     /// a model that is not shown for its lists is sent all the same: the provider decides.
     pub fn shows(&self, model: &Model) -> bool {
+        if !self.globals.is_offered(self.realm, model) {
+            return false;
+        }
         match self.live.user_token(self.user, model) {
             Ok(None) => return true,
             Ok(Some(_)) => {}
@@ -196,7 +203,13 @@ pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> 
     };
     // What came in time counts.
     let _ = timeout(TIMEOUT, all).await;
-    Shown { live, user, lists }
+    Shown {
+        live,
+        globals: state.shared.globals.load_full(),
+        realm: state.realm,
+        user,
+        lists,
+    }
 }
 
 /// Asks every endpoint that would get the user's token with a request for a published model of the
@@ -613,9 +626,12 @@ mod tests {
                 per_user_token: true,
                 prices: Prices::default(),
                 routes: routes.collect(),
+                global: None,
             };
             let mut shown = Shown {
                 live: &live,
+                globals: Arc::default(),
+                realm: Realm::Tenant(1),
                 user: 1,
                 lists,
             };

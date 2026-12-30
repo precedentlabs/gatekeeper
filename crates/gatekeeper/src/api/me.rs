@@ -10,16 +10,19 @@ use axum::{
     routing::get,
 };
 use foldhash::HashSet;
-use gk_policy::{Counted, LimitUse, MonthlyKind, MonthlyUse, PathAccess, Qos, Scope, is_reached};
-use gk_proto::limits::{LimitKind, LimitState, MonthlyLimit, Source};
+use gk_policy::{Counted, LimitUse, PathAccess, Qos};
+use gk_proto::limits::MonthlyLimit;
 use http::Method;
 use jiff::Timestamp;
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::json;
 use tokio::time::Instant;
 
-use super::{QueryString, shown_models, tokens, usage};
+use super::{
+    QueryString,
+    limits::{all_monthly_limits, monthly_limit},
+    shown_models, tokens, usage,
+};
 use crate::{
     attempts::Attempts,
     error::ApiError,
@@ -28,7 +31,6 @@ use crate::{
     state::AppState,
     store::{
         keys::{self, UserKey},
-        monthly_use::scope_name,
         policies,
         usage_report::{Bucket, Range},
         users,
@@ -204,9 +206,14 @@ async fn budgets(
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<MonthlyLimit>>, ApiError> {
     let (reader, user) = (Arc::clone(&state), identity.user_id);
-    let limits = state
-        .db
-        .read(move |conn| monthly_limits(conn, &reader, user, Timestamp::now()));
+    let limits = state.db.read(move |conn| -> rusqlite::Result<_> {
+        let now = Timestamp::now();
+        let mut limits = monthly_limits(conn, &reader, user, now)?;
+        if identity.is_admin_key {
+            limits.extend(all_monthly_limits(conn, &reader, now)?);
+        }
+        Ok(limits)
+    });
     Ok(Json(limits.await?))
 }
 
@@ -235,54 +242,10 @@ fn monthly_limits(
     Ok(limits)
 }
 
-/// `name` is that of the block or provider that sets the limit.
-pub(super) fn monthly_limit(limit: &MonthlyUse, name: String, warn_percent: u8) -> MonthlyLimit {
-    let kind = json!(limit.kind);
-    let kind = kind.as_str().unwrap_or_default();
-    let (id, source, shared) = match limit.of {
-        Counted::Block { block, scope } => {
-            let (holder, holder_id) = scope_name(scope);
-            let id = format!("{block}:{holder}:{holder_id}:{kind}");
-            (id, Source::Policy, matches!(scope, Scope::Group(_)))
-        }
-        Counted::Assigned { provider } => {
-            let id = format!("assignment:{provider}:{kind}");
-            (id, Source::Assignment, true)
-        }
-    };
-    MonthlyLimit {
-        id,
-        source,
-        name,
-        kind: limit_kind(limit.kind),
-        shared,
-        limit: limit.kind.in_api_units(limit.limit),
-        used: limit.kind.in_api_units(limit.used),
-        month: limit.month.to_string(),
-        resets_at: limit.resets.timestamp().as_millisecond(),
-        warn_percent,
-        state: if is_reached(limit.used, limit.limit, 100) {
-            LimitState::UsedUp
-        } else if is_reached(limit.used, limit.limit, warn_percent) {
-            LimitState::Warning
-        } else {
-            LimitState::Ok
-        },
-    }
-}
-
-pub(super) const fn limit_kind(kind: MonthlyKind) -> LimitKind {
-    match kind {
-        MonthlyKind::Budget => LimitKind::Budget,
-        MonthlyKind::TokensIn => LimitKind::TokensIn,
-        MonthlyKind::TokensOut => LimitKind::TokensOut,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use gk_policy::{Limit, Monthly, Target};
-    use serde_json::Value;
+    use gk_policy::{Limit, Monthly, Scope, Target};
+    use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::*;

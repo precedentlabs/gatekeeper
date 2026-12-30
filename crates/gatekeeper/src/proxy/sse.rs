@@ -29,6 +29,14 @@ enum Line {
     Text,
 }
 
+/// What becomes of an event.
+pub enum Edit {
+    Keep,
+    Hide,
+    /// Its data becomes this.
+    Replace(Vec<u8>),
+}
+
 impl Framer {
     /// Calls `event` with the data of each event that `chunk` completes.
     pub fn read(&mut self, chunk: &[u8], mut event: impl FnMut(&[u8])) {
@@ -39,23 +47,30 @@ impl Framer {
         });
     }
 
-    /// Like [`Self::read`], but forwards the stream without the events that `hide` returns true for.
+    /// Like [`Self::read`], but forwards the stream with each event as `edit` decides.
     /// An event is forwarded when it is complete, or in pieces once it is too large.
     pub fn filter(
         &mut self,
         chunk: &Bytes,
-        mut hide: impl FnMut(&[u8]) -> bool,
+        mut edit: impl FnMut(&[u8]) -> Edit,
         mut forward: impl FnMut(Bytes),
     ) {
         let mut run = 0..0; // the part of the chunk to forward next
         self.split(chunk, |held, part, data| {
-            let hidden = data.is_some_and(&mut hide);
-            if hidden && !run.is_empty() {
+            let edit = data.map_or(Edit::Keep, &mut edit);
+            let is_kept = matches!(edit, Edit::Keep);
+            if !is_kept && !run.is_empty() {
                 forward(chunk.slice(run.clone()));
             }
-            if hidden {
+            if !is_kept {
                 run = part.end..part.end;
-                return;
+            }
+            match edit {
+                Edit::Keep => {}
+                Edit::Hide => return,
+                Edit::Replace(data) => {
+                    return forward(with_data(&[held, &chunk[part]].concat(), &data));
+                }
             }
             if !held.is_empty() {
                 // Only the first event can have begun in an earlier chunk, so `run` is empty here.
@@ -68,13 +83,16 @@ impl Framer {
         }
     }
 
-    /// The end of the stream. Some servers leave out the blank line after the last event, so `hide`
+    /// The end of the stream. Some servers leave out the blank line after the last event, so `edit`
     /// sees what is left. For a stream that went through [`Self::filter`], returns the rest to
     /// forward.
-    pub fn finish(&mut self, hide: impl FnOnce(&[u8]) -> bool) -> Option<Bytes> {
+    pub fn finish(&mut self, edit: impl FnOnce(&[u8]) -> Edit) -> Option<Bytes> {
         let rest = mem::take(self).held;
-        let hidden = data(&rest).is_some_and(|data| hide(&data));
-        (!hidden && !rest.is_empty()).then(|| rest.into())
+        match data(&rest).map_or(Edit::Keep, |data| edit(&data)) {
+            Edit::Keep => (!rest.is_empty()).then(|| rest.into()),
+            Edit::Hide => None,
+            Edit::Replace(data) => Some(with_data(&rest, &data)),
+        }
     }
 
     /// Calls `piece` for every piece of the stream that need not be held any longer: the part held
@@ -124,6 +142,24 @@ impl Framer {
     }
 }
 
+/// The event with other data. An unfinished last line is left out.
+fn with_data(event: &[u8], data: &[u8]) -> Bytes {
+    let mut new = Vec::with_capacity(event.len() + data.len());
+    for line in event.split_inclusive(|&byte| byte == b'\n') {
+        let is_kept = !line.starts_with(b"data:") && !line.trim_ascii().is_empty();
+        if is_kept && line.ends_with(b"\n") {
+            new.extend_from_slice(line);
+        }
+    }
+    for line in data.split(|&byte| byte == b'\n') {
+        new.extend_from_slice(b"data: ");
+        new.extend_from_slice(line);
+        new.push(b'\n');
+    }
+    new.push(b'\n');
+    new.into()
+}
+
 /// The `data` lines of an event, joined with line feeds; `None` if it has none, like a comment.
 fn data(event: &[u8]) -> Option<Cow<'_, [u8]>> {
     let mut lines = event.split(|&byte| byte == b'\n').filter_map(|line| {
@@ -152,15 +188,17 @@ mod tests {
         "\n",
         "data: \rx\n\n",
         "data: hide\r\n\r\n",
+        "event: e\r\ndata: change\r\n\r\n",
         "data: [DONE]\n\n",
         "data: unfinished",
     );
-    const EVENTS: [&str; 7] = [
+    const EVENTS: [&str; 8] = [
         "{\"a\":1}",
         "one\ntwo",
         "hide",
         "\rx",
         "hide",
+        "change",
         "[DONE]",
         "unfinished",
     ];
@@ -177,22 +215,27 @@ mod tests {
         }
         framer.finish(|data| {
             events.push(text(data));
-            false
+            Edit::Keep
         });
         events
     }
 
+    /// Without the events `hide`, and with other data in the events `change`.
     fn filtered(chunks: &[&[u8]]) -> String {
-        let hide = |data: &[u8]| data == b"hide";
+        let edit = |data: &[u8]| match data {
+            b"hide" => Edit::Hide,
+            b"change" => Edit::Replace(b"new\nlines".to_vec()),
+            _ => Edit::Keep,
+        };
         let mut framer = Framer::default();
         let mut forwarded = Vec::new();
         for chunk in chunks {
-            framer.filter(&Bytes::copy_from_slice(chunk), hide, |bytes| {
+            framer.filter(&Bytes::copy_from_slice(chunk), edit, |bytes| {
                 assert!(!bytes.is_empty());
                 forwarded.extend_from_slice(&bytes);
             });
         }
-        forwarded.extend(framer.finish(hide).unwrap_or_default());
+        forwarded.extend(framer.finish(edit).unwrap_or_default());
         text(&forwarded)
     }
 
@@ -200,7 +243,8 @@ mod tests {
     fn events_are_found_however_the_stream_is_cut() {
         let kept = STREAM
             .replace("data: hide\n\n", "")
-            .replace("data: hide\r\n\r\n", "");
+            .replace("data: hide\r\n\r\n", "")
+            .replace("data: change\r\n\r\n", "data: new\ndata: lines\n\n");
         let stream = STREAM.as_bytes();
         for first in 0..=stream.len() {
             for second in first..=stream.len() {
@@ -215,13 +259,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unfinished_last_event_can_be_hidden() {
+    fn an_unfinished_last_event_can_be_hidden_or_changed() {
         for chunks in [
             &[&b"data: a\n\nda"[..], b"ta: hide"][..],
             &[b"data: a\n\ndata: hide\n"],
         ] {
             assert_eq!(filtered(chunks), "data: a\n\n");
         }
+        let changed = filtered(&[b"event: e\ndata: change\nid"]);
+        assert_eq!(changed, "event: e\ndata: new\ndata: lines\n\n");
     }
 
     #[test]
@@ -229,7 +275,7 @@ mod tests {
         let mut framer = Framer::default();
         let mut push = |chunk: &Bytes| {
             let mut forwarded = Vec::new();
-            framer.filter(chunk, |_| false, |bytes| forwarded.push(bytes));
+            framer.filter(chunk, |_| Edit::Keep, |bytes| forwarded.push(bytes));
             forwarded
         };
         let chunk = Bytes::from_static(b"data: a\n\ndata: b\n\ndata: c");
@@ -270,7 +316,7 @@ mod tests {
         let chunk = Bytes::from(vec![b'x'; 100_000]);
         let mut forwarded = 0;
         for count in 1..=50 {
-            framer.filter(&chunk, |_| true, |bytes| forwarded += bytes.len());
+            framer.filter(&chunk, |_| Edit::Hide, |bytes| forwarded += bytes.len());
             assert!(framer.held.capacity() <= 2 * MAX_EVENT, "{count}");
             assert_eq!(forwarded + framer.held.len(), count * chunk.len());
         }

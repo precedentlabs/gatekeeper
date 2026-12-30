@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Change, column, providers, settings::valid_warn_percent, tenants};
-use crate::{audit::Actor, error::ApiError};
+use crate::{audit::Actor, catalog::Model, error::ApiError};
 
 /// A provider that is assigned to a tenant.
 #[derive(Serialize)]
@@ -28,6 +28,13 @@ pub struct Assignment {
     /// The terms as requests are counted against them.
     #[serde(skip)]
     pub limits: Assigned,
+}
+
+impl Assignment {
+    /// Whether the tenant may use this model of the service.
+    pub fn covers(&self, model: &Model) -> bool {
+        model.provider_id == self.provider_id && self.terms.models.contains(model.id)
+    }
 }
 
 /// Everything about an assignment that can change.

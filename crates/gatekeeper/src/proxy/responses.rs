@@ -7,7 +7,10 @@ use moka::sync::Cache;
 use serde::Deserialize;
 
 use super::body::Body;
-use crate::error::ApiError;
+use crate::{
+    catalog::{Model, Route},
+    error::ApiError,
+};
 
 const MAX_RESPONSES: u64 = 100_000;
 const MAX_AGE: Duration = Duration::from_hours(24);
@@ -21,7 +24,25 @@ pub struct Responses(Cache<Box<str>, Owner>);
 struct Owner {
     user: i64,
     /// The only one that has the response.
-    endpoint: i64,
+    endpoint: EndpointKey,
+}
+
+/// An endpoint of the tenant or of the service, whose ids may be the same. An own endpoint can give
+/// out any id for a response, also that of another tenant's at the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointKey {
+    pub global: bool,
+    pub id: i64,
+}
+
+impl EndpointKey {
+    /// `route` is one of the model's.
+    pub(super) fn new(model: &Model, route: &Route) -> Self {
+        Self {
+            global: model.global.is_some(),
+            id: route.endpoint.id,
+        }
+    }
 }
 
 impl Default for Responses {
@@ -37,7 +58,7 @@ impl Default for Responses {
 
 impl Responses {
     /// An id that already belongs to another user stays with that one.
-    pub(super) fn insert(&self, id: &str, user: i64, endpoint: i64) {
+    pub(super) fn insert(&self, id: &str, user: i64, endpoint: EndpointKey) {
         if id.len() <= MAX_ID {
             let own = || Owner { user, endpoint };
             let entry = self.0.entry(id.into());
@@ -46,7 +67,7 @@ impl Responses {
     }
 
     /// The endpoint that has the response, if it belongs to the user.
-    pub(super) fn endpoint(&self, id: &str, user: i64) -> Option<i64> {
+    pub(super) fn endpoint(&self, id: &str, user: i64) -> Option<EndpointKey> {
         let owner = self.0.get(id)?;
         (owner.user == user).then_some(owner.endpoint)
     }
@@ -97,17 +118,18 @@ mod tests {
     #[test]
     fn only_own_responses_can_be_continued() {
         let responses = Responses::default();
-        responses.insert("resp_1", 1, 7);
-        assert_eq!(responses.endpoint("resp_1", 1), Some(7));
+        let [seven, eight] = [7, 8].map(|id| EndpointKey { global: false, id });
+        responses.insert("resp_1", 1, seven);
+        assert_eq!(responses.endpoint("resp_1", 1), Some(seven));
         assert_eq!(responses.endpoint("resp_1", 2), None);
         assert_eq!(responses.endpoint("resp_2", 1), None);
-        responses.insert("resp_1", 2, 8);
+        responses.insert("resp_1", 2, eight);
         assert_eq!(responses.endpoint("resp_1", 2), None, "it is taken");
-        assert_eq!(responses.endpoint("resp_1", 1), Some(7));
-        responses.insert("resp_1", 1, 8);
-        assert_eq!(responses.endpoint("resp_1", 1), Some(8));
+        assert_eq!(responses.endpoint("resp_1", 1), Some(seven));
+        responses.insert("resp_1", 1, eight);
+        assert_eq!(responses.endpoint("resp_1", 1), Some(eight));
         let long = "x".repeat(MAX_ID + 1);
-        responses.insert(&long, 1, 7);
+        responses.insert(&long, 1, seven);
         assert_eq!(responses.endpoint(&long, 1), None, "too long to keep");
     }
 

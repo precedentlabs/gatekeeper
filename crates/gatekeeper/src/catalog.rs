@@ -10,7 +10,7 @@ use http::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::prices::Prices;
+use crate::{prices::Prices, store::assignments::Assignment};
 
 /// An upstream API that `GateKeeper` passes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +178,7 @@ pub struct Route {
     pub upstream_name: Box<str>,
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub id: i64,
     pub provider_id: i64,
@@ -190,7 +191,17 @@ pub struct Model {
     pub per_user_token: bool,
     /// Whichever endpoint answers.
     pub prices: Prices,
-    pub routes: Vec<Route>,
+    pub routes: Arc<[Route]>,
+    /// `None` for a model of the realm's own.
+    pub global: Option<Global>,
+}
+
+/// What a global model of a tenant is at the service, by the service's ids.
+#[derive(Clone)]
+pub struct Global {
+    pub provider_id: i64,
+    pub model_id: i64,
+    pub assignment: Arc<Assignment>,
 }
 
 impl Model {
@@ -200,6 +211,28 @@ impl Model {
         enabled
             .flat_map(|route| route.endpoint.apis.iter())
             .collect()
+    }
+
+    /// The id of the provider at the owner of its endpoints, by which their balancer knows it.
+    pub fn pool(&self) -> i64 {
+        let global = self.global.as_ref();
+        global.map_or(self.provider_id, |global| global.provider_id)
+    }
+
+    /// This model of the service as a tenant has it. The ids are those of the tenant for the model
+    /// and its provider.
+    #[must_use]
+    pub fn assigned(&self, [id, provider_id]: [i64; 2], assignment: &Arc<Assignment>) -> Self {
+        Self {
+            id,
+            provider_id,
+            global: Some(Global {
+                provider_id: self.provider_id,
+                model_id: self.id,
+                assignment: Arc::clone(assignment),
+            }),
+            ..self.clone()
+        }
     }
 }
 
@@ -216,6 +249,12 @@ impl Catalog {
 
     pub fn models(&self) -> impl Iterator<Item = &Arc<Model>> {
         self.by_name.values()
+    }
+
+    /// Adds a global model, unless an own one has its name.
+    pub fn add_global(&mut self, model: Model) {
+        let entry = self.by_name.entry(model.public_name.clone());
+        entry.or_insert_with(|| Arc::new(model));
     }
 }
 

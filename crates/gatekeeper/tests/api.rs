@@ -330,7 +330,7 @@ pub mod api {
                "provider_name": "p", "api": "chat", "status": 200, "duration_ms": 1,
                "queued_ms": 0, "tok_in": 0, "tok_cache_read": 0, "tok_cache_write": 0,
                "tok_out": 0, "cost_nusd": 0, "estimated": false, "conn_id": 1,
-               "ip": "192.0.2.1", "bytes_in": 1, "bytes_out": 1})
+               "ip": "192.0.2.1", "bytes_in": 1, "bytes_out": 1, "global": false})
     }
 
     /// The rows of as many requests as a fixture bucket counts, whose sums are those of the

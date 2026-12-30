@@ -28,7 +28,7 @@ use super::session_key::SessionKey;
 use crate::catalog::{Api, Catalog, Model};
 
 const FAILURES_UNTIL_UNHEALTHY: u8 = 3;
-/// How long an unhealthy endpoint is left alone before one request may try it.
+/// How long an unhealthy endpoint is left alone before one request of a tenant may try it.
 const UNHEALTHY: Duration = Duration::from_secs(30);
 /// Requests of one tenant waiting per provider.
 const MAX_WAITING: usize = 256;
@@ -84,6 +84,7 @@ pub enum NoSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Load {
     pub running: u32,
+    /// For every tenant.
     pub healthy: bool,
 }
 
@@ -148,11 +149,12 @@ type Answer = Result<Grant, NoSlot>;
 /// A slot that was taken. It must end up in a [`Lease`] or in [`Inner::release`].
 #[derive(Clone, Copy)]
 struct Grant {
+    tenant: i64,
     route: usize,
     was_pinned: bool,
     endpoint: i64,
     takes_slot: bool,
-    /// Set if this is the one request that tries an unhealthy endpoint.
+    /// Set if this is the one request of its tenant that tries an unhealthy endpoint.
     trial: Option<u64>,
 }
 
@@ -170,6 +172,9 @@ struct Endpoint {
     max_running: Option<NonZeroU32>,
     running: u32,
     health: Health,
+    /// What only one tenant finds, for those whose last answer was a 502, 503 or 504. An endpoint
+    /// that tenants share serves a tenant if it is healthy for all and for this one.
+    health_of: HashMap<i64, Health>,
 }
 
 enum Health {
@@ -179,8 +184,8 @@ enum Health {
     Down {
         /// The end of the pause; `None` once it is over, see [`Pool::end_pauses`].
         retry_at: Option<Instant>,
-        /// The request that tries the endpoint now.
-        trial: Option<u64>,
+        /// The request of each tenant that tries the endpoint now.
+        trials: HashMap<i64, u64>,
     },
 }
 
@@ -201,6 +206,7 @@ struct Pin {
 
 #[derive(Clone, Copy)]
 struct Ask {
+    tenant: i64,
     pin: Option<PinKey>,
     arrived: Instant,
     takes_slot: bool,
@@ -218,6 +224,7 @@ struct Candidate {
 impl Want<'_> {
     fn ask(&self, takes_slot: bool) -> Ask {
         Ask {
+            tenant: self.tenant,
             pin: self.session.map(|session| PinKey {
                 tenant: self.tenant,
                 user: self.user,
@@ -287,29 +294,42 @@ impl Balancer {
     }
 
     /// Whether a request reached the endpoint: `false` after a connect error or a 502, 503 or 504.
+    /// It counts for all; see [`Self::report_answer`] for an endpoint that tenants share.
     pub fn report(&self, endpoint: i64, up: bool, now: Instant) {
+        self.report_answer(endpoint, None, up, now);
+    }
+
+    /// The same about an answer that `tenant` got from an endpoint of the service. A 502, 503 or 504
+    /// may be due to the request, so it counts for this tenant only; any other answer shows that the
+    /// endpoint works.
+    pub fn report_answer(&self, endpoint: i64, tenant: Option<i64>, up: bool, now: Instant) {
         let mut inner = self.0.lock();
         let Some(state) = inner.pool.endpoints.get_mut(&endpoint) else {
             return; // removed meanwhile
         };
-        let was_up = state.is_healthy();
-        state.health = match state.health {
-            _ if up => Health::Up { failures: 0 },
-            Health::Up { failures } if failures + 1 < FAILURES_UNTIL_UNHEALTHY => Health::Up {
-                failures: failures + 1,
-            },
-            Health::Up { .. } => Health::Down {
-                retry_at: Some(now + UNHEALTHY),
-                trial: None,
-            },
-            Health::Down { trial, .. } => Health::Down {
-                retry_at: Some(now + UNHEALTHY),
-                trial,
-            },
-        };
-        if state.is_healthy() != was_up {
+        let mut has_changed = (up || tenant.is_none()) && state.health.report(up, now);
+        if let Some(tenant) = tenant {
+            has_changed |= if up {
+                let health = state.health_of.remove(&tenant);
+                health.is_some_and(|health| !health.is_up())
+            } else {
+                let health = state.health_of.entry(tenant).or_insert(Health::UP);
+                health.report(up, now)
+            };
+        }
+        if has_changed {
             let provider = state.provider;
             inner.serve(provider);
+        }
+    }
+
+    /// Forgets what tenants found at a provider that they may not use any more. Call it before
+    /// [`Self::refresh`], which serves the queues.
+    pub fn retain_tenants(&self, may_use: impl Fn(i64, i64) -> bool) {
+        for endpoint in self.0.lock().pool.endpoints.values_mut() {
+            let provider = endpoint.provider;
+            let health_of = &mut endpoint.health_of;
+            health_of.retain(|&tenant, _| may_use(tenant, provider));
         }
     }
 
@@ -322,16 +342,20 @@ impl Balancer {
             },
             |endpoint| Load {
                 running: endpoint.running,
-                healthy: endpoint.is_healthy(),
+                healthy: endpoint.health.is_up() && endpoint.health_of.values().all(Health::is_up),
             },
         )
     }
 
-    /// Whether the model has an enabled endpoint that works.
-    pub fn is_healthy(&self, model: &Model) -> bool {
+    /// Whether the model has an enabled endpoint that works for the tenant.
+    pub fn is_healthy(&self, model: &Model, tenant: i64) -> bool {
         let enabled = model.routes.iter().map(|route| &route.endpoint);
         let mut enabled = enabled.filter(|endpoint| endpoint.enabled);
-        enabled.any(|endpoint| self.load(endpoint.id).healthy)
+        let inner = self.0.lock();
+        enabled.any(|endpoint| {
+            let state = inner.pool.endpoints.get(&endpoint.id);
+            state.is_none_or(|state| state.health_for(tenant).all(Health::is_up))
+        })
     }
 
     /// How many requests wait for an endpoint of the provider.
@@ -343,24 +367,28 @@ impl Balancer {
             .map_or(0, |queue| queue.waiting)
     }
 
-    /// Takes over the endpoints of `catalog`. Call it before requests see the new catalog: an
-    /// endpoint that is not known here is not used. Requests that wait for a removed or disabled
-    /// endpoint go elsewhere or fail; a raised limit lets some of them start.
+    /// Takes over the endpoints of `catalog`, without those of global models, which belong to the
+    /// balancer of the service. Call it before requests see the new catalog: an endpoint that is not
+    /// known here is not used. Requests that wait for a removed or disabled endpoint go elsewhere or
+    /// fail; a raised limit lets some of them start.
     pub fn refresh(&self, catalog: &Catalog) {
         let mut inner = self.0.lock();
         let endpoints = &mut inner.pool.endpoints;
         for endpoint in endpoints.values_mut() {
             endpoint.available = false;
         }
-        for model in catalog.models() {
-            for route in &model.routes {
-                let endpoint = endpoints.entry(route.endpoint.id).or_insert(Endpoint {
-                    provider: model.provider_id,
-                    available: false,
-                    max_running: None,
-                    running: 0,
-                    health: Health::Up { failures: 0 },
-                });
+        for model in catalog.models().filter(|model| model.global.is_none()) {
+            for route in &*model.routes {
+                let endpoint = endpoints
+                    .entry(route.endpoint.id)
+                    .or_insert_with(|| Endpoint {
+                        provider: model.provider_id,
+                        available: false,
+                        max_running: None,
+                        running: 0,
+                        health: Health::UP,
+                        health_of: HashMap::new(),
+                    });
                 endpoint.available = route.endpoint.enabled;
                 endpoint.max_running = route.endpoint.max_running;
             }
@@ -385,7 +413,7 @@ impl Balancer {
             class: want.class,
             turn: (qos, want.arrived, inner.last_turn),
         };
-        let provider = want.model.provider_id;
+        let provider = want.model.pool();
         let queue = inner.queues.entry(provider).or_default();
         if queue.is_full_for(want.tenant) {
             return Err(Err(NoSlot::Busy));
@@ -593,8 +621,10 @@ impl Inner {
         let waiter = self.queues.get(&provider)?.get(ticket)?;
         let endpoints = waiter.candidates.iter();
         endpoints
-            .filter_map(|to| match self.pool.endpoints.get(&to.endpoint)?.health {
-                Health::Down { retry_at, .. } => retry_at,
+            .filter_map(|to| self.pool.endpoints.get(&to.endpoint))
+            .flat_map(|endpoint| endpoint.health_for(ticket.tenant))
+            .filter_map(|health| match health {
+                Health::Down { retry_at, .. } => *retry_at,
                 Health::Up { .. } => None,
             })
             .min()
@@ -602,7 +632,7 @@ impl Inner {
 
     /// Answers a request that is not in the queue; `None` if it would have to wait.
     fn place(&mut self, want: &Want<'_>, takes_slot: bool) -> Option<Answer> {
-        let provider = want.model.provider_id;
+        let provider = want.model.pool();
         self.serve_recovered(provider);
         let ask = want.ask(takes_slot);
         let pin = self.pool.pin(ask);
@@ -680,11 +710,11 @@ impl Inner {
         if grant.takes_slot {
             endpoint.running -= 1;
         }
-        // Without a report, for example because the client left, the next request may try.
-        if let Health::Down { trial, .. } = &mut endpoint.health
-            && *trial == grant.trial
-        {
-            *trial = None;
+        // Without a report, for example because the client left, the tenant's next request may try.
+        for trials in endpoint.trials(grant.tenant) {
+            if trials.get(&grant.tenant) == grant.trial.as_ref() {
+                trials.remove(&grant.tenant);
+            }
         }
         let provider = endpoint.provider;
         if !endpoint.is_needed() {
@@ -694,9 +724,52 @@ impl Inner {
     }
 }
 
+impl Health {
+    const UP: Self = Self::Up { failures: 0 };
+
+    const fn is_up(&self) -> bool {
+        matches!(self, Self::Up { .. })
+    }
+
+    /// Healthy, or due for a trial of the tenant.
+    fn is_open(&self, tenant: i64) -> bool {
+        match self {
+            Self::Up { .. } => true,
+            Self::Down { retry_at, trials } => retry_at.is_none() && !trials.contains_key(&tenant),
+        }
+    }
+
+    /// Returns whether it became healthy or unhealthy.
+    fn report(&mut self, up: bool, now: Instant) -> bool {
+        let was_up = self.is_up();
+        match self {
+            _ if up => *self = Self::UP,
+            Self::Up { failures } if *failures + 1 < FAILURES_UNTIL_UNHEALTHY => *failures += 1,
+            Self::Up { .. } => {
+                *self = Self::Down {
+                    retry_at: Some(now + UNHEALTHY),
+                    trials: HashMap::new(),
+                }
+            }
+            Self::Down { retry_at, .. } => *retry_at = Some(now + UNHEALTHY),
+        }
+        self.is_up() != was_up
+    }
+}
+
 impl Endpoint {
-    const fn is_healthy(&self) -> bool {
-        matches!(self.health, Health::Up { .. })
+    /// For all, and for the tenant alone.
+    fn health_for(&self, tenant: i64) -> impl Iterator<Item = &Health> {
+        std::iter::once(&self.health).chain(self.health_of.get(&tenant))
+    }
+
+    /// Of the same, those that are unhealthy.
+    fn trials(&mut self, tenant: i64) -> impl Iterator<Item = &mut HashMap<i64, u64>> {
+        let health = std::iter::once(&mut self.health).chain(self.health_of.get_mut(&tenant));
+        health.filter_map(|health| match health {
+            Health::Down { trials, .. } => Some(trials),
+            Health::Up { .. } => None,
+        })
     }
 
     const fn is_needed(&self) -> bool {
@@ -707,15 +780,9 @@ impl Endpoint {
         !takes_slot || self.max_running.is_none_or(|max| self.running < max.get())
     }
 
-    /// Healthy, even if full, or due for a trial. One that is due but full is not worth waiting for.
-    fn is_usable(&self, takes_slot: bool) -> bool {
-        self.available
-            && match self.health {
-                Health::Up { .. } => true,
-                Health::Down { retry_at, trial } => {
-                    trial.is_none() && retry_at.is_none() && self.has_room(takes_slot)
-                }
-            }
+    /// Healthy for the tenant, or due for its trial; even if full.
+    fn is_open(&self, tenant: i64) -> bool {
+        self.available && self.health_for(tenant).all(|health| health.is_open(tenant))
     }
 }
 
@@ -725,10 +792,12 @@ impl Pool {
     fn end_pauses(&mut self, provider: i64) -> bool {
         let now = Instant::now();
         let mut ended = false;
-        for endpoint in self.endpoints.values_mut() {
-            if endpoint.provider == provider
-                && let Health::Down { retry_at, .. } = &mut endpoint.health
-            {
+        let endpoints = self.endpoints.values_mut();
+        let endpoints = endpoints.filter(|endpoint| endpoint.provider == provider);
+        for health in endpoints.flat_map(|endpoint| {
+            std::iter::once(&mut endpoint.health).chain(endpoint.health_of.values_mut())
+        }) {
+            if let Health::Down { retry_at, .. } = health {
                 ended |= retry_at.take_if(|at| *at <= now).is_some();
             }
         }
@@ -747,10 +816,13 @@ impl Pool {
         pinned: Option<i64>,
         candidates: impl Iterator<Item = Candidate> + Clone,
     ) -> Option<Result<Candidate, NoSlot>> {
-        let usable = candidates.filter_map(|to| {
+        let mut open = candidates.filter_map(|to| {
             let endpoint = self.endpoints.get(&to.endpoint)?;
-            let usable = endpoint.is_usable(ask.takes_slot);
-            usable.then_some((to, endpoint))
+            endpoint.is_open(ask.tenant).then_some((to, endpoint))
+        });
+        // One that is due but full is not worth waiting for while another can serve the request.
+        let usable = open.clone().filter(|(_, endpoint)| {
+            endpoint.has_room(ask.takes_slot) || endpoint.health_for(ask.tenant).all(Health::is_up)
         });
         let has_room = |&(_, endpoint): &(Candidate, &Endpoint)| endpoint.has_room(ask.takes_slot);
         let pinned = pinned.and_then(|id| usable.clone().find(|(to, _)| to.endpoint == id));
@@ -758,7 +830,14 @@ impl Pool {
             Some(pinned).filter(has_room)
         } else {
             let Some(priority) = usable.clone().map(|(to, _)| to.priority).min() else {
-                return Some(Err(NoSlot::NoEndpoint));
+                // Those that are open are due but full. If the others keep one full, it could stay
+                // so for ever, by turns with their trials if it is unhealthy for all: then the
+                // tenant waits for its trial.
+                let waits = open.any(|(_, endpoint)| match &endpoint.health {
+                    Health::Up { .. } => true,
+                    Health::Down { trials, .. } => !trials.is_empty(),
+                });
+                return (!waits).then_some(Err(NoSlot::NoEndpoint));
             };
             let session = ask.pin.map(|key| key.session);
             usable
@@ -792,6 +871,7 @@ impl Pool {
             self.pins.insert(key, pin);
         }
         let mut grant = Grant {
+            tenant: ask.tenant,
             route: to.route,
             was_pinned: pin
                 .is_some_and(|pin| pin.endpoint == to.endpoint && pin.arrived < ask.arrived),
@@ -801,10 +881,10 @@ impl Pool {
         };
         if let Some(endpoint) = self.endpoints.get_mut(&to.endpoint) {
             endpoint.running += u32::from(ask.takes_slot);
-            if let Health::Down { trial, .. } = &mut endpoint.health {
-                self.last_trial += 1;
+            self.last_trial += 1;
+            for trials in endpoint.trials(ask.tenant) {
+                trials.insert(ask.tenant, self.last_trial);
                 grant.trial = Some(self.last_trial);
-                *trial = grant.trial;
             }
         }
         (grant, moved.is_some())
@@ -826,12 +906,15 @@ mod tests {
     };
 
     use futures_util::{FutureExt as _, poll};
+    use gk_policy::{Assigned, Monthly};
+    use jiff::tz::TimeZone;
     use tokio::{task::JoinSet, time::advance};
 
     use super::*;
     use crate::{
         catalog::{self, ApiSet, Credential, Kind, Route},
         prices::Prices,
+        store::assignments::Assignment,
     };
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -891,6 +974,7 @@ mod tests {
             per_user_token: false,
             prices: Prices::default(),
             routes: routes.collect(),
+            global: None,
         };
         std::iter::once(model).collect()
     }
@@ -977,6 +1061,17 @@ mod tests {
             for _ in 0..times {
                 self.balancer.report(endpoint, false, Instant::now());
             }
+        }
+
+        /// Endpoint 1 answered a tenant.
+        fn answer(&self, tenant: i64, up: bool) {
+            let balancer = &self.balancer;
+            balancer.report_answer(1, Some(tenant), up, Instant::now());
+        }
+
+        fn is_healthy_for(&self, tenants: [i64; 2]) -> [bool; 2] {
+            let model = self.catalog.by_name("m").expect("published");
+            tenants.map(|tenant| self.balancer.is_healthy(model, tenant))
         }
 
         fn running(&self, endpoint: i64) -> u32 {
@@ -1179,6 +1274,162 @@ mod tests {
         setup.balancer.report(1, true, Instant::now());
         assert!(setup.balancer.load(1).healthy);
         assert_eq!(endpoint(&pick()), Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_of_one_tenant_make_an_endpoint_unhealthy_for_that_tenant() {
+        let (a, b) = ((1, false), (2, false));
+        for (case, answers, expected) in [
+            ("too few", &[a, a, b, b][..], [true, true]),
+            ("one tenant", &[a, a, a], [false, true]),
+            ("in turns", &[a, b, a, b, a], [false, true]),
+            ("not in a row", &[a, a, (1, true), a, a], [true, true]),
+            (
+                "another tenant's answer",
+                &[a, a, (2, true), a],
+                [false, true],
+            ),
+            ("both", &[a, b, a, b, a, b], [false, false]),
+        ] {
+            let setup = Setup::new(&[unlimited(1)]);
+            let answer = |&(tenant, up): &_| setup.answer(tenant, up);
+            answers.iter().for_each(answer);
+            let served = [1, 2].map(|tenant| setup.now(&setup.of(tenant)).is_ok());
+            assert_eq!(served, expected, "{case}");
+            assert_eq!(setup.is_healthy_for([1, 2]), expected, "{case}");
+            let of_all = setup.balancer.load(1).healthy;
+            assert_eq!(of_all, expected == [true, true], "{case}");
+        }
+
+        // A lost connection counts for all, and a tenant's 504 does not count with it.
+        let setup = Setup::new(&[unlimited(1)]);
+        setup.fail(1, 2);
+        setup.answer(1, false);
+        assert_eq!(setup.is_healthy_for([1, 2]), [true, true]);
+        setup.fail(1, 1);
+        assert_eq!(setup.is_healthy_for([1, 2]), [false, false]);
+        setup.answer(2, true);
+        assert_eq!(setup.is_healthy_for([1, 2]), [true, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tenant_has_a_pause_and_a_trial_of_its_own() {
+        let setup = Setup::new(&[unlimited(1)]);
+        let pick = |tenant| setup.now(&setup.of(tenant));
+        let fail = |tenant, times| (0..times).for_each(|_| setup.answer(tenant, false));
+        let older = pick(2);
+        fail(1, 3);
+        advance(20 * SECOND).await;
+        fail(2, 3);
+        advance(10 * SECOND).await;
+        let trial = pick(1);
+        assert_eq!(endpoint(&trial), Ok(1));
+        assert_eq!(
+            endpoint(&pick(1)),
+            Err(NoSlot::NoEndpoint),
+            "a second trial"
+        );
+        // Of the older request: it prolongs the pause of its own tenant only.
+        fail(2, 1);
+        drop(older);
+        assert_eq!(endpoint(&pick(1)), Err(NoSlot::NoEndpoint), "still tried");
+        drop(trial);
+        assert_eq!(endpoint(&pick(1)), Ok(1), "it ended unreported");
+        advance(29 * SECOND).await;
+        assert_eq!(endpoint(&pick(2)), Err(NoSlot::NoEndpoint), "a new pause");
+        setup.answer(1, true);
+        assert_eq!(setup.is_healthy_for([1, 2]), [true, false]);
+        advance(SECOND).await;
+        assert_eq!(endpoint(&pick(2)), Ok(1));
+
+        // A tenant that is gone does not leave it unhealthy for ever.
+        setup
+            .balancer
+            .retain_tenants(|tenant, provider| (tenant, provider) != (2, PROVIDER));
+        assert!(setup.balancer.load(1).healthy);
+        fail(1, 3);
+        setup.balancer.retain_tenants(|tenant, _| tenant == 1);
+        assert_eq!(setup.is_healthy_for([1, 2]), [false, true]);
+
+        // After a lost connection as well, until the first good answer.
+        let setup = Setup::new(&[unlimited(1)]);
+        let pick = |tenant| setup.now(&setup.of(tenant));
+        let both = || [1, 2].map(|tenant| endpoint(&pick(tenant)));
+        setup.fail(1, 3);
+        advance(UNHEALTHY).await;
+        let trials = [1, 2].map(pick);
+        assert_eq!(trials.each_ref().map(endpoint), [Ok(1); 2]);
+        assert_eq!(both(), [Err(NoSlot::NoEndpoint); 2], "a second trial");
+        let [of_1, of_2] = trials;
+        drop(of_1);
+        assert_eq!(both(), [Ok(1), Err(NoSlot::NoEndpoint)], "2 still tries");
+        setup.fail(1, 1);
+        drop(of_2);
+        assert_eq!(both(), [Err(NoSlot::NoEndpoint); 2], "a pause for all");
+        advance(UNHEALTHY).await;
+        let _of_1 = pick(1);
+        setup.answer(2, true);
+        assert_eq!(both(), [Ok(1); 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tenants_trial_waits_while_the_others_fill_the_only_endpoint() {
+        let spare = Server {
+            priority: 1,
+            ..unlimited(2)
+        };
+        let (none, busy) = (Err(NoSlot::NoEndpoint), Err(NoSlot::Busy));
+        // `None`: it is unhealthy for all.
+        for (servers, failed_for, in_pause, when_due) in [
+            (&[server(1)][..], Some(1), none, busy),
+            (&[server(1), spare], Some(1), Ok(2), Ok(2)),
+            (&[server(1)], None, none, busy),
+        ] {
+            let setup = Setup::new(servers);
+            let running = setup.now(&setup.of(2));
+            let fail = |_| (setup.balancer).report_answer(1, failed_for, false, Instant::now());
+            (0..3).for_each(fail);
+            let case = format!("of {}, failed for {failed_for:?}", servers.len());
+            assert_eq!(endpoint(&setup.now(&setup.of(1))), in_pause, "{case}");
+            advance(UNHEALTHY).await;
+            // If it is unhealthy for all, the next one of tenant 2 is its trial.
+            drop(running);
+            let running = setup.now(&setup.of(2));
+            assert_eq!(endpoint(&running), Ok(1), "{case}");
+            assert_eq!(endpoint(&setup.now(&setup.of(1))), when_due, "{case}");
+            let want = setup.on(1, 1);
+            let mut waiting = pin!(setup.acquire(&want, Qos::Normal));
+            assert!(poll!(&mut waiting).is_pending(), "{case}");
+            drop(running);
+            assert_eq!(endpoint(&waiting.await), Ok(1), "{case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_balancer_does_not_take_over_endpoints_of_global_models() {
+        let terms = r#"{"models":"all","rpm":"unlimited","concurrency":"unlimited",
+            "budget":"unlimited","tokens_in":"unlimited","tokens_out":"unlimited",
+            "class":"normal","warn_percent":80}"#;
+        let assignment = Arc::new(Assignment {
+            provider_id: PROVIDER,
+            provider: "p".to_owned(),
+            terms: serde_json::from_str(terms).expect("valid"),
+            limits: Assigned {
+                provider: PROVIDER,
+                rpm: None,
+                concurrency: None,
+                monthly: Monthly::default(),
+                zone: TimeZone::UTC,
+                warn_percent: 80,
+            },
+        });
+        let mut setup = Setup::new(&[unlimited(1)]);
+        let model = setup.catalog.by_name("m").expect("published");
+        let global = model.assigned([5, 1], &assignment);
+        setup.catalog = std::iter::once(global).collect();
+        setup.balancer.refresh(&setup.catalog);
+        let picked = setup.balancer.try_pick(&setup.want(""), false);
+        assert_eq!(endpoint(&picked), Err(NoSlot::NoEndpoint));
     }
 
     #[tokio::test(start_paused = true)]

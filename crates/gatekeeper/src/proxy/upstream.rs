@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{
     Operation,
-    balance::{NoSlot, Want},
+    balance::{Balancer, NoSlot, Want},
     body::Body,
     headers,
     meter::Meter,
@@ -19,6 +19,7 @@ use super::{
 use crate::{
     catalog::{Model, Route, UserToken},
     error::ApiError,
+    realm::Realm,
     state::AppState,
 };
 
@@ -52,14 +53,18 @@ pub(super) async fn send(
     meter: &mut Meter,
 ) -> Result<Response, ApiError> {
     let deadline = request.arrived + MAX_WAIT;
+    let balancer = state.balancer_of(request.model);
+    let tenant = sharer(state, request.model).unwrap_or(0);
+    let global = request.model.global.as_ref();
+    let class = global.map_or(Qos::Normal, |global| global.assignment.terms.class);
     let mut tried = Vec::new();
     // The last 429 or 529, for when nobody else can serve the request.
     let mut overloaded = None;
     let mut error = ApiError::NoEndpoint;
     while tried.len() < MAX_ENDPOINTS {
         let want = Want {
-            tenant: 0,
-            class: Qos::Normal,
+            tenant,
+            class,
             user: request.user,
             model: request.model,
             api: request.operation.api,
@@ -70,10 +75,10 @@ pub(super) async fn send(
         };
         let pick = match meter.qos() {
             Some(qos) if overloaded.is_none() => {
-                let slot = state.balancer.acquire(&want, qos, deadline);
+                let slot = balancer.acquire(&want, qos, deadline);
                 meter.wait_for(slot).await
             }
-            qos => state.balancer.try_pick(&want, qos.is_some()),
+            qos => balancer.try_pick(&want, qos.is_some()),
         };
         let pick = match pick {
             Ok(pick) => pick,
@@ -88,7 +93,7 @@ pub(super) async fn send(
             break; // it is an index into these routes
         };
         meter.start(index, pick.lease);
-        match reach(state, request, route, meter).await {
+        match reach(state, balancer, request, route, meter).await {
             // Moving a session would lose its prompt cache.
             Ok(Some(answer)) if is_overloaded(answer.status()) && !was_pinned => {
                 overloaded = Some((index, answer));
@@ -112,16 +117,18 @@ pub(super) async fn send(
 /// Asks an endpoint, and once more if it is down. `None`: it still is. An error ends the request.
 async fn reach(
     state: &AppState,
+    balancer: &Balancer,
     request: &Outgoing<'_>,
     route: &Route,
     meter: &mut Meter,
 ) -> Result<Option<Response>, ApiError> {
     let endpoint = &*route.endpoint;
-    let client = match state.client(endpoint, false) {
+    let is_global = request.model.global.is_some();
+    let client = match state.client(endpoint, is_global) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(endpoint = endpoint.id, cause = %error, "a request failed");
-            state.balancer.report(endpoint.id, false, Instant::now());
+            balancer.report(endpoint.id, false, Instant::now());
             return Ok(None);
         }
     };
@@ -144,10 +151,14 @@ async fn reach(
             .body(body.clone());
         meter.set_sent(true);
         let (status, error) = match outgoing.send().await {
-            Ok(answer) if is_down(answer.status()) => (Some(answer.status().as_u16()), None),
             Ok(answer) => {
-                state.balancer.report(endpoint.id, true, Instant::now());
-                return Ok(Some(answer));
+                let status = answer.status();
+                let (up, tenant) = (!is_down(status), sharer(state, request.model));
+                balancer.report_answer(endpoint.id, tenant, up, Instant::now());
+                if up {
+                    return Ok(Some(answer));
+                }
+                (Some(status.as_u16()), None)
             }
             Err(error) => (None, Some(error)),
         };
@@ -159,17 +170,31 @@ async fn reach(
         let is_over = error.as_ref().is_some_and(is_too_slow);
         // A connection that breaks later says little about the endpoint: some hang up on a body that
         // is too large.
-        let is_failure = error.as_ref().is_none_or(reqwest::Error::is_connect);
+        let is_unreachable = error.as_ref().is_some_and(reqwest::Error::is_connect);
         let cause = error.map(cause);
-        tracing::warn!(endpoint = endpoint.id, status, cause, "a request failed");
+        tracing::warn!(
+            endpoint = endpoint.id,
+            global = is_global,
+            status,
+            cause,
+            "a request failed"
+        );
         if is_over {
             return Err(ApiError::NoEndpoint);
         }
-        if is_failure {
-            state.balancer.report(endpoint.id, false, Instant::now());
+        if is_unreachable {
+            balancer.report(endpoint.id, false, Instant::now());
         }
     }
     Ok(None)
+}
+
+/// The tenant that asks, if it shares the endpoints of the model with others: those of the service.
+const fn sharer(state: &AppState, model: &Model) -> Option<i64> {
+    match (state.realm, &model.global) {
+        (Realm::Tenant(id), Some(_)) => Some(id),
+        _ => None,
+    }
 }
 
 const fn is_down(status: StatusCode) -> bool {

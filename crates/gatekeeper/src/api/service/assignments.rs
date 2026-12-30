@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use super::{Commit, Cut, Ids, JsonBody, served};
 use crate::{
-    api::assigned::monthly_limits,
+    api::limits::monthly_limits,
     error::ApiError,
     state::AppState,
     store::{

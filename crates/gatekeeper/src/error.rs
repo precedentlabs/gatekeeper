@@ -7,11 +7,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use gk_policy::{Denial, GraphError, MonthlyKind};
-use http::{StatusCode, header::RETRY_AFTER};
+use http::{HeaderMap, StatusCode, header::RETRY_AFTER};
 use serde::Serialize;
 use uuid::Uuid;
 
 const MODEL_NOT_FOUND: &str = "The model does not exist or you do not have access to it.";
+
+/// Stands for the text of a global model's upstream.
+pub const UPSTREAM_FAILED: &str = "The provider of this model could not serve the request.";
 
 /// Everything `GateKeeper` itself answers with instead of a result. The text is what the caller sees.
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,15 @@ pub enum ApiError {
     NoEndpoint,
     #[error("All servers for this model are busy.")]
     EndpointBusy,
+    /// An error of a global model's upstream, whose text could name the service's account.
+    #[error("{UPSTREAM_FAILED}")]
+    Upstream {
+        status: StatusCode,
+        /// The upstream's, if it has one. Usage records do not have it.
+        code: Option<Box<str>>,
+        /// Those of the upstream that the client gets.
+        headers: Box<HeaderMap>,
+    },
     #[error("{0}")]
     InvalidRequest(&'static str),
     #[error("The request body is too large.")]
@@ -157,7 +169,7 @@ struct OpenAiError<'a> {
     message: &'a str,
     r#type: &'static str,
     param: (), // always null
-    code: &'static str,
+    code: &'a str,
     // What the management UI highlights.
     #[serde(skip_serializing_if = "Option::is_none")]
     block_id: Option<Uuid>,
@@ -205,6 +217,7 @@ impl ApiError {
             Self::WebSocketRefused => (StatusCode::UPGRADE_REQUIRED, "unsupported_endpoint"),
             Self::NoEndpoint => (StatusCode::SERVICE_UNAVAILABLE, "no_endpoint_available"),
             Self::EndpointBusy => (StatusCode::TOO_MANY_REQUESTS, "endpoint_busy"),
+            Self::Upstream { status, .. } => (*status, "upstream_error"),
             Self::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
             Self::UnsupportedParameter(_) => (StatusCode::BAD_REQUEST, "unsupported_parameter"),
@@ -262,6 +275,12 @@ impl ApiError {
                     Self::InvalidPrice { model_id } => (None, Some(model_id)),
                     _ => (None, None),
                 };
+                let code = match self {
+                    Self::Upstream {
+                        code: Some(code), ..
+                    } => code,
+                    _ => code,
+                };
                 let error = OpenAiError {
                     message,
                     r#type: openai_type(status),
@@ -284,6 +303,9 @@ impl ApiError {
                 (status, Json(body)).into_response()
             }
         };
+        if let Self::Upstream { headers, .. } = self {
+            response.headers_mut().extend((**headers).clone());
+        }
         if let Some(seconds) = self.retry_after() {
             response.headers_mut().insert(RETRY_AFTER, seconds.into());
         }
@@ -307,10 +329,13 @@ const fn openai_type(status: StatusCode) -> &'static str {
 
 const fn anthropic_type(status: StatusCode) -> &'static str {
     match status.as_u16() {
+        401 => "authentication_error",
+        402 => "billing_error",
         403 => "permission_error",
         404 => "not_found_error",
         413 => "request_too_large",
         429 => "rate_limit_error",
+        529 => "overloaded_error",
         500.. => "api_error",
         _ => "invalid_request_error",
     }
@@ -325,7 +350,7 @@ fn whole_seconds(wait: Duration) -> u64 {
 mod tests {
     use axum::body::Bytes;
     use gk_policy::GraphRule;
-    use http::HeaderMap;
+    use http::HeaderValue;
     use http_body_util::BodyExt as _;
 
     use super::*;
@@ -371,6 +396,16 @@ mod tests {
             resets: resets.parse().expect("a valid time"),
             by_assignment,
         })
+    }
+
+    fn of_upstream(status: u16, code: Option<&str>, retry_after: Option<&'static str>) -> ApiError {
+        let headers = retry_after.into_iter();
+        let headers = headers.map(|wait| (RETRY_AFTER, HeaderValue::from_static(wait)));
+        ApiError::Upstream {
+            status: StatusCode::from_u16(status).expect("a status"),
+            code: code.map(Into::into),
+            headers: Box::new(headers.collect()),
+        }
     }
 
     fn broken_link() -> ApiError {
@@ -460,6 +495,22 @@ mod tests {
             (
                 E::PreviousResponseNotFound,
                 "400 previous_response_not_found invalid_request_error invalid_request_error -",
+            ),
+            (
+                of_upstream(429, Some("insufficient_quota"), Some("0.5")),
+                "429 insufficient_quota rate_limit_error rate_limit_error 0.5",
+            ),
+            (
+                of_upstream(401, None, None),
+                "401 upstream_error invalid_request_error authentication_error -",
+            ),
+            (
+                of_upstream(402, None, None),
+                "402 upstream_error invalid_request_error billing_error -",
+            ),
+            (
+                of_upstream(529, None, None),
+                "529 upstream_error server_error overloaded_error -",
             ),
         ] {
             assert_eq!(summary(&error).await, expected);

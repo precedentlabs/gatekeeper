@@ -17,7 +17,7 @@ use tracing::Span;
 
 use crate::{
     audit::{Audit, Event},
-    catalog::{Catalog, Endpoint},
+    catalog::{Catalog, Endpoint, Model},
     config::{Config, PublicAddress},
     conns::{self, Conns},
     db::Db,
@@ -230,6 +230,15 @@ impl AppState {
         Ok(public)
     }
 
+    /// The balancer that knows the endpoints of the model.
+    pub fn balancer_of(&self, model: &Model) -> &Arc<Balancer> {
+        if model.global.is_some() {
+            &self.shared.balancer
+        } else {
+            &self.balancer
+        }
+    }
+
     /// [`Audit::note`] for a caller that does not run in [`Self::span`].
     pub fn note(&self, event: &Event<'_>) {
         self.span().in_scope(|| self.audit.note(event));
@@ -257,7 +266,7 @@ impl AppState {
         let cipher = Arc::clone(&self.cipher);
         let (shared, realm) = (Arc::clone(&self.shared), self.realm);
         let read = self.db.read(move |conn| -> rusqlite::Result<_> {
-            let snapshot = Snapshot::read(conn, &cipher)?;
+            let snapshot = Snapshot::read(conn, &cipher, realm, &shared.globals.load())?;
             let of_service = match realm {
                 Realm::Service => Some((
                     settings::public_address(conn, &shared.config)?,
@@ -268,6 +277,10 @@ impl AppState {
             Ok((snapshot, of_service))
         });
         let (snapshot, of_service) = read.await?;
+        if let Some((_, globals)) = &of_service {
+            let is_assigned = |tenant, provider| globals.assignment(tenant, provider).is_some();
+            self.balancer.retain_tenants(is_assigned);
+        }
         // Before any request sees the new endpoints: the balancer refuses those it does not know.
         self.balancer.refresh(&snapshot.catalog);
         self.live.store(Arc::new(snapshot));

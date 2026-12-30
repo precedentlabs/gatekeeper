@@ -20,11 +20,11 @@ pub const COUNT_TOKENS: &str = "count_tokens";
 const INSERT: &str = "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
     provider_name, endpoint_id, endpoint_name, api, status, error_code, queued_ms, duration_ms, \
     ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, \
-    user_agent, bytes_in, bytes_out) \
+    user_agent, bytes_in, bytes_out, global) \
     VALUES (:ts, :user_id, :username, :key_id, :model_id, :model_name, :provider_name, \
     :endpoint_id, :endpoint_name, :api, :status, :error_code, :queued_ms, :duration_ms, :ttfb_ms, \
     :tok_in, :tok_cache_read, :tok_cache_write, :tok_out, :cost_nusd, :estimated, :conn_id, :ip, \
-    :user_agent, :bytes_in, :bytes_out)";
+    :user_agent, :bytes_in, :bytes_out, :global)";
 
 /// A request that was let through, at its end.
 pub struct Completion {
@@ -58,7 +58,7 @@ pub fn insert(transaction: &Transaction<'_>, completions: &[Completion]) -> rusq
     let mut statement = transaction.prepare_cached(INSERT)?;
     for completion in completions {
         insert_one(&mut statement, completion)?;
-        monthly_use::record(transaction, &completion.identity, &completion.charged)?;
+        monthly_use::record(transaction, completion)?;
     }
     Ok(())
 }
@@ -71,7 +71,9 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
         usage,
         ..
     } = completion;
-    let endpoint = endpoint.as_deref();
+    let is_global = model.global.is_some();
+    // The tenant may not know which endpoints the service has.
+    let endpoint = endpoint.as_deref().filter(|_| !is_global);
     let user_agent = completion.user_agent.as_ref();
     let user_agent =
         user_agent.map(|value| audit::clean(&String::from_utf8_lossy(value.as_bytes())));
@@ -102,6 +104,7 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
         ":user_agent": user_agent,
         ":bytes_in": saturated(completion.bytes_in),
         ":bytes_out": saturated(completion.bytes_out),
+        ":global": is_global,
     })?;
     Ok(())
 }
@@ -143,7 +146,8 @@ pub mod testing {
                 provider: "p".into(),
                 per_user_token: false,
                 prices: Prices::default(),
-                routes: Vec::new(),
+                routes: Arc::default(),
+                global: None,
             }),
             endpoint: None,
             api: "chat",

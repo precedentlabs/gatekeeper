@@ -462,8 +462,8 @@ pub mod testing {
                     "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
                      provider_name, api, status, duration_ms, queued_ms, tok_in, tok_cache_read, \
                      tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, user_agent, \
-                     bytes_in, bytes_out) VALUES (?1, 1, 'bob', 2, 3, 'gpt', 'openai', 'chat', 200, \
-                     5, 0, 10, 0, 0, 20, 30, 1, 7, '192.0.2.1', 'a\"b', 100, 200)",
+                     bytes_in, bytes_out, global) VALUES (?1, 1, 'bob', 2, 3, 'gpt', 'openai', \
+                     'chat', 200, 5, 0, 10, 0, 0, 20, 30, 1, 7, '192.0.2.1', 'a\"b', 100, 200, 0)",
                     [ts],
                 )?;
             }
