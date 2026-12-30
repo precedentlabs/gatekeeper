@@ -14,6 +14,7 @@ pub mod end_date;
 pub mod error;
 pub mod export;
 pub mod files;
+pub mod filter;
 pub mod guard;
 pub mod hours;
 pub mod join;
