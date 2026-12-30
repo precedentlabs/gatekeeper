@@ -14,7 +14,7 @@ use gk_client::{
     tunnel::{Failure, Tunnel, TunnelState},
 };
 use gk_proto::{
-    crypto,
+    TUNNEL_HOST, TUNNEL_ZSTD_HOST, crypto,
     invite::{Invite, InviteFor},
     join::Person,
 };
@@ -47,7 +47,9 @@ pub mod harness {
         profile::Profile,
         tunnel::{Tunnel, TunnelState},
     };
-    use gk_proto::crypto;
+    use gk_proto::{
+        JOIN_HOST, TUNNEL_HOST, TUNNEL_PORT, TUNNEL_ZSTD_HOST, compress::ZstdStream, crypto,
+    };
     use parking_lot::Mutex;
     use russh::{
         Channel, ChannelStream, MethodKind, MethodSet, kex,
@@ -55,7 +57,7 @@ pub mod harness {
         server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
     };
     use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf, split},
+        io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, WriteHalf, split},
         net::{TcpListener, TcpStream},
         sync::{Notify, watch},
         time::{advance, pause, resume, timeout},
@@ -64,13 +66,15 @@ pub mod harness {
     /// What the server does. A change ends every open connection.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Mode {
-        /// Echoes on `gatekeeper:80`; answers on `join:80` with [`TestServer::answer`].
+        /// Echoes on `gatekeeper-zstd:80` (and plain `gatekeeper:80`); answers on `join:80` with
+        /// [`TestServer::answer`].
         Serve,
-        /// Reads a little on `gatekeeper:80`, then answers with [`EARLY_ANSWER`] and closes.
+        /// Reads a little on `gatekeeper-zstd:80` (or plain `gatekeeper:80`), then answers with
+        /// [`EARLY_ANSWER`] and closes.
         AnswerEarly,
-        /// Answers each request on `gatekeeper:80` with [`TestServer::answer`]; never if that is
-        /// empty. Each [`TestServer::release`] sends what it is then on the same channel; if it is
-        /// empty, the answer ends.
+        /// Answers each request on plain `gatekeeper:80` (or `gatekeeper-zstd:80`) with
+        /// [`TestServer::answer`]; never if that is empty. Each [`TestServer::release`] sends what
+        /// it is then on the same channel; if it is empty, the answer ends.
         Answer,
         /// Logs in, then refuses every channel.
         RefuseChannels,
@@ -96,8 +100,11 @@ pub mod harness {
         /// SSH user names of the logins.
         pub(super) logins: Vec<String>,
         pub(super) join_request: String,
-        /// The first lines of the requests to `gatekeeper:80` in [`Mode::Answer`].
+        /// The first lines of the requests to `gatekeeper:80` or `gatekeeper-zstd:80` in
+        /// [`Mode::Answer`].
         pub(super) requests: Vec<String>,
+        /// Target hosts of accepted `direct-tcpip` channels.
+        pub(super) hosts: Vec<String>,
     }
 
     pub(super) struct TestServer {
@@ -111,7 +118,7 @@ pub mod harness {
         pub(super) release: Arc<Notify>,
         /// Changes when the server has sent what a `release` in [`Mode::Answer`] asked for.
         pub(super) released: watch::Receiver<()>,
-        /// How many channels to `gatekeeper:80` have ended.
+        /// How many channels to `gatekeeper:80` or `gatekeeper-zstd:80` have ended.
         pub(super) ended_channels: watch::Receiver<usize>,
         pub(super) open_connections: watch::Receiver<usize>,
     }
@@ -282,11 +289,19 @@ pub mod harness {
                 self.stalling.send_modify(|count| *count -= 1);
             }
             match (host, port) {
-                ("gatekeeper", 80) => {
+                (TUNNEL_HOST, TUNNEL_PORT) => {
+                    self.seen.lock().hosts.push(host.to_owned());
                     reply.accept().await;
                     tokio::spawn(self.clone().serve_channel(channel.into_stream(), mode));
                 }
-                ("join", 80) => {
+                (TUNNEL_ZSTD_HOST, TUNNEL_PORT) => {
+                    self.seen.lock().hosts.push(host.to_owned());
+                    reply.accept().await;
+                    let stream = ZstdStream::new(channel.into_stream()).expect("zstd stream");
+                    tokio::spawn(self.clone().serve_channel(stream, mode));
+                }
+                (JOIN_HOST, TUNNEL_PORT) => {
+                    self.seen.lock().hosts.push(host.to_owned());
                     reply.accept().await;
                     let answer = self.answer.lock().clone();
                     let seen = Arc::clone(&self.seen);
@@ -299,7 +314,7 @@ pub mod harness {
     }
 
     impl Handler {
-        async fn serve_channel(self, channel: ChannelStream<Msg>, mode: Mode) {
+        async fn serve_channel<S: AsyncRead + AsyncWrite + Unpin>(self, channel: S, mode: Mode) {
             match mode {
                 Mode::AnswerEarly => Box::pin(answer_early(channel)).await,
                 Mode::Answer => self.answer_request(channel).await,
@@ -309,7 +324,7 @@ pub mod harness {
         }
 
         /// Returns once the client has closed the channel.
-        async fn answer_request(&self, mut channel: ChannelStream<Msg>) {
+        async fn answer_request<S: AsyncRead + AsyncWrite + Unpin>(&self, mut channel: S) {
             let mut request = String::new();
             while !request.ends_with("\r\n\r\n") {
                 let next = channel.read_u8().await.expect("a whole head");
@@ -321,6 +336,7 @@ pub mod harness {
             let is_held = usize::from(answer.is_empty());
             if is_held == 0 {
                 channel.write_all(answer.as_bytes()).await.expect("sent");
+                channel.flush().await.expect("flushed");
             }
             self.stalling.send_modify(|count| *count += is_held);
             let (mut requests, answers) = split(channel);
@@ -338,7 +354,10 @@ pub mod harness {
     }
 
     /// Sends the answer as it is at each `release`, up to an empty one, which ends it.
-    async fn answer_more(mut channel: WriteHalf<ChannelStream<Msg>>, handler: &Handler) {
+    async fn answer_more<S: AsyncRead + AsyncWrite + Unpin>(
+        mut channel: WriteHalf<S>,
+        handler: &Handler,
+    ) {
         loop {
             handler.release.notified().await;
             let more = handler.answer.lock().clone();
@@ -346,6 +365,7 @@ pub mod harness {
                 break;
             }
             channel.write_all(more.as_bytes()).await.expect("sent");
+            channel.flush().await.expect("flushed");
             handler.releases.send_replace(());
         }
         channel.shutdown().await.expect("sent");
@@ -353,7 +373,7 @@ pub mod harness {
     }
 
     /// Echoes until the end of the input, then still says goodbye.
-    async fn echo(mut channel: ChannelStream<Msg>) {
+    async fn echo<S: AsyncRead + AsyncWrite + Unpin>(mut channel: S) {
         let mut buffer = vec![0; 8192];
         loop {
             let read = channel.read(&mut buffer).await.expect("readable");
@@ -361,12 +381,13 @@ pub mod harness {
                 break;
             }
             channel.write_all(&buffer[..read]).await.expect("sent");
+            channel.flush().await.expect("flushed");
         }
         channel.write_all(b"goodbye").await.expect("sent");
         channel.shutdown().await.expect("sent");
     }
 
-    async fn answer_early(mut channel: ChannelStream<Msg>) {
+    async fn answer_early<S: AsyncRead + AsyncWrite + Unpin>(mut channel: S) {
         let read = channel.read(&mut [0; 8192]).await.expect("readable");
         assert_ne!(read, 0);
         let answer = EARLY_ANSWER.as_bytes();
@@ -567,6 +588,33 @@ async fn carries_bytes_both_ways_and_frees_the_port_on_stop() {
     tunnel.stop().await;
     assert_eq!(*state.borrow(), TunnelState::Disconnected);
     TcpListener::bind(addr).await.expect("the port is free");
+}
+
+#[tokio::test]
+async fn keeps_a_connection_open_across_multiple_turns() {
+    let server = TestServer::start(Mode::Serve).await;
+    let tunnel = start(server.profile());
+    let mut local = connect(&tunnel).await;
+
+    let turn1 = b"POST /first HTTP/1.1\r\ncontent-length: 5\r\n\r\nturn1";
+    let body2 = "x".repeat(20_000);
+    let turn2 = format!(
+        "POST /second HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body2}",
+        body2.len()
+    );
+    for (case, payload) in [("turn 1", turn1.as_slice()), ("turn 2", turn2.as_bytes())] {
+        in_time(case, local.write_all(payload)).await.expect("sent");
+        let mut echoed = vec![0; payload.len()];
+        in_time(case, local.read_exact(&mut echoed))
+            .await
+            .expect("echoed");
+        assert_eq!(echoed, payload, "{case}");
+    }
+
+    local.shutdown().await.expect("half closed");
+    assert_eq!(read_all(&mut local).await, "goodbye");
+    assert_eq!(server.seen.lock().hosts, [TUNNEL_ZSTD_HOST]);
+    tunnel.stop().await;
 }
 
 #[tokio::test]
@@ -1163,6 +1211,10 @@ async fn the_limits_are_followed_on_one_stream_that_is_opened_again_when_it_fail
     assert_eq!(used_at_once(&mut limits).await, 101);
     let requests = std::mem::take(&mut server.seen.lock().requests);
     assert_eq!(requests, [STREAM, OTHER]);
+    assert_eq!(
+        std::mem::take(&mut server.seen.lock().hosts),
+        [TUNNEL_HOST, TUNNEL_ZSTD_HOST]
+    );
 
     let refusal = r#"{"error":{"message":"No.","code":"forbidden"}}"#;
     let refusal = answer("403 Forbidden", refusal);
