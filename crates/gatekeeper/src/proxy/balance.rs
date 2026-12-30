@@ -11,7 +11,10 @@ use std::{
     hash::{DefaultHasher, Hash as _, Hasher as _},
     num::NonZeroU32,
     ops::Bound::{Excluded, Unbounded},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -88,7 +91,11 @@ pub struct Load {
     pub healthy: bool,
 }
 
-pub struct Balancer(Mutex<Inner>);
+pub struct Balancer {
+    inner: Mutex<Inner>,
+    /// `true` whenever any endpoint has failures > 0 or a non-empty `health_of`.
+    has_degraded: AtomicBool,
+}
 
 struct Inner {
     pool: Pool,
@@ -96,6 +103,9 @@ struct Inner {
     queues: HashMap<i64, Queue>,
     /// Numbers the requests that wait, the slots that tenants take and the passes over a queue.
     last_turn: u64,
+    /// Scratch map for [`Self::serve`]: how far the lanes were asked that went behind the others
+    /// because of a slot.
+    asked: HashMap<(Qos, i64), Turn>,
 }
 
 /// The requests waiting for a provider, in one lane per tenant and class.
@@ -163,6 +173,9 @@ struct Pool {
     endpoints: HashMap<i64, Endpoint>,
     pins: Cache<PinKey, Pin>,
     last_trial: u64,
+    /// Counts of endpoint `health` and `health_of` entries not in `Health::UP`, or in `Down`.
+    degraded: usize,
+    down: usize,
 }
 
 struct Endpoint {
@@ -257,18 +270,24 @@ impl Balancer {
     /// Knows no endpoint until the first [`Self::refresh`]. A session without requests for
     /// `session_idle` loses its pin.
     pub fn new(session_idle: Duration) -> Self {
-        Self(Mutex::new(Inner {
-            pool: Pool {
-                endpoints: HashMap::new(),
-                pins: Cache::builder()
-                    .max_capacity(MAX_PINS)
-                    .time_to_idle(session_idle)
-                    .build(),
-                last_trial: 0,
-            },
-            queues: HashMap::new(),
-            last_turn: 0,
-        }))
+        Self {
+            inner: Mutex::new(Inner {
+                pool: Pool {
+                    endpoints: HashMap::new(),
+                    pins: Cache::builder()
+                        .max_capacity(MAX_PINS)
+                        .time_to_idle(session_idle)
+                        .build(),
+                    last_trial: 0,
+                    degraded: 0,
+                    down: 0,
+                },
+                queues: HashMap::new(),
+                last_turn: 0,
+                asked: HashMap::new(),
+            }),
+            has_degraded: AtomicBool::new(false),
+        }
     }
 
     /// Waits for a slot until `deadline`: by class of the tenant, then in turns between tenants,
@@ -289,7 +308,7 @@ impl Balancer {
     /// Never waits. Without `slot`, the request does not count as running, a full endpoint can
     /// serve it too, and it leaves the session's pin alone.
     pub fn try_pick(self: &Arc<Self>, want: &Want<'_>, slot: bool) -> Result<Pick, NoSlot> {
-        let answer = self.0.lock().place(want, slot);
+        let answer = self.inner.lock().place(want, slot);
         self.pick(answer.unwrap_or(Err(NoSlot::Busy)))
     }
 
@@ -303,22 +322,46 @@ impl Balancer {
     /// may be due to the request, so it counts for this tenant only; any other answer shows that the
     /// endpoint works.
     pub fn report_answer(&self, endpoint: i64, tenant: Option<i64>, up: bool, now: Instant) {
-        let mut inner = self.0.lock();
+        if up && !self.has_degraded.load(Ordering::Acquire) {
+            return;
+        }
+        let mut inner = self.inner.lock();
         let Some(state) = inner.pool.endpoints.get_mut(&endpoint) else {
             return; // removed meanwhile
         };
-        let mut has_changed = (up || tenant.is_none()) && state.health.report(up, now);
-        if let Some(tenant) = tenant {
-            has_changed |= if up {
-                let health = state.health_of.remove(&tenant);
-                health.is_some_and(|health| !health.is_up())
-            } else {
-                let health = state.health_of.entry(tenant).or_insert(Health::UP);
-                health.report(up, now)
+        let mut has_changed = false;
+        let global = if up || tenant.is_none() {
+            let before = state.health.flags();
+            has_changed = state.health.report(up, now);
+            (before, state.health.flags())
+        } else {
+            ((false, false), (false, false))
+        };
+        let per_tenant =
+            match tenant {
+                Some(tenant) if up => state.health_of.remove(&tenant).map_or(
+                    ((false, false), (false, false)),
+                    |health| {
+                        has_changed |= !health.is_up();
+                        (health.flags(), (false, false))
+                    },
+                ),
+                Some(tenant) => {
+                    let health = state.health_of.entry(tenant).or_insert(Health::UP);
+                    let before = health.flags();
+                    has_changed |= health.report(up, now);
+                    (before, health.flags())
+                }
+                None => ((false, false), (false, false)),
             };
-        }
+        let provider = state.provider;
+        inner
+            .pool
+            .adjust_health(global.0, global.1, &self.has_degraded);
+        inner
+            .pool
+            .adjust_health(per_tenant.0, per_tenant.1, &self.has_degraded);
         if has_changed {
-            let provider = state.provider;
             inner.serve(provider);
         }
     }
@@ -326,16 +369,24 @@ impl Balancer {
     /// Forgets what tenants found at a provider that they may not use any more. Call it before
     /// [`Self::refresh`], which serves the queues.
     pub fn retain_tenants(&self, may_use: impl Fn(i64, i64) -> bool) {
-        for endpoint in self.0.lock().pool.endpoints.values_mut() {
+        let mut inner = self.inner.lock();
+        let mut changed = false;
+        for endpoint in inner.pool.endpoints.values_mut() {
             let provider = endpoint.provider;
-            let health_of = &mut endpoint.health_of;
-            health_of.retain(|&tenant, _| may_use(tenant, provider));
+            let before = endpoint.health_of.len();
+            endpoint
+                .health_of
+                .retain(|&tenant, _| may_use(tenant, provider));
+            changed |= endpoint.health_of.len() != before;
+        }
+        if changed {
+            inner.pool.sync_health(&self.has_degraded);
         }
     }
 
     /// An endpoint that is not in the catalog is idle and healthy.
     pub fn load(&self, endpoint: i64) -> Load {
-        self.0.lock().pool.endpoints.get(&endpoint).map_or(
+        self.inner.lock().pool.endpoints.get(&endpoint).map_or(
             Load {
                 running: 0,
                 healthy: true,
@@ -351,7 +402,7 @@ impl Balancer {
     pub fn is_healthy(&self, model: &Model, tenant: i64) -> bool {
         let enabled = model.routes.iter().map(|route| &route.endpoint);
         let mut enabled = enabled.filter(|endpoint| endpoint.enabled);
-        let inner = self.0.lock();
+        let inner = self.inner.lock();
         enabled.any(|endpoint| {
             let state = inner.pool.endpoints.get(&endpoint.id);
             state.is_none_or(|state| state.health_for(tenant).all(Health::is_up))
@@ -360,7 +411,7 @@ impl Balancer {
 
     /// How many requests wait for an endpoint of the provider.
     pub fn waiting(&self, provider: i64) -> usize {
-        self.0
+        self.inner
             .lock()
             .queues
             .get(&provider)
@@ -372,7 +423,7 @@ impl Balancer {
     /// known here is not used. Requests that wait for a removed or disabled endpoint go elsewhere or
     /// fail; a raised limit lets some of them start.
     pub fn refresh(&self, catalog: &Catalog) {
-        let mut inner = self.0.lock();
+        let mut inner = self.inner.lock();
         let endpoints = &mut inner.pool.endpoints;
         for endpoint in endpoints.values_mut() {
             endpoint.available = false;
@@ -393,7 +444,11 @@ impl Balancer {
                 endpoint.max_running = route.endpoint.max_running;
             }
         }
+        let before = endpoints.len();
         endpoints.retain(|_, endpoint| endpoint.is_needed());
+        if endpoints.len() != before {
+            inner.pool.sync_health(&self.has_degraded);
+        }
         let providers: Vec<i64> = inner.queues.keys().copied().collect();
         for provider in providers {
             inner.serve(provider);
@@ -402,7 +457,7 @@ impl Balancer {
 
     /// Answers at once if possible, else joins the queue.
     fn enter(&self, want: &Want<'_>, qos: Qos) -> Result<Waiting<'_>, Answer> {
-        let mut guard = self.0.lock();
+        let mut guard = self.inner.lock();
         let inner = &mut *guard;
         if let Some(answer) = inner.place(want, true) {
             return Err(answer);
@@ -425,12 +480,19 @@ impl Balancer {
             answer: sender,
         };
         queue.join(ticket, waiter, &inner.pool.pins);
+        let next_recovery = if inner.pool.down > 0 {
+            inner.next_recovery(provider, ticket)
+        } else {
+            None
+        };
         drop(guard);
         Ok(Waiting {
             balancer: self,
             provider,
             ticket,
             answer,
+            next_recovery,
+            resolved: false,
         })
     }
 
@@ -448,7 +510,10 @@ impl Balancer {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.balancer.0.lock().release(self.grant);
+        self.balancer
+            .inner
+            .lock()
+            .release(self.grant, &self.balancer.has_degraded);
     }
 }
 
@@ -459,18 +524,27 @@ struct Waiting<'a> {
     provider: i64,
     ticket: Ticket,
     answer: oneshot::Receiver<Answer>,
+    next_recovery: Option<Instant>,
+    resolved: bool,
 }
 
 impl Waiting<'_> {
     async fn answer(mut self, deadline: Instant) -> Answer {
-        let inner = &self.balancer.0;
+        let inner = &self.balancer.inner;
+        let mut recovery = self.next_recovery.take();
         loop {
-            let recovery = inner.lock().next_recovery(self.provider, self.ticket);
             let until = recovery.map_or(deadline, |at| at.min(deadline));
             match timeout_at(until, &mut self.answer).await {
-                Ok(answer) => return answer.unwrap_or(Err(NoSlot::Busy)),
+                Ok(answer) => {
+                    self.resolved = true;
+                    return answer.unwrap_or(Err(NoSlot::Busy));
+                }
                 Err(_) if until == deadline => return Err(NoSlot::Busy),
-                Err(_) => inner.lock().serve_recovered(self.provider),
+                Err(_) => {
+                    let mut guard = inner.lock();
+                    guard.serve_recovered(self.provider);
+                    recovery = guard.next_recovery(self.provider, self.ticket);
+                }
             }
         }
     }
@@ -478,13 +552,16 @@ impl Waiting<'_> {
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let mut inner = self.balancer.0.lock();
+        if self.resolved {
+            return;
+        }
+        let mut inner = self.balancer.inner.lock();
         let queue = inner.queues.get_mut(&self.provider);
         // Leaving the queue and being answered exclude each other, because both hold the lock.
         if queue.and_then(|queue| queue.leave(self.ticket)).is_none()
             && let Ok(Ok(grant)) = self.answer.try_recv()
         {
-            inner.release(grant);
+            inner.release(grant, &self.balancer.has_degraded);
         }
     }
 }
@@ -555,6 +632,10 @@ impl Queue {
 
     /// The tenant took a slot, the one with this number, and goes behind the others of its class.
     fn count_slot(&mut self, tenant: i64, number: u64) {
+        if self.lanes.is_empty() {
+            self.served.insert(tenant, number);
+            return;
+        }
         for key in self.lane_keys(tenant) {
             if let Some(lane) = self.lanes.remove(&key) {
                 self.lanes.insert((key.0, number, tenant), lane);
@@ -647,7 +728,7 @@ impl Inner {
             let queue = self.queues.entry(provider).or_default();
             queue.count_slot(want.tenant, self.last_turn);
             // A waiting request of the session may now have an endpoint with a free slot.
-            if moved && queue.move_pin(ask.pin, grant.endpoint).is_some() {
+            if moved && queue.waiting > 0 && queue.move_pin(ask.pin, grant.endpoint).is_some() {
                 self.serve(provider);
             }
         }
@@ -667,18 +748,26 @@ impl Inner {
     /// left waiting before. Only a moved pin can, and then a new pass starts.
     fn serve(&mut self, provider: i64) {
         self.pool.end_pauses(provider);
-        let Some(queue) = self.queues.get_mut(&provider) else {
+        let Self {
+            pool,
+            queues,
+            last_turn,
+            asked,
+        } = self;
+        let Some(queue) = queues.get_mut(&provider) else {
             return;
         };
-        self.last_turn += 1;
-        let mut pass = self.last_turn;
+        if queue.waiting == 0 {
+            return;
+        }
+        *last_turn += 1;
+        let mut pass = *last_turn;
         let mut after = Unbounded;
-        // How far the lanes were asked that went behind the others because of a slot.
-        let mut asked: HashMap<(Qos, i64), Turn> = HashMap::new();
+        asked.clear();
         while let Some((&lane, _)) = queue.lanes.range((after, Unbounded)).next() {
             after = Excluded(lane);
             let (class, _, tenant) = lane;
-            let next = queue.next_to_serve(lane, asked.get(&(class, tenant)), pass, &self.pool);
+            let next = queue.next_to_serve(lane, asked.get(&(class, tenant)), pass, pool);
             let Some((ticket, to)) = next else {
                 continue;
             };
@@ -686,24 +775,24 @@ impl Inner {
                 continue;
             };
             let ask = waiter.ask;
-            let (grant, moved) = self.pool.take(ask, self.pool.pin(ask), to);
+            let (grant, moved) = pool.take(ask, pool.pin(ask), to);
             _ = waiter.answer.send(Ok(grant)); // the receiver is alive, see `Waiter::answer`
-            self.last_turn += 1;
-            queue.count_slot(tenant, self.last_turn);
+            *last_turn += 1;
+            queue.count_slot(tenant, *last_turn);
             asked.insert((class, tenant), ticket.turn);
             if moved
                 && let Some(session) = queue.move_pin(ask.pin, grant.endpoint)
                 && session.passed == pass
             {
-                self.last_turn += 1;
-                pass = self.last_turn;
+                *last_turn += 1;
+                pass = *last_turn;
                 after = Unbounded;
                 asked.clear();
             }
         }
     }
 
-    fn release(&mut self, grant: Grant) {
+    fn release(&mut self, grant: Grant, has_degraded: &AtomicBool) {
         let Some(endpoint) = self.pool.endpoints.get_mut(&grant.endpoint) else {
             return; // removed, and the request held no slot
         };
@@ -719,6 +808,7 @@ impl Inner {
         let provider = endpoint.provider;
         if !endpoint.is_needed() {
             self.pool.endpoints.remove(&grant.endpoint);
+            self.pool.sync_health(has_degraded);
         }
         self.serve(provider);
     }
@@ -729,6 +819,15 @@ impl Health {
 
     const fn is_up(&self) -> bool {
         matches!(self, Self::Up { .. })
+    }
+
+    /// `(degraded, down)`: degraded is any state other than [`Self::UP`].
+    const fn flags(&self) -> (bool, bool) {
+        match self {
+            Self::Up { failures: 0 } => (false, false),
+            Self::Up { .. } => (true, false),
+            Self::Down { .. } => (true, true),
+        }
     }
 
     /// Healthy, or due for a trial of the tenant.
@@ -787,9 +886,44 @@ impl Endpoint {
 }
 
 impl Pool {
+    fn set_health(&mut self, degraded: usize, down: usize, has_degraded: &AtomicBool) {
+        let was_degraded = self.degraded > 0;
+        self.degraded = degraded;
+        self.down = down;
+        let is_degraded = degraded > 0;
+        if is_degraded != was_degraded {
+            has_degraded.store(is_degraded, Ordering::Release);
+        }
+    }
+
+    fn adjust_health(&mut self, was: (bool, bool), is: (bool, bool), has_degraded: &AtomicBool) {
+        if was == is {
+            return;
+        }
+        let degraded = self.degraded + usize::from(is.0) - usize::from(was.0);
+        let down = self.down + usize::from(is.1) - usize::from(was.1);
+        self.set_health(degraded, down, has_degraded);
+    }
+
+    fn sync_health(&mut self, has_degraded: &AtomicBool) {
+        let (mut degraded, mut down) = (0usize, 0usize);
+        for flags in self.endpoints.values().flat_map(|endpoint| {
+            std::iter::once(&endpoint.health)
+                .chain(endpoint.health_of.values())
+                .map(Health::flags)
+        }) {
+            degraded += usize::from(flags.0);
+            down += usize::from(flags.1);
+        }
+        self.set_health(degraded, down, has_degraded);
+    }
+
     /// Makes the provider's endpoints whose pause is over due for a trial. `true` if there are any
     /// new ones: then the queue must be served.
     fn end_pauses(&mut self, provider: i64) -> bool {
+        if self.down == 0 {
+            return false;
+        }
         let now = Instant::now();
         let mut ended = false;
         let endpoints = self.endpoints.values_mut();
@@ -900,10 +1034,7 @@ fn rendezvous(session: Option<SessionKey>, endpoint: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::pin,
-        sync::atomic::{AtomicU32, Ordering},
-    };
+    use std::{pin::pin, sync::atomic::AtomicU32};
 
     use futures_util::{FutureExt as _, poll};
     use tokio::{task::JoinSet, time::advance};
@@ -1040,7 +1171,7 @@ mod tests {
 
         /// How many lanes and sessions the queue holds.
         fn held(&self) -> [usize; 2] {
-            let queue = &self.balancer.0.lock().queues[&PROVIDER];
+            let queue = &self.balancer.inner.lock().queues[&PROVIDER];
             [queue.lanes.len(), queue.sessions.len()]
         }
 
@@ -1995,5 +2126,176 @@ mod tests {
             result.expect("served");
         }
         assert_eq!((setup.running(1), setup.waiting()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn health_flags_track_every_transition_and_never_skip_recovery() {
+        let setup = Setup::new(&[unlimited(1), unlimited(2)]);
+        let flags = || {
+            (
+                setup.balancer.has_degraded.load(Ordering::Acquire),
+                setup.balancer.inner.lock().pool.down > 0,
+            )
+        };
+        assert_eq!(flags(), (false, false));
+        setup.balancer.report(1, true, Instant::now());
+        assert_eq!(flags(), (false, false));
+
+        // Global 1 failure -> recovery -> 2 more failures must stay healthy.
+        setup.fail(1, 1);
+        assert_eq!(flags(), (true, false));
+        setup.balancer.report(1, true, Instant::now());
+        assert_eq!(flags(), (false, false));
+        setup.fail(1, 2);
+        assert_eq!(endpoint(&setup.now(&setup.on(0, 1))), Ok(1));
+
+        // 3 global failures -> Down; healthy report on another endpoint keeps flags set.
+        setup.fail(1, 1);
+        assert_eq!(flags(), (true, true));
+        setup.balancer.report(2, true, Instant::now());
+        assert_eq!(flags(), (true, true));
+        assert!(!setup.balancer.load(1).healthy);
+        setup.balancer.report_answer(1, None, true, Instant::now());
+        assert_eq!(flags(), (false, false));
+
+        // Per-tenant 1 failure -> recovery -> 2 more failures must stay healthy.
+        setup.answer(1, false);
+        assert_eq!(flags(), (true, false));
+        setup.answer(1, true);
+        assert_eq!(flags(), (false, false));
+        setup.answer(1, false);
+        setup.answer(1, false);
+        assert_eq!(endpoint(&setup.now(&setup.on(1, 1))), Ok(1));
+
+        // Per-tenant Down cleared by retain_tenants.
+        setup.answer(1, false);
+        assert_eq!(flags(), (true, true));
+        setup.balancer.retain_tenants(|tenant, _| tenant != 1);
+        assert_eq!(flags(), (false, false));
+
+        // refresh removing a degraded idle endpoint clears flags.
+        setup.fail(2, 1);
+        assert_eq!(flags(), (true, false));
+        setup.balancer.refresh(&catalog(&[unlimited(1)]));
+        assert_eq!(flags(), (false, false));
+
+        // refresh keeps an unavailable degraded/down endpoint until its last lease drops.
+        for failures in [1, 3] {
+            setup.balancer.refresh(&setup.catalog);
+            let lease = setup.now(&setup.on(0, 2));
+            setup.fail(2, failures);
+            let expected = (true, failures == 3);
+            assert_eq!(flags(), expected, "failures={failures}");
+            setup.balancer.refresh(&catalog(&[unlimited(1)]));
+            assert_eq!(flags(), expected, "still running, failures={failures}");
+            drop(lease);
+            assert_eq!(flags(), (false, false), "released, failures={failures}");
+        }
+
+        // Partial recovery across two endpoints leaves remaining degraded state set.
+        setup.balancer.refresh(&setup.catalog);
+        setup.fail(2, 1);
+        setup.fail(1, 3);
+        assert_eq!(flags(), (true, true));
+        setup.balancer.report(1, true, Instant::now());
+        assert_eq!(flags(), (true, false));
+        let lease = setup.now(&setup.on(0, 1));
+        setup.fail(1, 3);
+        setup.balancer.refresh(&catalog(&[unlimited(2)]));
+        assert_eq!(flags(), (true, true));
+        drop(lease);
+        assert_eq!(flags(), (true, false));
+        setup.balancer.report(2, true, Instant::now());
+        assert_eq!(flags(), (false, false));
+
+        // Partial recovery within one endpoint's health_of leaves remaining entries set.
+        setup.balancer.refresh(&setup.catalog);
+        setup.answer(1, false);
+        for _ in 0..3 {
+            setup.answer(2, false);
+        }
+        assert_eq!(flags(), (true, true));
+        setup.answer(1, true);
+        assert_eq!(flags(), (true, true));
+        setup.answer(1, false);
+        assert_eq!(flags(), (true, true));
+        setup.balancer.retain_tenants(|tenant, _| tenant != 2);
+        assert_eq!(flags(), (true, false));
+        setup.answer(1, true);
+        assert_eq!(flags(), (false, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_skips_drop_lock_when_resolved_and_cleans_up_otherwise() {
+        let setup = Setup::new(&[server(1)]);
+        let want = setup.want("");
+        let deadline = want.arrived + WAIT;
+
+        // Resolved waiter must not lock balancer.inner in Waiting::drop.
+        let running = setup.now(&want);
+        let waiting = setup
+            .balancer
+            .enter(&want, Qos::Normal)
+            .ok()
+            .expect("waits");
+        drop(running);
+        let handle = tokio::runtime::Handle::current();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let resolve = || {
+            let _entered = handle.enter();
+            let answer = waiting.answer(deadline).now_or_never().expect("ready");
+            _ = tx.send(answer);
+        };
+        std::thread::scope(|scope| {
+            let guard = setup.balancer.inner.lock();
+            scope.spawn(resolve);
+            let result = rx.recv_timeout(5 * SECOND);
+            drop(guard);
+            let answer = result.expect("Waiting::drop must not lock once resolved");
+            assert_eq!(endpoint(&setup.balancer.pick(answer)), Ok(1));
+        });
+
+        // Unresolved waiter dropped before answer() leaves queue and releases any sent grant.
+        let running = setup.now(&want);
+        let cancelled = setup
+            .balancer
+            .enter(&want, Qos::Normal)
+            .ok()
+            .expect("waits");
+        assert_eq!(setup.waiting(), 1);
+        drop(cancelled);
+        assert_eq!((setup.waiting(), setup.running(1)), (0, 1));
+
+        let uncollected = setup
+            .balancer
+            .enter(&want, Qos::Normal)
+            .ok()
+            .expect("waits");
+        drop(running);
+        assert_eq!((setup.waiting(), setup.running(1)), (0, 1));
+        drop(uncollected);
+        assert_eq!((setup.waiting(), setup.running(1)), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_uses_initial_recovery_and_rechecks_after_first_pause() {
+        let setup = Setup::new(&[server(1), server(2), server(3)]);
+        let (_on_1, _on_3) = (setup.now(&setup.on(9, 1)), setup.now(&setup.on(9, 3)));
+        setup.fail(1, 3);
+        advance(5 * SECOND).await;
+        setup.fail(2, 3);
+        advance(5 * SECOND).await;
+
+        let want = setup.of(1);
+        let waiting = setup
+            .balancer
+            .enter(&want, Qos::Normal)
+            .ok()
+            .expect("waits");
+
+        // Endpoint 1 wakes first at t=30s while still full; waiter re-checks and gets 2 at t=35s.
+        let answer = waiting.answer(want.arrived + 40 * SECOND).await;
+        assert_eq!(endpoint(&setup.balancer.pick(answer)), Ok(2));
+        assert_eq!(want.arrived.elapsed(), 25 * SECOND);
     }
 }
