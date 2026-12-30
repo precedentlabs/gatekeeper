@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod http;
 pub mod join;
 pub mod keys;
+pub mod limits;
 pub mod profile;
 pub mod session;
 pub mod tunnel;

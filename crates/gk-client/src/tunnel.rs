@@ -31,9 +31,9 @@ use crate::{
 /// How long a local connection waits for the tunnel before it gets [`UNAVAILABLE`].
 const TUNNEL_WAIT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
-/// As many as the server allows channels. More wait in the listen backlog, so that they do not
-/// use up the file descriptors that a reconnect needs.
-const MAX_CONNECTIONS: usize = 256;
+/// One less than the server allows channels: that one is for the client's own request. More wait
+/// in the listen backlog, so that they do not use up the file descriptors that a reconnect needs.
+const MAX_CONNECTIONS: usize = 255;
 /// How long to read the rest of a request that has its reply; closing earlier could discard it.
 const LINGER: Duration = Duration::from_secs(5);
 /// A session that ends sooner does not start the backoff over.
@@ -92,12 +92,23 @@ impl TunnelState {
 }
 
 /// The current connection, while there is one.
-type Current = Option<Arc<Session>>;
+pub(super) type Current = Option<Arc<Session>>;
+
+/// Tells who follows the connection about it. Dropped with the tunnel, it takes back the last one:
+/// a receiver would keep that open.
+struct Publisher(watch::Sender<Current>);
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
 
 /// A running tunnel. Dropping it ends it; [`Tunnel::stop`] also waits for that.
 pub struct Tunnel {
     state: watch::Sender<TunnelState>,
-    session: watch::Receiver<Current>,
+    pub(super) session: watch::Receiver<Current>,
+    pub(super) is_service: bool,
     local_addr: Option<SocketAddr>,
     task: Option<AbortOnDropHandle<()>>,
 }
@@ -107,6 +118,8 @@ impl Tunnel {
     /// [`Tunnel::state`]. Must be called in a Tokio runtime.
     pub fn start(profile: Profile, key: Arc<PrivateKey>) -> Self {
         let (current, session) = watch::channel(None);
+        let current = Publisher(current);
+        let is_service = profile.is_service();
         let addr = SocketAddr::new(profile.bind_addr, profile.bind_port);
         match bind(addr) {
             Ok((listener, local_addr)) => {
@@ -115,6 +128,7 @@ impl Tunnel {
                 Self {
                     state,
                     session,
+                    is_service,
                     local_addr: Some(local_addr),
                     task: Some(AbortOnDropHandle::new(task)),
                 }
@@ -128,6 +142,7 @@ impl Tunnel {
                 Self {
                     state: watch::Sender::new(TunnelState::failed(&error)),
                     session,
+                    is_service,
                     local_addr: None,
                     task: None,
                 }
@@ -216,18 +231,18 @@ async fn run(
     listener: TcpListener,
     profile: Profile,
     key: Arc<PrivateKey>,
-    current: watch::Sender<Current>,
+    current: Publisher,
     state: watch::Sender<TunnelState>,
 ) {
     let mut connections = JoinSet::new();
     let failure = {
-        let mut connected = pin!(stay_connected(&profile, &key, &current, &state));
+        let mut connected = pin!(stay_connected(&profile, &key, &current.0, &state));
         loop {
             tokio::select! {
                 failure = &mut connected => break failure,
                 accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => match accepted {
                     Ok((local, peer)) => {
-                        connections.spawn(serve(local, peer, current.subscribe()));
+                        connections.spawn(serve(local, peer, current.0.subscribe()));
                     }
                     Err(error) => {
                         tracing::warn!(%error, "accepting a local connection failed");
@@ -312,7 +327,8 @@ async fn serve(mut local: TcpStream, peer: SocketAddr, mut current: watch::Recei
             Err(_) => {
                 let refused = local.write_all(UNAVAILABLE).await;
                 finish(local, refused).await;
-                // The server may still open the channel, and then keeps it until it is closed.
+                // The server may still open the channel. Until then this counts as a connection,
+                // so that a server that answers nothing does not collect more and more of them.
                 if let Ok(channel) = opening.await {
                     let _ = channel.close().await;
                 }
@@ -325,7 +341,7 @@ async fn serve(mut local: TcpStream, peer: SocketAddr, mut current: watch::Recei
 }
 
 /// Waits for a usable session. `None` when the tunnel has failed.
-async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
+pub(super) async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
     current
         .wait_for(|current| {
             current

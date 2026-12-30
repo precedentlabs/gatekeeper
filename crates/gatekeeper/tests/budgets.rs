@@ -209,6 +209,8 @@ async fn a_shared_group_limit_shows_the_groups_use_to_each_member() {
     for name in ["alice", "bob"] {
         let member = gateway.server.connect(name, false).await;
         assert_eq!(get(&member, "me/budgets").await, rows, "{name}");
+        let followed = member.tunnel.limits().next().await;
+        assert_eq!(json!(followed), rows, "{name}, as the desktop app asks");
     }
     gateway.stop().await;
 }

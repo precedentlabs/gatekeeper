@@ -61,7 +61,7 @@ pub(super) struct Server<'a> {
 
 /// Dropping it closes the connection.
 pub(super) struct Session {
-    handle: client::Handle<Handler>,
+    handle: Arc<client::Handle<Handler>>,
     algorithms: Arc<OnceLock<Algorithms>>,
     ended: CancellationToken,
     _close: DropGuard,
@@ -111,7 +111,7 @@ impl Session {
             .await?
         {
             AuthResult::Success => Ok(Self {
-                handle,
+                handle: Arc::new(handle),
                 algorithms,
                 ended,
                 _close: close,
@@ -134,21 +134,55 @@ impl Session {
     }
 
     /// Opens a channel to `host` in the server; `originator` is who asked for it. A channel stays
-    /// open until it is closed; dropping it, or this future, does not do that.
+    /// open until it is closed; dropping it does not do that. When this future is dropped, the
+    /// channel is closed as soon as the server opens it.
     pub(super) async fn open(
         &self,
         host: &str,
         originator: SocketAddr,
     ) -> Result<Channel<Msg>, Box<russh::Error>> {
-        self.handle
-            .channel_open_direct_tcpip(
-                host,
-                TUNNEL_PORT,
-                originator.ip().to_string(),
-                originator.port().into(),
-            )
-            .await
-            .map_err(Box::new)
+        let handle = Arc::clone(&self.handle);
+        let (host, address) = (host.to_owned(), originator.ip().to_string());
+        let port = originator.port().into();
+        let opening = async move {
+            handle
+                .channel_open_direct_tcpip(host, TUNNEL_PORT, address, port)
+                .await
+        };
+        Opening(Some(Box::pin(opening))).await.map_err(Box::new)
+    }
+}
+
+type Opened = Result<Channel<Msg>, russh::Error>;
+
+/// A channel that the server is asked to open, which cannot be taken back. Dropped before the
+/// answer, it leaves behind a task that closes the channel once it is open.
+struct Opening(Option<Pin<Box<dyn Future<Output = Opened> + Send>>>);
+
+impl Future for Opening {
+    type Output = Opened;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Opened> {
+        let Some(opening) = &mut self.0 else {
+            return Poll::Pending;
+        };
+        let opened = ready!(opening.as_mut().poll(cx));
+        self.0 = None;
+        Poll::Ready(opened)
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let Some(opening) = self.0.take() else {
+            return;
+        };
+        // Detached: it ends with the connection, which it does not keep open.
+        tokio::spawn(async {
+            if let Ok(channel) = opening.await {
+                let _ = channel.close().await;
+            }
+        });
     }
 }
 

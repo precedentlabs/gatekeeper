@@ -12,12 +12,14 @@ use gk_client::{
     ClientError,
     join::{NewProfile, default_name, join, look_up},
     keys::load_key,
+    limits::LimitsWatch,
     profile::{Profile, Profiles},
     tunnel::{Tunnel, TunnelState},
 };
 use gk_proto::{
     invite::{Invite, InviteFor, is_valid_address},
     join::Person,
+    limits::MonthlyLimit,
     login, username,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +55,11 @@ pub enum Change {
     Status(Status),
     /// A connection was added, edited or deleted.
     Profiles,
+    /// The monthly limits of a connection, as the server has just answered.
+    Limits {
+        id: String,
+        limits: Vec<MonthlyLimit>,
+    },
 }
 
 /// What an invite says, for the user to check. The code stays here.
@@ -165,13 +172,16 @@ type RunningTunnels = tokio::sync::Mutex<HashMap<String, Running>>;
 
 struct Running {
     tunnel: Tunnel,
-    /// Publishes the states of `tunnel` and ends with it.
+    /// Publishes the states and the monthly limits of `tunnel` and ends with it.
     watcher: JoinHandle<()>,
 }
 
 impl Running {
     fn new(id: String, tunnel: Tunnel, board: Arc<Board>) -> Self {
-        let watcher = tokio::spawn(watch(id, tunnel.state(), board));
+        let (state, limits) = (tunnel.state(), tunnel.limits());
+        let watcher = tokio::spawn(async move {
+            tokio::join!(watch(&id, state, &board), watch_limits(&id, limits, &board));
+        });
         Self { tunnel, watcher }
     }
 
@@ -183,13 +193,20 @@ impl Running {
     }
 }
 
-async fn watch(id: String, mut state: watch::Receiver<TunnelState>, board: Arc<Board>) {
+async fn watch(id: &str, mut state: watch::Receiver<TunnelState>, board: &Board) {
     loop {
         let current = state.borrow_and_update().clone();
-        board.publish(&id, current, false).await;
+        board.publish(id, current, false).await;
         if state.changed().await.is_err() {
             return;
         }
+    }
+}
+
+async fn watch_limits(id: &str, mut watch: LimitsWatch, board: &Board) {
+    while let Some(limits) = watch.next().await {
+        let id = id.to_owned();
+        board.announce(Change::Limits { id, limits }).await;
     }
 }
 
@@ -206,14 +223,16 @@ impl Connections {
     }
 
     pub async fn list(&self) -> Result<Vec<Connection>, AppError> {
-        let connections = self.profiles().await?.into_iter().map(|profile| {
-            let is_service = matches!(login::parse(&profile.username), Some((login::SERVICE, _)));
-            Connection {
-                url: (!is_service).then(|| format!("{}/v1", profile.base_url(profile.bind_port))),
+        let connections = self
+            .profiles()
+            .await?
+            .into_iter()
+            .map(|profile| Connection {
+                url: (!profile.is_service())
+                    .then(|| format!("{}/v1", profile.base_url(profile.bind_port))),
                 status: self.board.status(&profile.id),
                 profile,
-            }
-        });
+            });
         Ok(connections.collect())
     }
 

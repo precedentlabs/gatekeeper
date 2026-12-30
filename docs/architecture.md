@@ -75,6 +75,7 @@ None. The pinned seams below take its place.
 | `tunnel.rs` | Listener, reconnect loop, status |
 | `backoff.rs` | Delay sequence |
 | `join.rs` | Preview of an invite and join exchange, `default_name` |
+| `limits.rs` | `LimitsWatch`: asks for the monthly limits after each connect and every 5 minutes |
 
 **`crates/gatekeeper/src/`** (lib plus a thin `main.rs`; `tests/` needs the lib target)
 
@@ -152,7 +153,7 @@ None. The pinned seams below take its place.
 | `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value. `WholeNumberField`: a whole number in a range. The caller's monthly limits: `Banner` above every page, `MonthlyLimits` on the overview; `Meter`, the bar of a limit; `view.ts`, how a limit and its state look and read |
 | `web/src/end-date/` | `EndDateField`: the last day of an access that ends, a user's or a tenant's, and `endsAt`, the time it stands for; `isOver`, whether an end date has come |
 | `desktop/src/` | Connections, add, edit |
-| `desktop/src-tauri/src/{main,commands,connections,error,tray,window,secrets}.rs` | Commands, tunnels and profiles, tray, close behaviour, keychain |
+| `desktop/src-tauri/src/{main,commands,connections,error,notices,tray,window,secrets}.rs` | Commands, tunnels and profiles, notices of monthly limits, tray, close behaviour, keychain |
 | `e2e/` | Playwright against the demo server, screenshots |
 
 ---
@@ -1082,7 +1083,7 @@ impl LimitsWatch { pub async fn next(&mut self) -> Option<Vec<MonthlyLimit>>; } 
 // desktop
 pub enum Change { Status(Status), Profiles, Limits { id: String, limits: Vec<MonthlyLimit> } }
 impl Notices { pub fn open(dir: &Path) -> Self;
-    pub fn due<'a>(&mut self, server: &Fingerprint, limits: &'a [MonthlyLimit]) -> Vec<&'a MonthlyLimit>; } // recorded before it returns
+    pub fn due<'a>(&mut self, server: &Fingerprint, tenant: &str, limits: &'a [MonthlyLimit]) -> Vec<&'a MonthlyLimit>; } // recorded before it returns
 ```
 
 `Profile.username` holds the whole login (`acme/alice`); the profile file keeps its fields.
@@ -1158,7 +1159,7 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R1 | Saving a policy deletes and inserts its blocks; a foreign key would erase the month | `monthly_use` has no foreign keys |
 | R2 | Rate limit of joins counts before the outcome is known | Check whether the source is full before, count after a failure |
 | R4 | Retry of a join could take a second seat | Retry only before the code of `POST /join` was sent |
-| R5 | A lost notification or a repeated one | The desktop records first (`notified.json`: host fingerprint, limit id, state, month end), then shows; the banner is the reliable place |
+| R5 | A lost notification or a repeated one | The desktop records first (`notified.json`: host fingerprint, tenant, limit id, state, month end; this and last month are kept, at most 1,000 per server and tenant), then shows; the banner is the reliable place |
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |

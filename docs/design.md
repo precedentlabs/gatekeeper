@@ -37,7 +37,7 @@ Latest stable versions, read from crates.io, npm, rust-lang.org and nodejs.org o
 | HTTP | tokio 1.55.1, tokio-util 0.7.20, axum 0.8.9, hyper 1.13.1, hyper-util 0.1.22, http 1.6.0, http-body-util 0.1.5, tower 0.5.3, tower-http 0.7.1, reqwest 0.13.5, bytes 1.12.2, futures-util 0.3.34 |
 | Data | rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, indexmap 2.15.0, moka 0.12.16, arc-swap 1.9.5, jiff 1.1.1, toml 1.2.3 |
 | App | clap 4.6.10, directories 6.0.0, keyring 4.2.0, rust-embed 8.14.0, tracing 0.1.45, tracing-subscriber 0.3.24, thiserror 2.0.27, anyhow 1.0.105, tempfile 3.27.0 (tests) |
-| Desktop | tauri 2.13.1, tauri-build 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-single-instance 2.5.5, @tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.1, @tauri-apps/plugin-autostart 2.7.0 |
+| Desktop | tauri 2.13.1, tauri-build 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-notification 2.8.1, tauri-plugin-single-instance 2.5.5, @tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.1, @tauri-apps/plugin-autostart 2.7.0 |
 | UI | react and react-dom 19.3.1, typescript 7.1.2, vite 8.4.6, @vitejs/plugin-react 6.4.0, tailwindcss and @tailwindcss/vite 4.3.5, shadcn 4.24.1, @xyflow/react 13.1.0, @dagrejs/dagre 3.1.5, @tanstack/react-query 5.109.0, react-router 8.5.5, recharts 3.11.3, lucide-react 1.96.0, vitest 5.1.2, @playwright/test 1.66.1 |
 
 Features: russh `default-features = false`, `["aws-lc-rs","cipher-aes-gcm","kex-mlkem-nistp","key-mldsa","key-encryption"]`; reqwest `default-features = false`, `["rustls","http2","stream"]`; rusqlite `bundled`; serde_json `raw_value`; indexmap `serde`; moka `sync`; tauri `tray-icon`. russh must never go below 0.67.1: 0.67.0 fixed pre-auth denial-of-service advisories.
@@ -134,7 +134,7 @@ A model has one set of prices, whichever endpoint serves it: integer micro-USD p
 **`gk-client`:** `Profile { id, name, server_host, server_port, host_fingerprint, username, key_path, bind_addr, bind_port, is_admin, connect_on_start }` in `<config dir>/gatekeeper/client.toml`, keys in `keys/` beside it; `client.lock` guards changes to the file. States: `Disconnected, Connecting, Connected, Reconnecting{attempt, next_in}, Failed{reason}`.
 
 - The local listener binds first and stays bound while reconnecting. A connection arriving while the tunnel is down waits up to 30 s, then receives a plain `HTTP/1.1 503`.
-- Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and copies both ways; when the server has answered and closed, the rest of an upload is drained so that the answer is readable. At most 256 local connections at once; more wait in the listen backlog. The client never parses what local programs send. It speaks HTTP only on channels it opened itself: joining, and asking for the monthly limits (step 15).
+- Each local TCP connection opens one `direct-tcpip` channel to `gatekeeper:80` and copies both ways; when the server has answered and closed, the rest of an upload is drained so that the answer is readable. At most 255 local connections at once, so that one channel of the server's 256 stays for that request; more wait in the listen backlog. The client never parses what local programs send. It speaks HTTP only on channels it opened itself: joining, and asking for the monthly limits (step 15).
 - Backoff 1, 2, 4 ... 30 s with jitter; it starts over only after a session of at least 30 s. Keepalive every 15 s, 2 misses means reconnect. A connection that takes no data for 60 s, or a server that sends more than 64 MiB while it takes none, also means reconnect.
 - Wrong host key, rejected login or a server without the required algorithms (such as a plain OpenSSH server): `Failed` with the reason, no retry. A connection lost during login (russh reports a failure with empty `remaining_methods`) is a reconnect, not a rejection. Port in use: `Failed` with "Port N is already in use".
 
@@ -317,7 +317,7 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 
 ### 10. Desktop app
 
-Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart` and `single-instance`. Rust side calls `gk-client`; the web view never touches keys or the network.
+Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart`, `single-instance` and `notification` (called from Rust only). Rust side calls `gk-client`; the web view never touches keys or the network.
 
 - **Main window:** list of connections with status dot and local URL; Connect, Disconnect, Copy URL, Open dashboard (system browser).
 - **Add connection:** paste an invite; the app asks the server and shows "You are joining <organization>" and the login name. For a seat code the user also enters first name, last name and login name; a login name that is taken is asked again and uses no seat. An admin invite asks for a passphrase. "More settings", closed at first, holds server and fingerprint, connection name, optional passphrase, local address and port; it opens by itself when a message is about one of them. A server that cannot be reached: "The server <host> cannot be reached. Check your internet connection or ask whoever sent you the invite."
@@ -326,7 +326,7 @@ Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript f
 - **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Copy agent skill URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
 - Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
 - Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite` (asks the server), `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url` (the base URL or the skill URL), `open_dashboard`; event `tunnel-status`.
-- **Notifications:** a system notification when a monthly limit of a connected connection reaches its warning level and when it is used up, once per limit, state and month, also across restarts (step 15).
+- **Notifications:** a system notification when a monthly limit of a connected connection reaches its warning level and when it is used up, once per limit, state and month, also across restarts (step 15). More than three that are due at once are told in one. What a server can have recorded is bounded: at most 1,000 notices per server and tenant, the oldest forgotten first; a limit with an `id` over 200 characters is ignored.
 - A service admin's connection has no "Copy URL" and no skill URL.
 - If the keychain is unavailable, ask for the passphrase on each connect.
 

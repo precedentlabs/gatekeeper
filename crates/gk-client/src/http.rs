@@ -33,10 +33,8 @@ struct RefusalDetail {
 
 /// Sends `method path`, with `body` as JSON, to `host` in the server and decodes the answer of a
 /// 200. The server's error answer is [`ClientError::Refused`], anything else that cannot be
-/// decoded or shown [`ClientError::UnexpectedReply`].
-///
-/// A channel that the server opens only after the time limit stays open until `session` is
-/// dropped.
+/// decoded or shown [`ClientError::UnexpectedReply`]. The channel is closed afterwards, also when
+/// this future is dropped.
 pub(super) async fn exchange<T: DeserializeOwned>(
     session: &Session,
     host: &str,

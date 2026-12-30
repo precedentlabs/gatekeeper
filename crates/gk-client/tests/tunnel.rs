@@ -19,14 +19,14 @@ use gk_proto::{
     join::Person,
 };
 use harness::{
-    Mode, TestServer, connect, in_time, is_connected, is_failed, is_reconnecting, key_files,
-    reached, read_all, skip, start,
+    Mode, TestServer, channels_ended, connect, in_time, is_connected, is_failed, is_reconnecting,
+    key_files, next_used, reached, read_all, skip, start,
 };
 use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    time::{Instant, pause, sleep, timeout},
+    time::{Instant, pause, resume, sleep, timeout},
 };
 
 const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\n";
@@ -41,6 +41,7 @@ pub mod harness {
     };
 
     use gk_client::{
+        limits::LimitsWatch,
         profile::Profile,
         tunnel::{Tunnel, TunnelState},
     };
@@ -65,6 +66,9 @@ pub mod harness {
         Serve,
         /// Reads a little on `gatekeeper:80`, then answers with [`EARLY_ANSWER`] and closes.
         AnswerEarly,
+        /// Answers each request on `gatekeeper:80` with [`TestServer::answer`]; never while that
+        /// is empty.
+        Answer,
         /// Logs in, then refuses every channel.
         RefuseChannels,
         /// Logs in, then does nothing more from a channel open until [`TestServer::release`].
@@ -88,6 +92,8 @@ pub mod harness {
         /// SSH user names of the logins.
         pub(super) logins: Vec<String>,
         pub(super) join_request: String,
+        /// The first lines of the requests to `gatekeeper:80` in [`Mode::Answer`].
+        pub(super) requests: Vec<String>,
     }
 
     pub(super) struct TestServer {
@@ -96,11 +102,12 @@ pub mod harness {
         pub(super) mode: watch::Sender<Mode>,
         pub(super) seen: Arc<Mutex<Seen>>,
         pub(super) answer: Arc<Mutex<String>>,
-        /// How many connections `Stall` and `HoldChannelOpen` hold now.
+        /// How many connections `Stall`, `HoldChannelOpen` and `Answer` without one hold now.
         pub(super) stalled: watch::Receiver<usize>,
         pub(super) release: Arc<Notify>,
         /// How many channels to `gatekeeper:80` have ended.
         pub(super) ended_channels: watch::Receiver<usize>,
+        pub(super) open_connections: watch::Receiver<usize>,
     }
 
     impl TestServer {
@@ -123,6 +130,7 @@ pub mod harness {
             let (mode, mode_changes) = watch::channel(mode);
             let (stalling, stalled) = watch::channel(0);
             let (channel_ends, ended_channels) = watch::channel(0);
+            let (open, open_connections) = watch::channel(0);
             let seen = Arc::default();
             let answer = Arc::default();
             let release = Arc::default();
@@ -135,7 +143,7 @@ pub mod harness {
                 channel_ends,
             };
             // Ends with the runtime of the test.
-            tokio::spawn(accept_all(listener, Arc::new(config), handler));
+            tokio::spawn(accept_all(listener, Arc::new(config), handler, open));
             Self {
                 addr,
                 fingerprint,
@@ -145,6 +153,7 @@ pub mod harness {
                 stalled,
                 release,
                 ended_channels,
+                open_connections,
             }
         }
 
@@ -165,18 +174,26 @@ pub mod harness {
         }
     }
 
-    async fn accept_all(listener: TcpListener, config: Arc<server::Config>, handler: Handler) {
+    async fn accept_all(
+        listener: TcpListener,
+        config: Arc<server::Config>,
+        handler: Handler,
+        open: watch::Sender<usize>,
+    ) {
         loop {
             let (stream, _) = listener.accept().await.expect("accepted");
             handler.seen.lock().connections += 1;
             let mut mode = handler.mode.clone();
             mode.mark_unchanged();
             let serving = serve(Arc::clone(&config), stream, handler.clone());
+            let open = open.clone();
+            open.send_modify(|count| *count += 1);
             tokio::spawn(async move {
                 tokio::select! {
                     () = serving => {}
                     _ = mode.changed() => {}
                 }
+                open.send_modify(|count| *count -= 1);
             });
         }
     }
@@ -254,8 +271,7 @@ pub mod harness {
             match (host, port) {
                 ("gatekeeper", 80) => {
                     reply.accept().await;
-                    let ends = self.channel_ends.clone();
-                    tokio::spawn(serve_channel(channel.into_stream(), mode, ends));
+                    tokio::spawn(self.clone().serve_channel(channel.into_stream(), mode));
                 }
                 ("join", 80) => {
                     reply.accept().await;
@@ -269,13 +285,35 @@ pub mod harness {
         }
     }
 
-    async fn serve_channel(channel: ChannelStream<Msg>, mode: Mode, ends: watch::Sender<usize>) {
-        if mode == Mode::AnswerEarly {
-            Box::pin(answer_early(channel)).await;
-        } else {
-            echo(channel).await;
+    impl Handler {
+        async fn serve_channel(self, channel: ChannelStream<Msg>, mode: Mode) {
+            match mode {
+                Mode::AnswerEarly => Box::pin(answer_early(channel)).await,
+                Mode::Answer => self.answer_request(channel).await,
+                _ => echo(channel).await,
+            }
+            self.channel_ends.send_modify(|count| *count += 1);
         }
-        ends.send_modify(|count| *count += 1);
+
+        /// Returns once the client has closed the channel.
+        async fn answer_request(&self, mut channel: ChannelStream<Msg>) {
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                let next = channel.read_u8().await.expect("a whole head");
+                request.push(next.into());
+            }
+            let line = request.lines().next().unwrap_or_default().to_owned();
+            self.seen.lock().requests.push(line);
+            let answer = self.answer.lock().clone();
+            let is_held = usize::from(answer.is_empty());
+            if is_held == 0 {
+                channel.write_all(answer.as_bytes()).await.expect("sent");
+            }
+            self.stalling.send_modify(|count| *count += is_held);
+            // An end of the connection counts too.
+            let _ = channel.read_to_end(&mut Vec::new()).await;
+            self.stalling.send_modify(|count| *count -= is_held);
+        }
     }
 
     /// Echoes until the end of the input, then still says goodbye.
@@ -358,6 +396,18 @@ pub mod harness {
             .await
             .expect("readable");
         text
+    }
+
+    pub(super) async fn next_used(limits: &mut LimitsWatch) -> u64 {
+        let limits = in_time("the limits", limits.next()).await;
+        limits.expect("the tunnel runs")[0].used
+    }
+
+    /// Waits until the client has closed `count` channels in all.
+    pub(super) async fn channels_ended(server: &mut TestServer, count: usize) {
+        let ended = server.ended_channels.wait_for(|ended| *ended == count);
+        let ended = in_time(&format!("the end of channel {count}"), ended).await;
+        ended.expect("the server runs");
     }
 
     pub(super) const fn is_connected(state: &TunnelState) -> bool {
@@ -447,7 +497,7 @@ async fn an_answer_in_the_middle_of_an_upload_is_readable() {
 }
 
 #[tokio::test]
-async fn at_most_256_local_connections_are_served_at_once() {
+async fn at_most_255_local_connections_are_served_at_once() {
     async fn echoes(local: &mut TcpStream) {
         local.write_all(b"x").await.expect("sent");
         let echoed = in_time("the echo", local.read_u8()).await;
@@ -456,8 +506,8 @@ async fn at_most_256_local_connections_are_served_at_once() {
 
     let server = TestServer::start(Mode::Serve).await;
     let tunnel = start(server.profile());
-    let mut served = Vec::with_capacity(256);
-    for _ in 0..256 {
+    let mut served = Vec::with_capacity(255);
+    for _ in 0..255 {
         let mut local = connect(&tunnel).await;
         echoes(&mut local).await;
         served.push(local);
@@ -465,8 +515,8 @@ async fn at_most_256_local_connections_are_served_at_once() {
     let mut waiting = connect(&tunnel).await;
     waiting.write_all(b"y").await.expect("queued");
     let early = timeout(Duration::from_millis(300), waiting.read_u8()).await;
-    assert!(early.is_err(), "served as number 257: {early:?}");
-    let mut done = served.pop().expect("256 of them");
+    assert!(early.is_err(), "served as number 256: {early:?}");
+    let mut done = served.pop().expect("255 of them");
     done.shutdown().await.expect("half closed");
     assert_eq!(read_all(&mut done).await, "goodbye");
     let echoed = in_time("the echo", waiting.read_u8()).await;
@@ -965,4 +1015,123 @@ async fn a_look_at_an_invite_tells_whose_it_is() {
         };
         assert_eq!(organization, expected, "{reply}");
     }
+}
+
+/// An answer with one limit of which `used` is used.
+fn limits_answer(used: u64) -> String {
+    let limit = format!(
+        r#"{{"id":"b:user:7:budget","source":"policy","name":"Team","kind":"budget",
+            "shared":false,"limit":100,"used":{used},"month":"2027-01",
+            "resets_at":1801440000000,"warn_percent":80,"state":"ok"}}"#
+    );
+    answer("200 OK", &format!("[{limit}]"))
+}
+
+#[tokio::test]
+async fn the_limits_are_asked_after_each_connect_and_every_5_minutes() {
+    let mut server = TestServer::start(Mode::Answer).await;
+    *server.answer.lock() = limits_answer(1);
+    let tunnel = start(server.profile());
+    let mut limits = tunnel.limits();
+    assert_eq!(next_used(&mut limits).await, 1);
+    channels_ended(&mut server, 1).await;
+
+    let early = async {
+        skip(Duration::from_secs(290)).await;
+        timeout(Duration::from_millis(300), limits.next()).await
+    };
+    assert!(early.await.is_err(), "asked again before 5 minutes");
+    *server.answer.lock() = answer(
+        "403 Forbidden",
+        r#"{"error":{"message":"No.","code":"forbidden"}}"#,
+    );
+    let refused_then_answered = async {
+        skip(Duration::from_secs(10)).await;
+        channels_ended(&mut server, 2).await;
+        *server.answer.lock() = limits_answer(3);
+        skip(Duration::from_secs(300)).await;
+    };
+    // 310 of these seconds are skipped.
+    let answered = timeout(Duration::from_secs(330), limits.next());
+    let (answered, ()) = tokio::join!(answered, refused_then_answered);
+    let used = answered.expect("in time").expect("the tunnel runs")[0].used;
+    assert_eq!(used, 3, "a refusal is not the end");
+    channels_ended(&mut server, 3).await;
+
+    server.mode.send_replace(Mode::Down);
+    reached(&tunnel, "lost", is_reconnecting).await;
+    *server.answer.lock() = limits_answer(4);
+    server.mode.send_replace(Mode::Answer);
+    assert_eq!(next_used(&mut limits).await, 4, "after a reconnect");
+    let request = "GET /gatekeeper/api/me/budgets HTTP/1.1";
+    assert_eq!(server.seen.lock().requests, [request; 4]);
+}
+
+#[tokio::test]
+async fn a_request_for_limits_without_an_answer_leaves_no_channel_and_holds_up_no_stop() {
+    for mode in [Mode::Answer, Mode::HoldChannelOpen] {
+        let mut server = TestServer::start(mode).await;
+        let tunnel = start(server.profile());
+        let mut limits = tunnel.limits();
+        let unanswered = async {
+            let held = server.stalled.wait_for(|count| *count == 1);
+            in_time("the request", held).await.expect("the server runs");
+            // The time limit passes before the server opens the channel: with the clock paused,
+            // the client's timer fires before the longer one of the test.
+            pause();
+            sleep(Duration::from_secs(21)).await;
+            resume();
+            server.release.notify_one();
+            channels_ended(&mut server, 1).await;
+        };
+        tokio::select! {
+            _ = limits.next() => panic!("{mode:?}: no answer was sent"),
+            () = unanswered => {}
+        }
+        assert!(is_connected(&tunnel.state().borrow()), "{mode:?}");
+        tunnel.stop().await;
+        assert_eq!(in_time("the end", limits.next()).await, None, "{mode:?}");
+    }
+
+    let mut server = TestServer::start(Mode::Answer).await;
+    // One that is waiting for an answer, and one that nobody waits for.
+    let tunnel = start(server.profile());
+    let (mut waiting, _idle) = (tunnel.limits(), tunnel.limits());
+    let stopped = async {
+        let held = server.stalled.wait_for(|count| *count == 1);
+        held.await.expect("the server runs");
+        tunnel.stop().await;
+    };
+    let both = async { tokio::join!(waiting.next(), stopped) };
+    let (over, ()) = in_time("the stop", both).await;
+    assert_eq!(over, None);
+    let closed = server.open_connections.wait_for(|count| *count == 0);
+    let closed = in_time("the end of the connection", closed).await;
+    closed.expect("the server runs");
+}
+
+#[tokio::test]
+async fn a_service_admin_is_not_asked_for_limits() {
+    let server = TestServer::start(Mode::Answer).await;
+    *server.answer.lock() = answer("200 OK", "[]");
+    let tunnel = start(Profile {
+        username: "service/anna".to_owned(),
+        ..server.profile()
+    });
+    let mut limits = tunnel.limits();
+    let connected = async {
+        reached(&tunnel, "connected", is_connected).await;
+        // Its channel is opened after one for the limits would be.
+        let mut local = connect(&tunnel).await;
+        let request = b"GET /other HTTP/1.1\r\n\r\n";
+        local.write_all(request).await.expect("sent");
+        local.read_u8().await.expect("an answer");
+    };
+    tokio::select! {
+        answered = limits.next() => panic!("{answered:?}"),
+        () = connected => {}
+    }
+    assert_eq!(server.seen.lock().requests, ["GET /other HTTP/1.1"]);
+    tunnel.stop().await;
+    assert_eq!(in_time("the end", limits.next()).await, None);
 }

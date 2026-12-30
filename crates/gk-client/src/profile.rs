@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gk_proto::private_file;
+use gk_proto::{login, private_file};
 use russh::keys::ssh_key::Fingerprint;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,11 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Whether the login is a service admin's, who may use no model and has no monthly limits.
+    pub fn is_service(&self) -> bool {
+        matches!(login::parse(&self.username), Some((login::SERVICE, _)))
+    }
+
     /// How programs on this computer reach the tunnel that listens on `port`. The server answers
     /// to local names only, so a listener on all addresses is named by its loopback address.
     pub fn base_url(&self, port: u16) -> String {
