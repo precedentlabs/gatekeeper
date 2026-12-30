@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Changed
 
 - **Breaking:** The data of 0.1.0 and 0.2.0 cannot be taken over. Move `gatekeeper.toml` and the `data` folder away, run `gatekeeper init`, which now needs `--organization`, install the new version of the program or desktop app on every computer, and invite everyone again.
