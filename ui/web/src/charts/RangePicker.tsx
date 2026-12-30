@@ -20,9 +20,14 @@ export function rangeLabel(range: Range): string {
   return `${day(range.from)} to ${day(range.to)}`;
 }
 
-type RangePickerProps = { value: Range; onChange: (range: Range) => void };
+type RangePickerProps = {
+  value: Range;
+  onChange: (range: Range) => void;
+  /** Leaves out the span cut into hours, for reports that have whole days only. */
+  daysOnly?: boolean;
+};
 
-export function RangePicker({ value, onChange }: RangePickerProps) {
+export function RangePicker({ value, onChange, daysOnly }: RangePickerProps) {
   const choose = (choice: string) => {
     if (choice !== "custom") return onChange(choice as keyof typeof PRESETS);
     const { from } = resolveRange("7d", Date.now());
@@ -36,11 +41,13 @@ export function RangePicker({ value, onChange }: RangePickerProps) {
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          {Object.entries(PRESETS).map(([preset, label]) => (
-            <SelectItem key={preset} value={preset}>
-              {label}
-            </SelectItem>
-          ))}
+          {Object.entries(PRESETS)
+            .filter(([preset]) => !daysOnly || preset !== "24h")
+            .map(([preset, label]) => (
+              <SelectItem key={preset} value={preset}>
+                {label}
+              </SelectItem>
+            ))}
           <SelectItem value="custom">Custom range</SelectItem>
         </SelectContent>
       </Select>

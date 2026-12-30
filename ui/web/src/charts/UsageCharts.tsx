@@ -146,8 +146,14 @@ function Chart({ title, slots, bucket, series, format, unit }: ChartProps) {
   );
 }
 
+type UsageChartsProps = {
+  report: UsageReport;
+  /** The server counts in its own days, so none of them is cut off by the range. */
+  wholeDays?: boolean;
+};
+
 /** Tokens, cost and requests over the report's range, or what will appear there. */
-export function UsageCharts({ report }: { report: UsageReport }) {
+export function UsageCharts({ report, wholeDays }: UsageChartsProps) {
   if (report.buckets.length === 0) {
     return (
       <Card>
@@ -161,7 +167,9 @@ export function UsageCharts({ report }: { report: UsageReport }) {
   const notes = [
     slots.some((slot) => slot.running) && "A lighter bar is still in progress.",
     followsServerDays(report) &&
-      "Days follow the server's time zone, so the first and last bar may cover only part of a day.",
+      (wholeDays
+        ? "Days follow the server's time zone."
+        : "Days follow the server's time zone, so the first and last bar may cover only part of a day."),
   ].filter(Boolean);
   const shared = { slots, bucket: report.bucket };
   return (

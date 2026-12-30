@@ -1,5 +1,13 @@
 /** The answers to the routes of a service admin's connection. */
-import type { Me, Provider, ServiceSettings, Tenant, TenantCreate, User } from "@gatekeeper/shared/api";
+import type {
+  Me,
+  Provider,
+  ServiceSettings,
+  Tenant,
+  TenantCreate,
+  UsageBucket,
+  User,
+} from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 
 import * as tenant from "./tenant";
@@ -18,6 +26,8 @@ export function read(path: string, params: URLSearchParams): unknown {
     const slug = path.split("/")[2];
     return golden.assignments.filter((assignment) => assignment.tenant === slug);
   }
+  if (path === "service/invoices") return golden.invoices;
+  if (path === "service/usage") return usage(params);
   if (path === "service/providers") {
     // The service's providers take no user tokens.
     return (tenant.read(shared(path), params) as Provider[]).map((provider) => ({
@@ -40,6 +50,25 @@ export function read(path: string, params: URLSearchParams): unknown {
     audit_retention_days: days,
     audit_next_purge: tenant.nextPurge(audit_next_purge, audit_retention_days, days, 23),
   };
+}
+
+/** A tenant's report, with no waits; the tenants stand where it has its first users. */
+function usage(params: URLSearchParams) {
+  const byTenant = params.get("group_by") === "tenant";
+  if (byTenant) params.set("group_by", "user");
+  // The ledger answers with the whole of the first day too.
+  const from = Number(params.get("from"));
+  params.set("from", String(from - (from % 86_400_000)));
+  const buckets = (tenant.read("admin/usage", params) as UsageBucket[]).map((bucket) => ({
+    ...bucket,
+    queued_ms: 0,
+  }));
+  if (!byTenant) return buckets;
+  const slugs = new Map(golden.users.map(({ username }, i) => [username, tenants[i]?.slug]));
+  return buckets.flatMap((bucket) => {
+    const key = slugs.get(bucket.key!);
+    return key ? [{ ...bucket, key }] : [];
+  });
 }
 
 /** `POST service/tenants`, and `PUT` or `DELETE` below `service/tenants/<slug>`. */

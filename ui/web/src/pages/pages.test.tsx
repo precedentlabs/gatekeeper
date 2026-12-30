@@ -277,6 +277,7 @@ function openApp(address: string) {
 test.each([
   ["providers", "Providers", ["models", "providers"]],
   ["prices", "Prices", ["models", "providers"]],
+  ["invoices", "Invoices", ["invoices", "tenants", "usage"]],
   ["users", "Service admins", ["users"]],
   ["security", "Security", ["audit", "settings"]],
   ["settings", "Settings", ["settings"]],
