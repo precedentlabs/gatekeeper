@@ -34,6 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The desktop app connects with a key that has no passphrase without asking the system's keychain, so a locked keychain no longer holds it up.
 
+### Security
+
+- The desktop app uses a D-Bus library in which a message from another program on the same computer can no longer use up its memory (RUSTSEC-2026-0740, RUSTSEC-2026-0741).
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
