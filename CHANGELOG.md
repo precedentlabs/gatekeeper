@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Per-channel zstd compression:** forwarded traffic through the tunnel is compressed per channel (`gatekeeper-zstd:80`, level 3, 128 KiB window per direction) with isolated compression state per channel; invites (`join:80`) and limit-event streams (`gatekeeper:80`) remain uncompressed.
+
+### Changed
+
+- **Breaking:** The CLI and desktop tunnel client now open `gatekeeper-zstd:80` for forwarded connections, so upgrade the server before (or together with) clients: older servers reject `gatekeeper-zstd:80`, while newer servers still accept `gatekeeper:80` from older clients.
+
 ## [0.3.0] - 2026-12-30
 
 ### Changed

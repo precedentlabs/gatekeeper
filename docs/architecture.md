@@ -41,6 +41,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
+| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=3`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
@@ -50,7 +51,7 @@ None. The pinned seams below take its place.
 | `sse.rs` | `Framer`: splits a server-sent event stream into events and forwards it with them edited |
 | `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log; `NAME_CHARS`: the longest name of an organization |
 | `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
-| `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
+| `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `TUNNEL_ZSTD_HOST="gatekeeper-zstd"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"`; enum `ChannelMode` |
 
 **`crates/gk-policy/src/`**
 
@@ -73,7 +74,7 @@ None. The pinned seams below take its place.
 | `keys.rs` | Generate, encrypt, load |
 | `session.rs` | One authenticated russh connection |
 | `http.rs` | HTTP requests, each on an own channel of a `Session`: `exchange`, one decoded answer; `Events`, an answer that is a stream of server-sent events |
-| `tunnel.rs` | Listener, reconnect loop, status |
+| `tunnel.rs` | Listener, reconnect loop, status, per-channel `ZstdStream` relay (`gatekeeper-zstd:80`) via lock-free `Pipe` |
 | `backoff.rs` | Delay sequence |
 | `join.rs` | Preview of an invite and join exchange, `default_name` |
 | `limits.rs` | `LimitsWatch`: keeps the stream of the monthly limits open while the tunnel is connected, with the pauses of `backoff.rs` after each list and failure; reads on in a pause and keeps the newest list |
@@ -94,7 +95,7 @@ None. The pinned seams below take its place.
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span`, the signal `limits_changed` (R9 in section 9) |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and what monthly limits show (warning level, names, mirrors), of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
 | `ledger.rs` | `Ledger`: what tenants use of global models until it is written, its writer, and whether it can be written |
-| `ssh.rs` | `Server`, `Handler`, channel accept |
+| `ssh.rs` | `Server`, `Handler`, channel accept (`ChannelMode` dispatch, wire byte counters, `ZstdStream` wrapping) |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
 | `ssh/identity.rs` | `Identity`, `JoinPeer`, `actor`: who sends a request |
 | `ssh/login.rs` | Login: key check, refused logins, bursts of them |
@@ -382,7 +383,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 | # | Module | Action |
 |---|---|---|
-| 1 | `ssh.rs` | Channel stream served by hyper h1; `Identity` inserted as an extension |
+| 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80`, served by hyper h1; `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
 | 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
 | 4 | `proxy/body.rs` | Parse the top level once into `IndexMap<String, Box<RawValue>>`; take `model`, `stream`, `stream_options` |
@@ -636,7 +637,7 @@ impl Audit {                                                                    
 | `login.refused` | `reason`: `unknown_key`, `wrong_user`, `user_disabled`, `too_many_connections`; the offered key is in `key_fingerprint` |
 | `login.burst` | `by`: `ip`, `username`; `attempts` |
 | `login.preauth_dropped` | `reason`: `timeout`, `ip_limit`, `total_limit` |
-| `connection.closed` | `reason`: `client`, `keepalive`, `disabled`, `key_removed`, `shutdown`; `duration_ms`, `bytes_in`, `bytes_out` as seen by the server |
+| `connection.closed` | `reason`: `client`, `keepalive`, `disabled`, `key_removed`, `shutdown`; `duration_ms`, wire `bytes_in`, `bytes_out` as seen by the server |
 | `tunnel.refused` | `channel`, `host?`, `port?` |
 | `invite.created` | `is_admin`; of a seat code also `seat_invite` (its id), `seats`, `expires_at`, `access_ends_at`, `groups`; the actor is the creator, none for the command line |
 | `invite.used` | `is_admin`; of a seat code also `seat_invite` and `created_by`; the joining key is in `key_fingerprint` |
