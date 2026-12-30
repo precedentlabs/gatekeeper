@@ -15,18 +15,19 @@ export type ApiErrorBody = {
     block_id?: string;
     /** `invalid_price`: the offending row. */
     model_id?: number;
-    endpoint_id?: number;
   };
 };
 
 // Own account: /me, /me/models, /me/usage, /me/keys, /me/tokens
 
 export type Me = {
+  /** `admin`: with an admin key. `service`: a service admin, who has no `organization`. */
+  role: "user" | "admin" | "service";
   user_id: number;
   username: string;
   display_name: string;
-  is_admin_key: boolean;
   key_id: number;
+  organization: { slug: string; name: string } | null;
 };
 
 export type LimitUse = { limit: number; used: number };
@@ -98,13 +99,15 @@ export type User = {
   display_name: string;
   enabled: boolean;
   created_at: number;
+  /** From then on the user counts as disabled; `null` is no end. */
+  ends_at: number | null;
   group_ids: number[];
 };
 
-export type UserCreate = Pick<User, "username" | "display_name" | "group_ids">;
+export type UserCreate = Pick<User, "username" | "display_name" | "ends_at" | "group_ids">;
 
 /** The username is fixed: it is the SSH user name in every issued profile. */
-export type UserUpdate = Pick<User, "display_name" | "enabled" | "group_ids">;
+export type UserUpdate = Pick<User, "display_name" | "enabled" | "ends_at" | "group_ids">;
 
 export type UserKey = {
   id: number;
@@ -166,7 +169,13 @@ export type EndpointUpdate = Omit<
 export type EndpointCreate = EndpointUpdate & Pick<Endpoint, "provider_id">;
 
 /** `status` is `null` when the endpoint did not answer. */
-export type EndpointTest = { reachable: boolean; status: number | null; duration_ms: number };
+export type EndpointTest = {
+  reachable: boolean;
+  status: number | null;
+  /** Not asked: the organization may use public addresses only, and the endpoint has none. */
+  not_public: boolean;
+  duration_ms: number;
+};
 
 /** `waiting` counts requests queued because every usable endpoint is full. */
 export type Provider = {
@@ -189,21 +198,24 @@ export type ProviderInput = Pick<Provider, "name" | "per_user_token" | "tokens_o
 
 // Models: /admin/models. Prices are written only through /admin/prices.
 
-export type ModelEndpoint = { endpoint_id: number; upstream_name: string; unpriced: boolean };
+export type ModelEndpoint = { endpoint_id: number; upstream_name: string };
 
-export type Model = {
+export type Model = PriceFields & {
   id: number;
   provider_id: number;
   public_name: string;
   display_name: string;
   description: string;
   published: boolean;
+  /** Input or output has no price, so the reported cost is too low. */
+  unpriced: boolean;
   endpoints: ModelEndpoint[];
 };
 
-export type ModelUpdate = Omit<Model, "id" | "provider_id" | "endpoints"> & {
-  endpoints: Omit<ModelEndpoint, "unpriced">[];
-};
+export type ModelUpdate = Pick<
+  Model,
+  "public_name" | "display_name" | "description" | "published" | "endpoints"
+>;
 
 export type ModelCreate = ModelUpdate & Pick<Model, "provider_id">;
 
@@ -217,19 +229,7 @@ export type PriceFields = {
   price_out: number | null;
 };
 
-export type PriceListing = PriceFields & {
-  model_id: number;
-  endpoint_id: number;
-  public_name: string;
-  published: boolean;
-  provider_id: number;
-  provider: string;
-  endpoint_name: string;
-  upstream_name: string;
-  unpriced: boolean;
-};
-
-export type PriceUpdate = PriceFields & { model_id: number; endpoint_id: number };
+export type PriceUpdate = PriceFields & { model_id: number };
 
 // Policies: /admin/policies. The exact serde shape of `gk_policy::Policy`.
 
@@ -246,6 +246,12 @@ export type BlockSettings = {
   concurrency: Limit | null;
   windows: "any" | TimeWindow[] | null;
   qos: Qos | null;
+  /** Per calendar month in the timezone of the policy; micro-USD. */
+  budget: Limit | null;
+  /** Per calendar month, with those read from and written to the cache. */
+  tokens_in: Limit | null;
+  /** Per calendar month. */
+  tokens_out: Limit | null;
   /** Provider blocks only. */
   all_models: boolean;
   /** Group blocks only. */
@@ -298,19 +304,41 @@ type Changes = { old: Record<string, unknown> | null; new: Record<string, unknow
  * `detail` of each event kind. Time, actor, key fingerprint, connection id and IP are fields of the
  * event itself. `target` names what the event is about: the attempted username of `login.refused`,
  * the username of a `login.burst` counted by username, the invited user of `invite.*`, the changed
- * object of `admin.changed`, the `<username>/<provider>` of `token.changed` and the requested model
- * of `access.refused`; otherwise it is `null`.
+ * object of `admin.changed`, the `<username>/<provider>` of `token.changed`, the requested model
+ * of `access.refused` and the policy block or provider of `limit.*`; otherwise it is `null`.
  */
 export type AuditDetails = {
   "login.accepted": { client_version: string; is_admin: boolean; new_ip: boolean };
   /** `key_fingerprint` is the offered key. */
   "login.refused":
-    { reason: "unknown_key" | "wrong_user" | "user_disabled" | "too_many_connections"; since?: number } | TooManySources;
+    | {
+        reason:
+          | "unknown_key"
+          | "wrong_user"
+          | "user_disabled"
+          | "too_many_connections"
+          | "unknown_tenant"
+          | "tenant_suspended"
+          | "tenant_ended"
+          | "access_ended"
+          | "tenant_connections"
+          | "not_an_admin_key";
+        since?: number;
+      }
+    | TooManySources;
   "login.burst": { by: "ip" | "username"; attempts: number };
   "login.preauth_dropped":
     { reason: "timeout" | "ip_limit" | "total_limit"; since?: number } | TooManySources;
   "connection.closed": {
-    reason: "client" | "keepalive" | "disabled" | "key_removed" | "shutdown";
+    reason:
+      | "client"
+      | "keepalive"
+      | "disabled"
+      | "key_removed"
+      | "shutdown"
+      | "tenant_suspended"
+      | "tenant_ended"
+      | "access_ended";
     duration_ms: number;
     /** Received from and sent to the client. */
     bytes_in: number;
@@ -318,26 +346,61 @@ export type AuditDetails = {
   };
   /** `channel` is the SSH channel or request type; `host` and `port` only for a TCP forward. */
   "tunnel.refused": { channel: string; host?: string; port?: number } | MergedDetail;
-  /** The actor is the creating admin; none for `gatekeeper invite` on the server host. */
-  "invite.created": { is_admin: boolean };
-  /** `key_fingerprint` is the joining key. */
-  "invite.used": { is_admin: boolean };
-  /** `is_admin` only when the code names an invite. */
+  /**
+   * The actor is the creating admin; none for `gatekeeper invite` on the server host. The entry of a
+   * seat code has no target, but the code's id and what it gives.
+   */
+  "invite.created": {
+    is_admin: boolean;
+    seat_invite?: number;
+    seats?: number;
+    expires_at?: number;
+    access_ends_at?: number | null;
+    groups?: string[];
+  };
+  /** `key_fingerprint` is the joining key; the last two name the seat code and who created it. */
+  "invite.used": { is_admin: boolean; seat_invite?: number; created_by?: string | null };
+  /** `is_admin` only when the code names an invite, the last two only for a seat code. */
   "invite.refused":
     | {
-        reason: "unknown" | "used" | "expired" | "user_disabled" | "rate_limited";
+        reason:
+          | "unknown"
+          | "used"
+          | "expired"
+          | "user_disabled"
+          | "rate_limited"
+          | "unknown_tenant"
+          | "tenant_suspended"
+          | "tenant_ended"
+          | "full"
+          | "closed"
+          | "name_taken"
+          | "quota";
         is_admin?: boolean;
         since?: number;
+        seat_invite?: number;
+        created_by?: string | null;
       }
     | TooManySources;
   /** `value` is the refused `Host` or `Origin`. */
   "guard.blocked":
     { reason: "host" | "origin" | "csrf"; value?: string; since?: number } | TooManySources;
   "admin.denied": { method: string; path: string } | MergedDetail;
-  /** An API key appears only as `api_key: "changed"` in `new`. */
+  /** An API key and the contact fields of a tenant appear only as `"changed"` in `new`. */
   "admin.changed": Changes & {
     object:
-      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting";
+      | "user"
+      | "key"
+      | "group"
+      | "provider"
+      | "endpoint"
+      | "model"
+      | "price"
+      | "policy"
+      | "setting"
+      | "tenant"
+      | "assignment"
+      | "seat_invite";
   };
   /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
   "token.changed": Changes & { object: "token" };
@@ -350,15 +413,33 @@ export type AuditDetails = {
           | "rate"
           | "streams"
           | "endpoint_busy"
-          | "no_token";
+          | "no_token"
+          | "monthly_limit";
         since?: number;
       }
     | TooManySources;
   /** How many entries retention removed, the times of the first and last, and the id of the last. */
   "audit.purged": { entries: number; from: number; to: number; anchor: number };
+  /** A service admin opened the tenant's admin pages. */
+  "admin.opened": Record<string, never>;
+  "limit.warning": LimitDetail;
+  "limit.used_up": LimitDetail;
 };
 
 export type AuditKind = keyof AuditDetails;
+
+/** A charge crossed the warning level or the limit. */
+type LimitDetail = {
+  limit: MonthlyLimit["kind"];
+  source: MonthlyLimit["source"];
+  /** `false`: only the actor's own count is meant, else that of everyone who shares the limit. */
+  shared: boolean;
+  /** The limit, and `used` of it: micro-USD for `budget`, else tokens. */
+  amount: number;
+  used: number;
+  /** `YYYY-MM`. */
+  month: string;
+};
 
 /** A newer server may send kinds and `detail` keys this build does not know. */
 export type AuditEvent = {
@@ -381,26 +462,39 @@ export type AuditEvent = {
 /** Newest first. `next_before` is the `before` of the next older page. */
 export type AuditPage = { events: AuditEvent[]; next_before: number | null };
 
-// Settings: /admin/settings
+// Settings: /admin/settings, /service/settings
 
 /**
- * `public_address` is the `host:port` written into new invites, `null` for the config file's value.
- * The periods are days, 30 to 3650. A `PUT` changes only the fields it is sent.
+ * The periods are days, 30 to 3650. `warn_percent` (1 to 99) is from how many percent of a policy's
+ * monthly limit on to warn. A `PUT` changes only the fields it is sent.
  */
 export type SettingsUpdate = Partial<{
-  public_address: string | null;
   audit_retention_days: number;
   usage_retention_days: number;
+  warn_percent: number;
 }>;
 
 /**
  * `*_next_purge` counts the entries the next daily purge removes with these periods. A `GET` with
- * both periods as query parameters previews them without saving.
+ * every period as a query parameter previews them without saving.
  */
 export type Settings = Required<SettingsUpdate> & {
-  config_public_address: string;
   audit_next_purge: number;
   usage_next_purge: number;
+};
+
+/**
+ * Those of the service. `public_address` is the `host:port` written into new invites of every
+ * organization, `null` for the config file's value.
+ */
+export type ServiceSettingsUpdate = Partial<{
+  public_address: string | null;
+  audit_retention_days: number;
+}>;
+
+export type ServiceSettings = Required<ServiceSettingsUpdate> & {
+  config_public_address: string;
+  audit_next_purge: number;
 };
 
 // Access review: /admin/access-review, /admin/access-review.csv
@@ -424,6 +518,10 @@ export type AccessModel = {
   block_id: string;
   rpm: number | null;
   concurrency: number | null;
+  /** Of a calendar month; the budget in micro-USD. */
+  budget: number | null;
+  tokens_in: number | null;
+  tokens_out: number | null;
   /** The allowed hours in words, such as `always` or `mon-fri 08:00-18:00 Europe/Berlin`. */
   windows: string;
   qos: Qos;
@@ -443,3 +541,136 @@ export type AccessUser = {
 };
 
 export type AccessReview = { generated_at: number; users: AccessUser[] };
+
+// Tenants: /service/tenants
+
+export type TenantUpdate = {
+  name: string;
+  company: string;
+  contact: string;
+  email: string;
+  note: string;
+  ends_at: number | null;
+  max_users: Limit;
+  max_connections: Limit;
+  max_providers: Limit;
+  /** Own providers are reached at public addresses only. */
+  public_only: boolean;
+};
+
+export type TenantCreate = TenantUpdate & { slug: string };
+
+export type Tenant = TenantUpdate & {
+  /** Changed only by `PUT /service/tenants/{slug}/suspended`. */
+  suspended: boolean;
+  id: number;
+  slug: string;
+  created_at: number;
+  /** `unavailable`: not served, because its database cannot be used. */
+  status: "active" | "suspended" | "ended" | "unavailable";
+  /** null, like `providers`: not countable now. */
+  users: number | null;
+  connections: number;
+  providers: number | null;
+};
+
+// Assignments of global providers: /service/tenants/{slug}/assignments
+
+/** `budget` is micro-USD. */
+export type AssignmentInput = {
+  models: "all" | number[];
+  rpm: Limit;
+  concurrency: Limit;
+  budget: Limit;
+  tokens_in: Limit;
+  tokens_out: Limit;
+  class: Qos;
+  warn_percent: number;
+};
+
+export type Assignment = AssignmentInput & {
+  tenant: string;
+  provider_id: number;
+  provider: string;
+  monthly: MonthlyLimit[];
+};
+
+// Monthly limits: /me/budgets
+
+/**
+ * `id` is stable: `<block>:<user|group>:<id>:<kind>` or `assignment:<provider_id>:<kind>`, with the
+ * provider's id in the realm that is asked. `limit` and `used` are micro-USD for `budget`, else tokens.
+ */
+export type MonthlyLimit = {
+  id: string;
+  source: "policy" | "assignment";
+  name: string;
+  kind: "budget" | "tokens_in" | "tokens_out";
+  shared: boolean;
+  limit: number;
+  used: number;
+  month: string;
+  resets_at: number;
+  warn_percent: number;
+  state: "ok" | "warning" | "used_up";
+};
+
+// Global providers as a tenant admin sees them: /admin/assigned-providers
+
+/** The ids are the tenant's, as policies use them. */
+export type AssignedProvider = {
+  id: number;
+  name: string;
+  assigned: boolean;
+  health: "healthy" | "unhealthy";
+  rpm: LimitUse | null;
+  concurrency: LimitUse | null;
+  monthly: MonthlyLimit[];
+  models: (PriceFields & {
+    id: number;
+    public_name: string;
+    display_name: string;
+    description: string;
+    /** None of a model that is not assigned. */
+    apis: Api[];
+    assigned: boolean;
+    /** An own model of the same public name wins. */
+    hidden_by_own: boolean;
+  })[];
+};
+
+// Seat invites: /admin/seat-invites
+
+/** Answered with `InviteCreated`. */
+export type SeatInviteCreate = {
+  seats: number;
+  expires_at: number;
+  access_ends_at: number | null;
+  group_ids: number[];
+};
+
+export type SeatInvite = SeatInviteCreate & {
+  id: number;
+  used: number;
+  created_at: number;
+  created_by: string | null;
+  closed_at: number | null;
+  joined: { username: string; joined_at: number; deleted: boolean }[];
+};
+
+// Invoices: /service/invoices
+
+export type InvoiceRow = {
+  tenant_id: number;
+  tenant: string;
+  name: string;
+  provider: string;
+  model: string;
+  requests: number;
+  estimated: number;
+  tok_in: number;
+  tok_cache_read: number;
+  tok_cache_write: number;
+  tok_out: number;
+  cost_nusd: number;
+};

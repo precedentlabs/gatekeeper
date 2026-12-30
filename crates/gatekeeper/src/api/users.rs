@@ -16,6 +16,7 @@ use super::{Commit, Cut, Ids, JsonBody};
 use crate::{
     audit::Actor,
     error::ApiError,
+    realm::Realm,
     state::AppState,
     store::{
         groups::{self, Group},
@@ -37,6 +38,8 @@ struct NewUser {
     username: String,
     display_name: String,
     group_ids: Vec<i64>,
+    #[serde(deserialize_with = "Option::deserialize")] // a plain `Option` may be missing
+    ends_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -59,9 +62,9 @@ struct NewInviteFor {
 }
 
 #[derive(Serialize)]
-struct InviteCreated {
-    invite: String,
-    expires_at: i64,
+pub(super) struct InviteCreated {
+    pub(super) invite: String,
+    pub(super) expires_at: i64,
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -102,6 +105,16 @@ fn key_of(conn: &Connection, user_id: i64, key_id: i64) -> Result<UserKey, ApiEr
     }
 }
 
+/// Refuses a key, or an invite for one, that a user of the realm cannot have.
+fn allow_key(state: &AppState, is_admin: bool) -> Result<(), ApiError> {
+    if state.realm == Realm::Service && !is_admin {
+        return Err(ApiError::InvalidRequest(
+            "A service admin has only admin keys.",
+        ));
+    }
+    Ok(())
+}
+
 async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, ApiError> {
     let users = state.db.read(|conn| {
         let groups = groups::list(conn)?;
@@ -112,8 +125,10 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<User>>, Api
 }
 
 async fn create(commit: Commit, JsonBody(new): JsonBody<NewUser>) -> Result<Json<User>, ApiError> {
+    let state = Arc::clone(&commit.state);
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
-        let id = users::create(t, now, actor, &new.username, &new.display_name)?;
+        let fields = (&*new.username, &*new.display_name, new.ends_at);
+        let id = users::create(t, now, actor, fields, state.standing.load().max_users)?;
         groups::set_of_user(t, now, actor, id, &new.group_ids)?;
         Ok(id)
     };
@@ -128,12 +143,13 @@ async fn update(
     let user = commit.run_and_cut(move |t, now, actor| {
         users::update(t, now, actor, id, &changed.user)?;
         groups::set_of_user(t, now, actor, id, &changed.group_ids)?;
-        let cut = if changed.user.enabled {
-            Cut::Nothing
+        let user = User::read(t, id)?;
+        let cut = if user.user.is_enabled_at(now) {
+            Cut::Until(id)
         } else {
             Cut::User(id)
         };
-        Ok((User::read(t, id)?, cut))
+        Ok((user, cut))
     });
     user.await.map(Json)
 }
@@ -158,6 +174,7 @@ async fn add_key(
     Ids(user_id): Ids<i64>,
     JsonBody(pasted): JsonBody<PastedKey>,
 ) -> Result<Json<UserKey>, ApiError> {
+    allow_key(&commit.state, pasted.is_admin)?;
     let public_key = PublicKey::from_openssh(pasted.public_key.trim()).map_err(|_| {
         ApiError::InvalidRequest("The public key is not one line in OpenSSH format.")
     })?;
@@ -177,6 +194,7 @@ async fn update_key(
     Ids((user_id, key_id)): Ids<(i64, i64)>,
     JsonBody(changed): JsonBody<KeyUpdate>,
 ) -> Result<Json<UserKey>, ApiError> {
+    allow_key(&commit.state, changed.is_admin)?;
     let key = commit.run_and_cut(move |t, now, actor| {
         let was_admin = key_of(t, user_id, key_id)?.is_admin;
         keys::update(t, now, actor, key_id, &changed)?;
@@ -207,15 +225,15 @@ async fn invite(
     Ids(user_id): Ids<i64>,
     JsonBody(NewInviteFor { is_admin }): JsonBody<NewInviteFor>,
 ) -> Result<Json<InviteCreated>, ApiError> {
+    allow_key(&commit.state, is_admin)?;
     let state = Arc::clone(&commit.state);
     let invite = commit.run(move |t, now, actor| {
         let new = NewInvite {
             user_id,
             is_admin,
-            config: &state.config,
-            host_fingerprint: state.host_fingerprint,
+            origin: state.invite_origin(),
         };
-        let created = invites::create(t, now, actor, &new)?;
+        let created = invites::create(t, now, actor, new)?;
         Ok(InviteCreated {
             invite: created.invite.encode(),
             expires_at: created.expires_at.as_millisecond(),

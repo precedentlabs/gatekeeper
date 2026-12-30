@@ -25,6 +25,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
+  <a href="#several-organizations">Several organizations</a> ·
   <a href="#use-it-with">Use it with</a> ·
   <a href="#for-security-teams">Security teams</a> ·
   <a href="#reference">Reference</a> ·
@@ -35,7 +36,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/policy-editor-dark.webp">
     <img src="docs/assets/policy-editor-light.webp" width="100%"
-      alt="The policy editor: the groups Engineering and Research linked to three providers and their models, with requests per minute, requests at once and QoS class on the blocks">
+      alt="The policy editor: the groups Engineering and Research linked to three providers and their models, with requests per minute, requests at once and priority class on the blocks">
   </picture>
 </p>
 
@@ -60,7 +61,7 @@ their tools talk to `http://127.0.0.1:8080/v1` on their own computer, without a 
     <td width="50%" valign="top">
       <strong>Policies you can see</strong><br>
       A visual editor links users and groups to providers and models, with requests per minute,
-      requests at once, time windows and a QoS class on any block.
+      requests at once, a budget per month, time windows and a priority class on any block.
     </td>
   </tr>
   <tr>
@@ -104,10 +105,14 @@ flowchart TB
 - **A provider is a pool of endpoints** with priorities and weights. A conversation stays on one
   endpoint, so its prompt cache keeps working. When an endpoint fails before it answers, the request
   moves to the next one.
-- **QoS classes decide who waits less.** An endpoint can have a maximum of running requests. When it
+- **Priority classes decide who waits less.** An endpoint can have a maximum of running requests. When it
   is full, requests wait up to 30 seconds and are served `high` before `normal` before `low`.
-- **Cost is reported, never limited.** You enter prices per model and endpoint and see tokens and
-  cost per user, model and provider. A spending limit belongs in a system behind GateKeeper.
+- **Cost is reported and can be limited.** You enter the prices of a model and see tokens and cost
+  per user, model and provider. A policy can limit money, input tokens and output tokens per calendar
+  month. The web UI and the desktop app warn before a limit is used up; then requests are refused
+  until the month ends.
+- **One organization or many.** Most servers have one. A server can also serve
+  [several organizations](#several-organizations) that know nothing of each other.
 - **A provider can ask for each user's own token.** Behind a system such as LiteLLM, which tracks
   usage and sets limits per key, turn on "Per-user token required": requests then carry the calling
   user's token instead of the shared API key. Users set it once on the Models page, or an admin does
@@ -155,15 +160,16 @@ cargo install --locked --path crates/gatekeeper
 ### 1. Server
 
 Run this on the server, in the folder that is to hold its files. Replace `gate.example.com:2222` with
-the name and port your users reach the server at, and `alice` with your user name.
+the name and port your users reach the server at, `Example Ltd` with the name of your organization
+and `alice` with your user name.
 
 ```sh
-gatekeeper init --public-address gate.example.com:2222 --admin alice
+gatekeeper init --public-address gate.example.com:2222 --organization "Example Ltd" --admin alice
 gatekeeper serve
 ```
 
-`init` writes `gatekeeper.toml` and a `data` folder, and prints two invites for you: an **admin**
-invite and an **everyday** invite. Each works once, for 72 hours.
+`init` writes `gatekeeper.toml` and a `data` folder, and prints an invite for you as the first
+**service admin**, who looks after the server. It works once, for 72 hours.
 
 - **Port.** The server listens on TCP port 2222, its only port. The port in `--public-address` goes
   into invites only; if it differs, set `listen` in `gatekeeper.toml` or forward the port.
@@ -173,32 +179,44 @@ invite and an **everyday** invite. Each works once, for 72 hours.
 - **Secrets.** `data/master.key` decrypts the stored provider keys and user tokens. On Windows the
   files take over the folder's access rights, so choose a folder that other users cannot read.
 
-### 2. Admin
+### 2. Service admin
 
-On your own computer, redeem the admin invite and start the tunnel. An admin key needs a passphrase.
+On your own computer, redeem the invite and start the tunnel. An admin key needs a passphrase.
 
 ```sh
-gatekeeper join gk1_PASTE_THE_ADMIN_INVITE
+gatekeeper join gk2_PASTE_THE_INVITE
 gatekeeper connect
 ```
 
-`connect` runs until you press Ctrl+C. While it runs, open
-<http://127.0.0.1:8081/gatekeeper/> (admin keys use port 8081, everyday keys 8080) and:
+`connect` runs until you press Ctrl+C. While it runs, open <http://127.0.0.1:8081/gatekeeper/>,
+choose your organization under **Tenants**, then **Invite an admin** and **Create user and invite**.
+Send the invite to the person who is to manage its users, models and policies. That can be you.
 
-1. **Users → New user**, then **Create user and invite**. Send the invite it shows to that person.
+With one organization, this is all a service admin has to do, and there is a shorter way: on the
+server, `gatekeeper invite example-ltd/alice --admin` prints the admin's invite.
+
+### 3. Admin
+
+Join and connect in the same way. Use the command that `join` prints, and the port that `connect`
+prints: admin keys use 8081, or the next one if this computer has another admin connection. Open the
+web UI at that port and:
+
+1. **Users → Invite people → One person**, then **Create user and invite**. Send the invite it shows
+   to that person. **Several people (seats)** makes one code for a whole team or course instead.
 2. **Providers → New provider**, then **Create and add an endpoint**. Choose the kind (OpenAI,
    Anthropic, vLLM, SGLang, llama.cpp or custom), give the base URL including `/v1` and the API key
    if it has one, then **Add and discover models**.
-3. **Publish** a discovered model. Enter its prices if you want cost figures.
+3. **Publish** a discovered model. Enter its prices if you want cost figures or a budget.
 4. **Policies → New policy**, then **Create policy**. Drag the user or a group, the provider and the
-   model onto the canvas, draw a link from the user or group to the provider, and **Save**.
+   model onto the canvas, draw a link from the user or group to the provider, and **Save**. Click a
+   block to set limits on it.
 
-### 3. User
+### 4. User
 
 Paste the invite your admin sent and connect.
 
 ```sh
-gatekeeper join gk1_PASTE_YOUR_INVITE
+gatekeeper join gk2_PASTE_YOUR_INVITE
 gatekeeper connect
 ```
 
@@ -215,9 +233,38 @@ If you prefer a window to a terminal, the **desktop app** does the same: **Add c
 the invite, **Join and connect**. It reconnects by itself, lives in the tray on Windows and macOS,
 can start when you log in and can keep the passphrase of an everyday key in the system's keychain.
 
-If one computer holds several connections, for example your admin and your everyday key, name the
-one to start: `gatekeeper connect --profile gate.example.com` for the everyday key,
-`--profile gate.example.com-admin` for the admin key.
+If one computer holds several connections, name the one to start:
+`gatekeeper connect --profile example-ltd` for the everyday key, `--profile example-ltd-admin` for the
+admin key and `--profile gate.example.com-service` for the service admin.
+
+## Several organizations
+
+One server can serve several organizations, for example when you sell access to models on your own
+GPUs. Each one is a **tenant** with users, keys, providers, policies, logs and a database of its own.
+A service admin sets them up:
+
+1. **Providers → New provider**: add your model servers and publish their models, each with all four
+   prices (0 is allowed).
+2. **Tenants → New tenant**: name, contact, end date, and how many users, connections and own
+   providers it may have. Then **Invite an admin**.
+3. **Assign provider** on the tenant's page: all models or some of them, with limits that the whole
+   organization shares: requests per minute, requests at once, and budget, input and output tokens
+   per month. When your servers are full, the tenants with the higher priority class go first, and
+   those of the same class take turns.
+4. **Invoices**: what each tenant used of your models in a month, with a CSV file. Write invoices once
+   the last requests of the month have ended.
+
+The assignment alone gives nobody access. The organization's admin uses your models in policies like
+own ones. They see the models' prices and their own limits and use, never the address or API key of
+your servers, or anything of another organization.
+
+**Suspend** closes a tenant's connections at once and keeps its data. The providers that a new tenant
+adds itself must be at public addresses, unless you turn that off.
+
+**Seat codes** let many people join with one code. The organization's admin chooses **Users → Invite
+people → Several people (seats)** and sets for how many people it works, until when, which groups they
+join and when their access ends. Each person pastes the code into the desktop app or runs
+`gatekeeper join` with it, enters name and login name, and gets an account of their own.
 
 ## Use it with
 
@@ -299,20 +346,23 @@ and who changed the rules.
 - **Identity and admin rights belong to keys.** Admin is a property of one key: the same person's
   everyday key can change nothing but that person's own provider tokens. The GateKeeper clients
   require a passphrase for an admin key and never remember it.
-- **Audit log:** accepted and refused logins, refused model requests, blocked web requests and every
-  change to users, keys, invites, user tokens, groups, providers, models, prices and policies, with
-  old and new values; of a provider API key or user token only that it changed. A change and its
-  entry are written in one transaction. Every admitted request is recorded too, with its connection,
-  address, client program, sizes, tokens and cost.
+- **Service admins** can do in every organization what its admin can. All of it is in the
+  organization's own audit log, under `service/` and their name.
+- **Audit log**, one for each organization and one for the service: accepted and refused logins,
+  refused model requests, monthly limits reached, blocked web requests and every change to tenants,
+  users, keys, invites, user tokens, groups, providers, models, prices and policies, with old and new
+  values; of a provider API key or user token only that it changed. A change and its entry are written
+  in one transaction. Every admitted request is recorded too, with its connection, address, client
+  program, sizes, tokens and cost.
 - **Metadata only:** prompt and response text is never stored or logged. API keys, user tokens,
   invite codes and passphrases never appear in the audit log, the export or the server's log.
   Provider API keys and user tokens are stored encrypted (AES-256-GCM) and never shown again; of an
   invite code only a hash is stored.
 - **Tamper evidence:** each audit entry carries a SHA-384 hash over the one before it.
-  `gatekeeper audit verify` names the first broken entry. Someone who controls the server could
-  rebuild the chain or cut off its end; only an exported copy reveals that.
-- **Export:** a JSON lines file (`data/audit.jsonl`, on by default) that a log collector can follow,
-  and filtered downloads from the **Security** page.
+  `gatekeeper audit verify` checks every log and names the first broken entry of each. Someone who
+  controls the server could rebuild the chain or cut off its end; only an exported copy reveals that.
+- **Export:** a JSON lines file (`data/audit.jsonl`, on by default) that a log collector can follow;
+  each line names its tenant. And filtered downloads from the **Security** page.
 - **Retention:** set separately for audit entries and request records, 30 to 3650 days, 365 by
   default, purged daily.
 - **Access review:** every user with their groups, keys (unused for 90 days marked), last login and
@@ -348,9 +398,9 @@ really offers. `http://` is allowed, for model servers on your own network.
 | Key | Default | Meaning |
 |---|---|---|
 | `listen` | `0.0.0.0:2222` | address and port of the SSH server |
-| `data_dir` | `data` | database, keys and export; relative to the folder of the config file |
+| `data_dir` | `data` | databases, keys and export; relative to the folder of the config file |
 | `public_address` | required | `host:port` that clients reach, written into invites; a value saved in the web UI wins |
-| `timezone` | `UTC` | time zone of usage reports; each policy has its own for time windows |
+| `timezone` | `UTC` | time zone of usage reports, invoices and the monthly limits of assignments; each policy has its own |
 | `extra_allowed_hosts` | `[]` | further `Host` names accepted on the tunnel besides `localhost`, `127.0.0.1` and `[::1]` |
 | `max_body_mib` | `64` | largest request body |
 | `session_idle_minutes` | `60` | how long an idle conversation stays tied to its endpoint |
@@ -364,11 +414,11 @@ The retention periods are set in the web UI.
 
 | Command | Runs on | What it does |
 |---|---|---|
-| `gatekeeper init --public-address H:P --admin NAME` | server | creates config, keys, database and the first admin; refuses if the database exists |
+| `gatekeeper init --public-address H:P --organization NAME [--tenant SHORT] --admin NAME` | server | creates config, keys, databases, the first organization and the first service admin; refuses if the data folder has a database. `SHORT` is the organization's short name in logins, by default made from its name |
 | `gatekeeper serve` | server | runs the server |
-| `gatekeeper invite NAME [--admin]` | server | new invite; the way back in after a lost admin key |
-| `gatekeeper audit verify` | server | checks the hash chain of the audit log |
-| `gatekeeper join INVITE [--profile P] [--dir D]` | client | creates a key, registers it and saves a connection |
+| `gatekeeper invite SHORT/NAME [--admin]` | server | new invite for a user of an organization, who is created if there is none; the way back in after a lost admin key. `service/NAME` invites a service admin |
+| `gatekeeper audit verify` | server | checks the hash chain of every audit log |
+| `gatekeeper join INVITE [--profile P] [--dir D]` | client | creates a key, registers it and saves a connection. A seat code also asks for your name and login name, or takes `--first-name`, `--last-name` and `--username` |
 | `gatekeeper connect [--profile P] [--dir D]` | client | runs the tunnel in the foreground |
 
 The server commands take `--config FILE` (default `gatekeeper.toml` in the current folder). The
@@ -396,12 +446,21 @@ Client and server offer exactly these and nothing else.
   - Every program on the user's computer can use the open local port and spend that user's limits.
     Web pages are blocked by `Host` and `Origin` checks; local processes are not.
   - The server sees prompts and answers in the clear, because it forwards them. Whoever controls the
-    server can read them.
+    server can read them, also when that is a company you buy access from.
   - From the server to a provider the connection is what the endpoint's base URL says: plain `http://`
     is allowed, and the requirements above do not apply to HTTPS.
   - Your providers receive the prompts.
-- **Cost figures are reports, not limits.** They come from the prices you enter. When a stream ends
-  without usage data, tokens are estimated. Provider extras such as web-search fees are not included.
+- **Service admins have full access to every organization.** The audit log shows what they did, it
+  does not stop them.
+- **Cost figures are estimates**, and budgets and invoices use the same figures. They come from the
+  prices you enter. When a stream ends without usage data, tokens are estimated. Provider extras such
+  as web-search fees are not included.
+- **A monthly limit can be passed a little.** It stops the next request, not those that are running.
+- **Organizations that share a model share its prompt cache.** The `cache_read` count and the response
+  time can reveal that someone sent the same beginning of a prompt before, but not who or what else.
+- **No upgrade from 0.1.0 and 0.2.0.** Their data cannot be taken over: move `gatekeeper.toml` and the
+  `data` folder away, run `gatekeeper init`, install the new version on every computer and invite
+  people again.
 - **No FIPS validation.** ML-KEM and P-384 come from Rust crates that are not validated. This is a
   security target, not a certification.
 - **Unsigned files.** Windows and macOS warn about downloaded files that are not signed, and Windows
@@ -419,8 +478,8 @@ Prerequisites, build, test and check commands are in [AGENTS.md](AGENTS.md). The
 product is [docs/design.md](docs/design.md), the module layout
 [docs/architecture.md](docs/architecture.md), releases [docs/releasing.md](docs/releasing.md).
 
-To look around without setting anything up, build the web UI as above and start a server with a
-made-up company's data. It prints the addresses to open:
+To look around without setting anything up, build the web UI as above and start a server with the
+data of a made-up company and a school. It prints the addresses to open:
 
 ```sh
 cargo run -p gatekeeper --example demo

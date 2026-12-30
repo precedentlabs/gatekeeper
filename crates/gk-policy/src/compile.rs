@@ -1,14 +1,21 @@
 //! Turns policy graphs into the paths of every user to every model.
 
-use std::{collections::BTreeMap, num::NonZeroU32, slice, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+    slice,
+    sync::Arc,
+};
 
 use foldhash::{HashMap, HashMapExt as _};
+use jiff::tz::TimeZone;
 use uuid::Uuid;
 
 use crate::{
-    counters::{Key, Scope},
+    counters::Scope,
     describe::Via,
     document::{Block, BlockSettings, Counting, Limit, Policy, PolicySet, Qos, Target, Windows},
+    month::{Monthly, counted_budget},
     window::Schedule,
 };
 
@@ -104,31 +111,34 @@ pub(crate) struct Path {
     shared_by: Option<i64>,
     pub(crate) rpm: Option<Cap>,
     pub(crate) concurrency: Option<Cap>,
+    /// The budget in nano-USD.
+    pub(crate) monthly: Monthly<Option<Cap<NonZeroU64>>>,
+    /// In which the policy's months begin.
+    pub(crate) zone: TimeZone,
     /// `None` is always open.
     pub(crate) schedule: Option<Arc<Schedule>>,
     pub(crate) qos: Qos,
 }
 
 impl Path {
-    pub(crate) fn key(&self, cap: Cap, user: i64) -> Key {
-        Key {
-            block: cap.block,
-            scope: self.shared_by.map_or(Scope::User(user), Scope::Group),
-        }
+    /// Whose requests share the counters of this path with those of `user`.
+    pub(crate) fn scope(&self, user: i64) -> Scope {
+        self.shared_by.map_or(Scope::User(user), Scope::Group)
     }
 }
 
 /// A limit and the block that sets it.
 #[derive(Clone, Copy)]
-pub(crate) struct Cap {
-    block: Uuid,
-    pub(crate) max: NonZeroU32,
+pub(crate) struct Cap<N = NonZeroU32> {
+    pub(crate) block: Uuid,
+    pub(crate) max: N,
 }
 
 /// A policy with lookups.
 struct Graph<'a> {
     policy: &'a Policy,
     name: Arc<str>,
+    zone: TimeZone,
     blocks: HashMap<Uuid, &'a Block>,
     /// Model blocks by the provider block they are linked to and their model.
     models: HashMap<(Uuid, i64), &'a Block>,
@@ -170,6 +180,8 @@ impl<'a> Graph<'a> {
         Self {
             policy,
             name: Arc::from(policy.name.as_str()),
+            // A saved policy has a known zone. Should it be gone, the limits still hold.
+            zone: TimeZone::get(&policy.timezone).unwrap_or(TimeZone::UTC),
             blocks,
             models,
             schedules,
@@ -214,16 +226,12 @@ impl Link<'_> {
             return None;
         }
         // Nearest to the model first.
-        let blocks = [model_block, Some(self.provider), Some(self.subject)];
-        let blocks = || blocks.iter().copied().flatten();
-        let cap = |limit: fn(&BlockSettings) -> Option<Limit>| {
-            blocks()
-                .find_map(|block| Some((block.id, limit(&block.settings)?)))
-                .and_then(|(block, limit)| match limit {
-                    Limit::Unlimited => None,
-                    Limit::Max(max) => Some(Cap { block, max }),
-                })
-        };
+        let nearest = [model_block, Some(self.provider), Some(self.subject)];
+        let blocks = || nearest.iter().copied().flatten();
+        let budget = cap(blocks(), |settings| settings.budget).map(|cap| Cap {
+            max: counted_budget(cap.max),
+            ..cap
+        });
         Some(Path {
             policy: Arc::clone(&self.graph.name),
             granted_by: model_block.unwrap_or(self.provider).id,
@@ -236,8 +244,14 @@ impl Link<'_> {
                 }
                 _ => None,
             },
-            rpm: cap(|settings| settings.rpm),
-            concurrency: cap(|settings| settings.concurrency),
+            rpm: cap(blocks(), |settings| settings.rpm),
+            concurrency: cap(blocks(), |settings| settings.concurrency),
+            monthly: Monthly {
+                budget,
+                tokens_in: cap(blocks(), |settings| settings.tokens_in),
+                tokens_out: cap(blocks(), |settings| settings.tokens_out),
+            },
+            zone: self.graph.zone.clone(),
             schedule: blocks()
                 .find_map(|block| self.graph.schedules.get(&block.id))
                 .cloned()
@@ -247,6 +261,15 @@ impl Link<'_> {
                 .unwrap_or_default(),
         })
     }
+}
+
+/// The limit of the first of `blocks` that sets it.
+fn cap<'a, N>(
+    mut blocks: impl Iterator<Item = &'a Block>,
+    limit: impl Fn(&BlockSettings) -> Option<Limit<N>>,
+) -> Option<Cap<N>> {
+    let (block, limit) = blocks.find_map(|block| Some((block.id, limit(&block.settings)?)))?;
+    limit.max().map(|max| Cap { block, max })
 }
 
 #[cfg(test)]
@@ -295,6 +318,10 @@ pub mod tests {
 
     pub fn max(limit: u32) -> Limit {
         Limit::Max(NonZeroU32::new(limit).expect("above 0"))
+    }
+
+    pub fn monthly_max(limit: u64) -> Option<Limit<NonZeroU64>> {
+        NonZeroU64::new(limit).map(Limit::Max)
     }
 
     /// `second` seconds after Monday, 2027-01-04T12:00Z.

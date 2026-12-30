@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { UsageBucket } from "@gatekeeper/shared/api";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -12,7 +12,6 @@ import { rangeLabel } from "./RangePicker";
 import { fillSeries, sumUsage, totalsByKey } from "./series";
 
 afterEach(() => {
-  cleanup();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();

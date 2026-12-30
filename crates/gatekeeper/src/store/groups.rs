@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use super::{Change, name, name_is_free, policies, users};
 use crate::{audit::Actor, error::ApiError};
 
+/// Of a request that names groups.
+pub(super) const UNKNOWN: &str = "One of the groups does not exist.";
+
 #[derive(Serialize)]
 pub struct Group {
     pub id: i64,
@@ -139,9 +142,7 @@ pub fn set_of_user(
     if wanted.is_empty() {
         Ok(())
     } else {
-        Err(ApiError::InvalidRequest(
-            "One of the groups does not exist.",
-        ))
+        Err(ApiError::InvalidRequest(UNKNOWN))
     }
 }
 

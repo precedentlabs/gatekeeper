@@ -49,10 +49,15 @@ fn entry(id: &str) -> Result<Entry, Error> {
     Entry::new(SERVICE, id)
 }
 
+/// A connection whose passphrase no test may ask the keychain for.
+#[cfg(test)]
+pub const NEVER_ASKED: &str = "never-asked";
+
 /// Tests share a keychain in memory; not every system that runs them has one.
 #[cfg(test)]
 fn entry(id: &str) -> Result<Entry, Error> {
     static KEYCHAIN: std::sync::Once = std::sync::Once::new();
+    assert_ne!(id, NEVER_ASKED, "the keychain was asked");
     KEYCHAIN.call_once(|| {
         keyring_core::set_default_store(keyring_core::mock::Store::new().expect("in memory"));
     });

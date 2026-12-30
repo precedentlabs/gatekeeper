@@ -21,9 +21,21 @@ type TotalsTableProps = {
   selected?: UsageBucket["key"];
   /** Makes the names buttons that choose a row. */
   onSelect?: (key: UsageBucket["key"] | undefined) => void;
+  /** What a row's key is shown as. */
+  label?: (key: UsageBucket["key"]) => string;
+  /** Leaves out the average wait, for reports that know no waiting times. */
+  noWait?: boolean;
 };
 
-export function TotalsTable({ title, column, buckets, selected, onSelect }: TotalsTableProps) {
+export function TotalsTable({
+  title,
+  column,
+  buckets,
+  selected,
+  onSelect,
+  label = nameOf,
+  noWait,
+}: TotalsTableProps) {
   const rows = totalsByKey(buckets);
   return (
     <Card flush>
@@ -38,7 +50,7 @@ export function TotalsTable({ title, column, buckets, selected, onSelect }: Tota
               <TableHead numeric>Requests</TableHead>
               <TableHead numeric>Tokens</TableHead>
               <TableHead numeric>Cost</TableHead>
-              <TableHead numeric>Average wait</TableHead>
+              {!noWait && <TableHead numeric>Average wait</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -52,19 +64,21 @@ export function TotalsTable({ title, column, buckets, selected, onSelect }: Tota
                       className="cursor-pointer font-medium hover:text-accent aria-pressed:text-accent"
                       onClick={() => onSelect(row.key === selected ? undefined : row.key)}
                     >
-                      {nameOf(row.key)}
+                      {label(row.key)}
                     </button>
                   ) : (
-                    nameOf(row.key)
+                    label(row.key)
                   )}
                 </TableCell>
                 <TableCell numeric>{formatCount(row.requests)}</TableCell>
                 <TableCell numeric>{formatTokens(tokensOf(row))}</TableCell>
                 <TableCell numeric>{formatNanoUsd(row.cost_nusd)}</TableCell>
-                <TableCell numeric>
-                  {(row.queued_ms / row.requests / 1000).toFixed(1)}{" "}
-                  <span className="text-muted">s</span>
-                </TableCell>
+                {!noWait && (
+                  <TableCell numeric>
+                    {(row.queued_ms / row.requests / 1000).toFixed(1)}{" "}
+                    <span className="text-muted">s</span>
+                  </TableCell>
+                )}
               </TableRow>
             ))}
           </TableBody>

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params, typ
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Change, column, must_exist, name, name_is_free, policies, secret};
+use super::{Change, column, must_exist, name, name_is_free, new_id, policies, secret};
 use crate::{
     audit::Actor,
     catalog::{self, ApiSet, AuthStyle, Credential, Kind},
@@ -170,19 +170,21 @@ impl Endpoint {
     }
 }
 
-/// Every provider with its endpoints, oldest first.
+/// Every own provider with its endpoints, oldest first.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Provider>> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM provider ORDER BY id",
+        "SELECT {} FROM provider WHERE service_id IS NULL ORDER BY id",
         Provider::COLUMNS
     ))?
     .query_map([], |row| Provider::from_row(conn, row))?
     .collect()
 }
 
+/// `NotFound` also for the mirror of a global provider: a tenant changes none, and every change
+/// begins here, at [`provider_name`] or at the options for user tokens.
 pub fn get(conn: &Connection, id: i64) -> Result<Provider, ApiError> {
     conn.prepare_cached(&format!(
-        "SELECT {} FROM provider WHERE id = ?1",
+        "SELECT {} FROM provider WHERE id = ?1 AND service_id IS NULL",
         Provider::COLUMNS
     ))?
     .query_row([id], |row| Provider::from_row(conn, row))
@@ -192,28 +194,36 @@ pub fn get(conn: &Connection, id: i64) -> Result<Provider, ApiError> {
 
 /// The name alone: [`get`] reads all endpoints of the provider and what was discovered there.
 pub(super) fn provider_name(conn: &Connection, id: i64) -> Result<String, ApiError> {
-    conn.prepare_cached("SELECT name FROM provider WHERE id = ?1")?
+    conn.prepare_cached("SELECT name FROM provider WHERE id = ?1 AND service_id IS NULL")?
         .query_row([id], |row| row.get(0))
         .optional()?
         .ok_or(ApiError::NotFound)
 }
 
-/// Returns the id of the new provider.
+/// How many of the providers are the realm's own.
+pub fn count(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.prepare_cached("SELECT count(*) FROM provider WHERE service_id IS NULL")?
+        .query_row([], |row| row.get(0))
+}
+
+/// Returns the id of the new provider. `max` is the tenant's quota of own ones.
 pub fn create(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
     name: &str,
+    max: Option<u32>,
 ) -> Result<i64, ApiError> {
     let name = name::valid(name)?;
     name_is_free(
         transaction
             .prepare_cached(
-                "INSERT INTO provider (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
+                "INSERT INTO provider (name) VALUES (?1) \
+                 ON CONFLICT (name) WHERE service_id IS NULL DO NOTHING",
             )?
             .execute([name])?,
     )?;
-    let id = transaction.last_insert_rowid();
+    let id = new_id(transaction, count, max, "own providers")?;
     Change::created("provider", name, json!({ "name": name })).append(transaction, now, actor)?;
     Ok(id)
 }
@@ -247,7 +257,8 @@ pub fn set_token_options(
 ) -> Result<(), ApiError> {
     let (name, old) = transaction
         .prepare_cached(
-            "SELECT name, per_user_token, tokens_on_new_host FROM provider WHERE id = ?1",
+            "SELECT name, per_user_token, tokens_on_new_host FROM provider \
+             WHERE id = ?1 AND service_id IS NULL",
         )?
         .query_row([id], |row| {
             let old = TokenOptions {
@@ -699,7 +710,7 @@ mod tests {
     }
 
     async fn set_key(state: &AppState, id: i64, api_key: &'static str) -> Result<(), ApiError> {
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(&state.db, move |t| {
             let mut update = testing::endpoint("gpu");
             update.auth_style = AuthStyle::Bearer;
@@ -723,7 +734,7 @@ mod tests {
 
     /// The credential that discovery sends, and whether the endpoint is used.
     async fn sent(state: &AppState, id: i64) -> (Option<String>, bool) {
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         let all = state.db.read(move |conn| upstreams(conn, &cipher)).await;
         let mut all = all.expect("a valid query").into_iter();
         let endpoint = all.find(|endpoint| endpoint.id == id).expect("stored");
@@ -770,15 +781,15 @@ mod tests {
         .expect("a valid statement");
         assert_eq!(sent(&state, other).await, (None, false));
         // Whoever asks about it is told why.
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         let asked = db.read(move |conn| upstream(conn, &cipher, other)).await;
         assert!(matches!(
             asked,
             Err(ApiError::InvalidRequest(UNOPENABLE_KEY))
         ));
 
-        for file in ["gatekeeper.db", "gatekeeper.db-wal", "gatekeeper.db-shm"] {
-            let path = state.config.data_dir.join(file);
+        for file in ["tenant.db", "tenant.db-wal", "tenant.db-shm"] {
+            let path = state.shared.config.data_dir.join("tenants/1").join(file);
             let bytes = tokio::fs::read(&path).await.expect(file);
             let is_plain = bytes
                 .windows(SECRET.len())
@@ -838,7 +849,7 @@ mod tests {
         let credential = Some(format!("Bearer {SECRET}"));
         assert_eq!(sent(&state, gpu).await, (credential, true));
 
-        let cipher = std::sync::Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(db, move |t| {
             let update = EndpointUpdate {
                 base_url: "http://other/v1",
@@ -922,7 +933,7 @@ mod tests {
             ("taken", "other", "name_taken"),
             ("empty", " ", "invalid_request"),
         ] {
-            let created = write(db, move |t| create(t, NOW, ADMIN, name)).await;
+            let created = write(db, move |t| create(t, NOW, ADMIN, name, None)).await;
             assert_eq!(created.expect_err(case).status_and_code().1, code, "{case}");
             let updated = write(db, move |t| update(t, NOW, ADMIN, local, name)).await;
             assert_eq!(updated.expect_err(case).status_and_code().1, code, "{case}");

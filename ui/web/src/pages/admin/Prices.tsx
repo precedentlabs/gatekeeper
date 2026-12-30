@@ -1,4 +1,4 @@
-import type { PriceListing } from "@gatekeeper/shared/api";
+import type { Model, Provider } from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import { Input } from "@gatekeeper/shared/components/input";
@@ -22,46 +22,45 @@ import { toast } from "@gatekeeper/shared/components/toast";
 import { useState } from "react";
 
 import { Loaded } from "../../api/Loaded";
-import { usePrices, useSavePrices } from "../../api/prices";
+import { useModels } from "../../api/models";
+import { useSavePrices } from "../../api/prices";
+import { useProviders } from "../../api/providers";
 import { EMBEDDINGS_HINT, PriceInput, UnpricedTag } from "./providers/PriceInput";
-import {
-  type Edits,
-  PRICE_FIELDS,
-  copyToSiblings,
-  draftOf,
-  priceChanges,
-  rowKey,
-} from "./providers/prices";
+import { type Edits, PRICE_FIELDS, draftOf, priceChanges } from "./providers/prices";
 
-function PriceTable({ rows }: { rows: PriceListing[] }) {
+function PriceTable({ models, providers }: { models: Model[]; providers: Provider[] }) {
   const save = useSavePrices();
   const [edits, setEdits] = useState<Edits>({});
   const [provider, setProvider] = useState("all");
   const [search, setSearch] = useState("");
 
-  const published = rows.filter((row) => row.published);
-  const providers = new Map(published.map((row) => [row.provider_id, row.provider]));
+  const published = models.filter((model) => model.published);
+  const offering = providers.filter((p) => published.some((model) => model.provider_id === p.id));
   const needle = search.trim().toLowerCase();
   // Touched rows stay whatever the filter says: they are what blocks or fails the save.
   const shown = published.filter(
-    (row) =>
-      edits[rowKey(row)] !== undefined ||
-      ((provider === "all" || String(row.provider_id) === provider) &&
-        [row.public_name, row.endpoint_name, row.upstream_name].some((text) =>
-          text.toLowerCase().includes(needle),
-        )),
+    (model) =>
+      edits[model.id] !== undefined ||
+      ((provider === "all" || String(model.provider_id) === provider) &&
+        model.public_name.toLowerCase().includes(needle)),
   );
   const { updates, invalid } = priceChanges(published, edits);
-  const detail = save.error?.detail;
-  const refused = published.find(
-    (row) => row.model_id === detail?.model_id && row.endpoint_id === detail.endpoint_id,
-  );
-  const refusedKey = refused && rowKey(refused);
   const touched = Object.keys(edits).length > 0;
+
+  /**
+   * Whether the refusal is about the row: the model it names or, when prices are missing, a sent
+   * one that lacks some.
+   */
+  const isRefused = (id: number) =>
+    save.error?.detail.code === "prices_missing"
+      ? save.variables!.some(
+          (row) => row.model_id === id && PRICE_FIELDS.some(([field]) => row[field] === null),
+        )
+      : save.error?.detail.model_id === id;
 
   /** A refusal is about what was sent, so it goes when that row changes. */
   function change(next: Edits) {
-    if (refusedKey && next[refusedKey] !== edits[refusedKey]) save.reset();
+    if (published.some(({ id }) => next[id] !== edits[id] && isRefused(id))) save.reset();
     setEdits(next);
   }
 
@@ -100,7 +99,7 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="all">All providers</SelectItem>
-            {[...providers].map(([id, name]) => (
+            {offering.map(({ id, name }) => (
               <SelectItem key={id} value={String(id)}>
                 {name}
               </SelectItem>
@@ -110,7 +109,7 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
         <Input
           type="search"
           aria-label="Filter models"
-          placeholder="Filter by model or endpoint"
+          placeholder="Filter by model"
           className="max-w-72"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
@@ -132,7 +131,6 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
           <TableHeader>
             <TableRow>
               <TableHead>Model</TableHead>
-              <TableHead>Endpoint</TableHead>
               {PRICE_FIELDS.map(([field, label]) => (
                 <TableHead key={field} numeric>
                   {label}
@@ -141,44 +139,29 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {shown.map((row) => {
-              const key = rowKey(row);
-              const draft = edits[key] ?? draftOf(row);
-              const wrong = key === refusedKey;
-              const siblings = published.filter((r) => r.model_id === row.model_id).length > 1;
+            {shown.map((model) => {
+              const draft = edits[model.id] ?? draftOf(model);
+              const wrong = isRefused(model.id);
               return (
-                <TableRow key={key} className={wrong ? "bg-danger/8" : undefined}>
+                <TableRow key={model.id} className={wrong ? "bg-danger/8" : undefined}>
                   <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
                     <p className="flex flex-wrap items-center gap-x-2 font-medium">
-                      {row.public_name}
-                      {row.unpriced && <UnpricedTag />}
+                      {model.public_name}
+                      {model.unpriced && <UnpricedTag />}
                     </p>
-                    <p className="text-label text-muted">{row.provider}</p>
+                    <p className="text-label text-muted">
+                      {providers.find((p) => p.id === model.provider_id)?.name}
+                    </p>
                     {wrong && <p className="text-label text-danger">{save.error!.message}</p>}
-                    {siblings && (
-                      <Button
-                        size="small"
-                        className="mt-1 h-auto min-h-7 py-1 text-left whitespace-normal"
-                        disabled={save.isPending}
-                        aria-label={`Copy to all endpoints of this model: ${row.public_name} on ${row.endpoint_name}`}
-                        onClick={() => change(copyToSiblings(published, edits, row))}
-                      >
-                        Copy to all endpoints of this model
-                      </Button>
-                    )}
-                  </TableCell>
-                  <TableCell className="min-w-36 wrap-anywhere whitespace-normal">
-                    <p>{row.endpoint_name}</p>
-                    <p className="text-label text-muted">{row.upstream_name}</p>
                   </TableCell>
                   {PRICE_FIELDS.map(([field, label]) => (
                     <TableCell key={field} numeric>
                       <PriceInput
-                        label={`${label} price of ${row.public_name} on ${row.endpoint_name}`}
+                        label={`${label} price of ${model.public_name}`}
                         value={draft[field]}
                         disabled={save.isPending}
                         onChange={(value) =>
-                          change({ ...edits, [key]: { ...draft, [field]: value } })
+                          change({ ...edits, [model.id]: { ...draft, [field]: value } })
                         }
                       />
                     </TableCell>
@@ -197,10 +180,17 @@ function PriceTable({ rows }: { rows: PriceListing[] }) {
 }
 
 export function Prices() {
-  const prices = usePrices();
+  const models = useModels();
+  const providers = useProviders();
   return (
     <Page title="Prices">
-      <Loaded query={prices}>{(rows) => <PriceTable rows={rows} />}</Loaded>
+      <Loaded query={models}>
+        {(known) => (
+          <Loaded query={providers}>
+            {(list) => <PriceTable models={known} providers={list} />}
+          </Loaded>
+        )}
+      </Loaded>
     </Page>
   );
 }

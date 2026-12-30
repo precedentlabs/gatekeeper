@@ -19,6 +19,7 @@ use crate::{
     discovery,
     error::ApiError,
     proxy::balance::Balancer,
+    realm::Realm,
     seal::Cipher,
     state::{AppState, Snapshot},
     store::{
@@ -101,6 +102,8 @@ enum KeyChange {
 struct EndpointTest {
     reachable: bool,
     status: Option<u16>,
+    /// The tenant may use public addresses only, and the endpoint has none.
+    not_public: bool,
     duration_ms: u64,
 }
 
@@ -176,9 +179,13 @@ impl Endpoint {
         Self {
             stored,
             running: load.running,
-            health: if load.healthy { "healthy" } else { "unhealthy" },
+            health: health(load.healthy),
         }
     }
+}
+
+pub(super) const fn health(is_healthy: bool) -> &'static str {
+    if is_healthy { "healthy" } else { "unhealthy" }
 }
 
 fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<WithoutToken> {
@@ -187,9 +194,10 @@ fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<Witho
     let Some(model) = models.find(|model| model.provider_id == provider_id) else {
         return Vec::new();
     };
+    let now = Timestamp::now();
     // The token first: finding out about the access takes a look at every model.
     let lacks_token = |user: &&User| {
-        user.enabled
+        user.is_enabled_at(now)
             && live.user_token(user.id, model).is_err()
             && live.has_access(user.id, provider_id)
     };
@@ -224,6 +232,11 @@ async fn save(
     + 'static,
 ) -> Result<Json<Provider>, ApiError> {
     let state = Arc::clone(&commit.state);
+    if input.per_user_token && state.realm == Realm::Service {
+        return Err(ApiError::InvalidRequest(
+            "Only an organization's own provider can require user tokens.",
+        ));
+    }
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let id = write_name(t, now, actor, &input.name)?;
         let options = TokenOptions {
@@ -244,7 +257,12 @@ async fn create(
     commit: Commit,
     JsonBody(input): JsonBody<ProviderInput>,
 ) -> Result<Json<Provider>, ApiError> {
-    save(commit, input, providers::create).await
+    let state = Arc::clone(&commit.state);
+    save(commit, input, move |t, now, actor, name| {
+        let max = state.standing.load().max_providers;
+        providers::create(t, now, actor, name, max)
+    })
+    .await
 }
 
 async fn update(
@@ -267,7 +285,7 @@ async fn create_endpoint(
     JsonBody(new): JsonBody<NewEndpoint>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         let update = new.endpoint.update(&cipher);
         providers::create_endpoint(t, now, actor, new.provider_id, &update)
@@ -282,7 +300,7 @@ async fn update_endpoint(
     JsonBody(input): JsonBody<EndpointInput>,
 ) -> Result<Json<Endpoint>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let write = move |t: &Transaction<'_>, now, actor: Actor<'_>| {
         providers::update_endpoint(t, now, actor, id, &input.update(&cipher)).map(|()| id)
     };
@@ -297,23 +315,22 @@ async fn delete_endpoint(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode
 }
 
 /// Says nothing of what the endpoint answered: it may quote the API key.
-async fn test(
-    State(state): State<Arc<AppState>>,
-    Ids(id): Ids<i64>,
-) -> Result<Json<EndpointTest>, ApiError> {
-    let test = discovery::test(&state, id).await?;
+async fn test(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<EndpointTest>, ApiError> {
+    commit.check().await?;
+    let test = discovery::test(&commit.state, id).await?;
     Ok(Json(EndpointTest {
         reachable: test.status.is_some(),
         status: test.status.map(|status| status.as_u16()),
+        not_public: test.not_public,
         duration_ms: u64::try_from(test.duration.as_millis()).unwrap_or(u64::MAX),
     }))
 }
 
-async fn discover(
-    State(state): State<Arc<AppState>>,
-    Ids(id): Ids<i64>,
-) -> Result<Json<Endpoint>, ApiError> {
-    discovery::discover(&state, id).await?;
-    let endpoint = state.db.read(move |conn| providers::endpoint(conn, id));
-    Ok(Json(Endpoint::new(endpoint.await?, &state.balancer)))
+async fn discover(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<Endpoint>, ApiError> {
+    commit.check().await?;
+    let state = Arc::clone(&commit.state);
+    let found = discovery::discover(&state, id).await?;
+    let write = move |t: &Transaction<'_>, now, _: Actor<'_>| found.store(t, now, id).map(|()| id);
+    let Json(endpoint) = commit.save(write, providers::endpoint).await?;
+    Ok(Json(Endpoint::new(endpoint, &state.balancer)))
 }

@@ -1,26 +1,24 @@
 //! Requests to models: the real server, tunnels to it and scripted endpoints.
 
-use std::{net::Ipv4Addr, time::Duration};
+use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
 
 use early::{EVENT, End, USAGE, ended};
 use futures_util::future::join_all;
 use gatekeeper::{
-    audit::{Actor, Kind},
+    audit::Kind,
     catalog::{Api, AuthStyle},
-    server::database_path,
-    store::{
-        groups::{self, GroupUpdate},
-        providers::EndpointUpdate,
-    },
+    files::database_path,
+    prices::Prices,
+    store::providers::EndpointUpdate,
 };
-use gk_policy::{BlockSettings, Counting, Qos, Target, Windows};
+use gk_policy::{BlockSettings, Counting, Limit, Monthly, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
-        Busy, Gateway, OK, STREAM, chat, list, listed, max, ok, one_slot, require_tokens, row,
-        running, set_token, settings, spawn, status, text, token_gateway,
+        Busy, Gateway, MESSAGE, OK, PRICES, STREAM, chat, list, listed, max, ok, one_slot,
+        require_tokens, row, running, set_token, settings, spawn, status, text, token_gateway,
     },
-    in_time, refusal, until,
+    in_time, pass, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
 };
 use http::{
@@ -110,6 +108,7 @@ pub mod early {
                     let update = UserUpdate {
                         display_name: String::new(),
                         enabled: false,
+                        ends_at: None,
                     };
                     server
                         .write(move |t| users::update(t, now, actor, user_id, &update))
@@ -267,14 +266,14 @@ async fn a_request_passes_with_only_the_endpoints_credential_and_is_recorded() {
     }
     let login = gateway.server.audit(Kind::LoginAccepted).await.remove(0);
     let expected = json!({
-        "stream": "usage", "id": null, "ts": null, "user_id": bob, "username": "bob", "key_id": 1,
+        "stream": "usage", "tenant": "a", "id": null, "ts": null, "user_id": bob, "username": "bob", "key_id": 1,
         "model_id": open, "model_name": "open", "provider_name": "pool", "endpoint_id": gpu,
         "endpoint_name": "gpu", "api": "chat", "status": 200, "error_code": null,
         "duration_ms": null, "ttfb_ms": null, "queued_ms": null, "tok_in": 40,
         "tok_cache_read": 60, "tok_cache_write": 0, "tok_out": 7,
         "cost_nusd": 40 * 1000 + 60 * 100 + 7 * 10_000, "estimated": false,
         "conn_id": login.conn_id, "ip": "127.0.0.1", "user_agent": "codex/1",
-        "bytes_in": body.len(), "bytes_out": answer.len(),
+        "bytes_in": body.len(), "bytes_out": answer.len(), "global": false,
     });
     assert_eq!(usage, expected);
     gateway.stop().await;
@@ -306,9 +305,9 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     let bob = gateway.user("bob", BlockSettings::default()).await;
     let carol = gateway.server.connect("carol", false).await;
     let provider = gateway.provider;
-    require_tokens(&gateway.server, provider, true).await;
+    require_tokens(&gateway.state, provider, true).await;
     let alice_id = gateway.server.user("alice").await;
-    set_token(&gateway.server, alice_id, provider, "sk-alice").await;
+    set_token(&gateway.state, alice_id, provider, "sk-alice").await;
 
     let post = |client: &Client, path: &str| {
         client
@@ -367,7 +366,7 @@ async fn a_provider_with_user_tokens_gets_the_users_own_and_refuses_who_has_none
     assert_eq!(credentials(&seen), ["authorization: Bearer sk-alice"]);
     assert_eq!(listed(&bob).await, [""; 0]);
 
-    require_tokens(&gateway.server, provider, false).await;
+    require_tokens(&gateway.state, provider, false).await;
     for client in [&alice, &bob] {
         assert_eq!(listed(client).await, ["m"]);
         first.script(ok());
@@ -391,7 +390,13 @@ async fn users_see_the_models_that_their_own_token_lists() {
     let bob_id = server.user("bob").await;
     // Nothing is asked for who can use nothing.
     let carol = server.connect("carol", false).await;
-    set_token(server, server.user("carol").await, provider, "sk-carol").await;
+    set_token(
+        &gateway.state,
+        server.user("carol").await,
+        provider,
+        "sk-carol",
+    )
+    .await;
     upstream.script_list(list(&["up/a"]));
     assert_eq!(listed(&carol).await, [""; 0]);
     assert!(upstream.take_seen().is_empty());
@@ -401,7 +406,7 @@ async fn users_see_the_models_that_their_own_token_lists() {
         (&alice, alice_id, "sk-alice", "a"),
         (&bob, bob_id, "sk-bob", "b"),
     ] {
-        set_token(server, id, provider, token).await;
+        set_token(&gateway.state, id, provider, token).await;
         assert_eq!(listed(client).await, [name]);
         let seen = upstream.take_seen();
         assert_eq!(seen.len(), 1, "one list for both answers");
@@ -429,13 +434,13 @@ async fn users_see_the_models_that_their_own_token_lists() {
         ),
         ("a hang-up", Reply::default().disconnect()),
     ] {
-        set_token(server, alice_id, provider, "sk-alice").await;
+        set_token(&gateway.state, alice_id, provider, "sk-alice").await;
         upstream.script_list(reply);
         // It would count if the endpoint was asked twice.
         upstream.script_list(list(&["up/a"]));
         assert_eq!(listed(&alice).await, ["a", "b"], "{case}");
         assert_eq!(upstream.take_seen().len(), 1, "{case}");
-        set_token(server, alice_id, provider, "sk-alice").await;
+        set_token(&gateway.state, alice_id, provider, "sk-alice").await;
         assert_eq!(listed(&alice).await, ["a"], "{case}: a new token");
         upstream.take_seen();
     }
@@ -452,7 +457,7 @@ async fn a_running_fetch_replaces_neither_a_later_check_nor_the_list_of_a_new_to
     let slow = || Reply::default().wait(&gate);
     let old = || slow().head(200, &[]).send(r#"{"data":[{"id":"up/a"}]}"#);
 
-    set_token(server, alice_id, provider, "sk-1").await;
+    set_token(&gateway.state, alice_id, provider, "sk-1").await;
     upstream.script_list(old());
     let first = spawn(models());
     running(&upstream, 1).await;
@@ -467,11 +472,11 @@ async fn a_running_fetch_replaces_neither_a_later_check_nor_the_list_of_a_new_to
     assert!(answer.contains(r#""id":"b""#), "{answer}");
     assert_eq!(listed(&alice).await, ["b"], "not the older one");
 
-    set_token(server, alice_id, provider, "sk-2").await;
+    set_token(&gateway.state, alice_id, provider, "sk-2").await;
     upstream.script_list(old());
     let first = spawn(models());
     running(&upstream, 1).await;
-    set_token(server, alice_id, provider, "sk-3").await;
+    set_token(&gateway.state, alice_id, provider, "sk-3").await;
     upstream.script_list(list(&["up/b"]));
     assert_eq!(listed(&alice).await, ["b"], "asked with the new token");
     gate.add_permits(1);
@@ -500,7 +505,7 @@ async fn every_api_has_its_route_and_its_usage() {
         ),
         (
             "messages",
-            r#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#,
+            MESSAGE,
             "messages 200 - 1/3/2/4 45300",
         ),
         (
@@ -1082,13 +1087,6 @@ async fn a_free_slot_goes_to_the_highest_class_and_never_to_a_client_that_left()
     gateway.stop().await;
 }
 
-/// Moves the clock, and lets the tasks go on by real time.
-async fn advance(time: Duration) {
-    tokio::time::pause();
-    tokio::time::advance(time).await;
-    tokio::time::resume();
-}
-
 #[tokio::test]
 async fn waiting_ends_after_30_seconds_in_total() {
     let Busy {
@@ -1115,7 +1113,7 @@ async fn waiting_ends_after_30_seconds_in_total() {
     let waiting = chat(&alice, "both", "");
     let waiting = tokio::spawn(async { waiting.send().await.expect("an answer") });
     gateway.waiting(1).await;
-    advance(Duration::from_secs(20)).await;
+    pass(Duration::from_secs(20)).await;
     assert_eq!(text(alice.request(Method::GET, "/v1/models")).await.0, 200);
     gateway.waiting(1).await;
     // The first endpoint is free now, but down. The time at the second one is what is left.
@@ -1130,7 +1128,7 @@ async fn waiting_ends_after_30_seconds_in_total() {
     .await;
     // In small steps, so that the end is seen when it comes.
     until("the refusal", async || {
-        advance(Duration::from_millis(250)).await;
+        pass(Duration::from_millis(250)).await;
         waiting.is_finished().then_some(())
     })
     .await;
@@ -1194,17 +1192,7 @@ async fn limits_belong_to_the_block_that_sets_them() {
     assert_eq!(text(chat(&bob, "fast", "")).await.0, 200);
 
     // Two members share two places.
-    let group = GroupUpdate {
-        name: "team".to_owned(),
-        user_ids: vec![
-            gateway.server.user("carol").await,
-            gateway.server.user("dave").await,
-        ],
-    };
-    let group_id = gateway
-        .server
-        .write(move |t| groups::create(t, Timestamp::now(), Actor::default(), &group));
-    let group_id = group_id.await;
+    let group_id = gateway.group("team", ["carol", "dave"]).await;
     let shared = settings(|s| {
         s.concurrency = Some(max(2));
         s.counting = Counting::Shared;
@@ -1333,23 +1321,56 @@ async fn models_without_a_path_do_not_exist_for_the_user() {
 }
 
 #[tokio::test]
-async fn a_new_price_applies_to_the_next_request() {
+async fn a_used_up_month_refuses_and_is_audited() {
     let gateway = Gateway::start().await;
-    let upstream = Upstream::start().await;
-    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
-    let model = gateway.model("m", &[gpu]).await;
+    let nowhere = (Ipv4Addr::LOCALHOST, 1).into();
+    let gpu = gateway.endpoint("gpu", nowhere, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let one_token = settings(|s| s.tokens_out = Some(Limit::Max(NonZeroU64::MIN)));
+    let bob = gateway.user("bob", one_token).await;
+    let spent = Monthly {
+        tokens_out: 1,
+        ..Monthly::default()
+    };
+    gateway.set_spent("bob", spent).await;
+
+    let refused = refusal(chat(&bob, "m", "")).await;
+    assert_eq!(refused, (403, "monthly_limit_reached".to_owned()));
+    let audited = gateway.server.audit(Kind::AccessRefused).await;
+    let reasons: Vec<_> = audited.iter().map(|entry| &entry.detail).collect();
+    assert_eq!(reasons, [r#"{"reason":"monthly_limit"}"#]);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn the_prices_of_the_model_at_admission_count_at_whichever_endpoint_answers() {
+    let gateway = Gateway::start().await;
+    let (first, second) = (Upstream::start().await, Upstream::start().await);
+    let a = gateway.endpoint("a", first.address, |_| {}).await;
+    let b = gateway
+        .endpoint("b", second.address, |endpoint| endpoint.priority = 1)
+        .await;
+    let model = gateway.model("m", &[a, b]).await;
     let bob = gateway.user("bob", BlockSettings::default()).await;
     let gate = gate();
-    upstream.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
+    (0..2).for_each(|_| first.script(status(503)));
+    second.script(Reply::default().wait(&gate).head(200, &[]).send(OK));
     let running_since_before = spawn(chat(&bob, "m", ""));
-    running(&upstream, 1).await;
-    gateway.set_output_price(model, gpu, 70_000_000).await;
+    running(&second, 1).await;
+    let output = Some(70_000_000);
+    let dearer = Prices { output, ..PRICES };
+    gateway.set_prices(model, dearer).await;
     gate.add_permits(1);
     running_since_before.await.expect("ends");
     assert_eq!(gateway.last_usage(1).await, "chat 200 - 1/0/0/1 11000");
-    upstream.script(ok());
+    first.script(ok());
     text(chat(&bob, "m", "")).await;
     assert_eq!(gateway.last_usage(2).await, "chat 200 - 1/0/0/1 71000");
+    let rows = gateway.usage(2).await;
+    assert_eq!(
+        [&rows[0]["endpoint_name"], &rows[1]["endpoint_name"]],
+        ["b", "a"]
+    );
     gateway.stop().await;
 }
 
@@ -1421,7 +1442,8 @@ async fn a_stopping_server_ends_requests_and_keeps_their_records() {
         .expect("an event");
     let unanswered = tokio::spawn(chat(&bob, "m", "").send());
     running(&upstream, 2).await;
-    let database = database_path(&gateway.server.state().config);
+    let state = gateway.server.state();
+    let database = database_path(&state.shared.config, state.realm);
     gateway.stop().await;
     running(&upstream, 0).await;
     streaming.chunk().await.expect_err("cut off");

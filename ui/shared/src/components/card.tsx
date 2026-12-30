@@ -27,7 +27,7 @@ type CardHeaderProps = {
 export function CardHeader({ title, qualifier, children }: CardHeaderProps) {
   return (
     <header data-slot="card-header" className="mb-3.5 flex min-h-7 flex-wrap items-center gap-2">
-      <h2 className="text-title font-semibold">{title}</h2>
+      <h2 className="min-w-0 text-title font-semibold wrap-anywhere">{title}</h2>
       {qualifier !== undefined && <span className="text-label text-muted">{qualifier}</span>}
       <div className="ml-auto flex items-center gap-2">{children}</div>
     </header>

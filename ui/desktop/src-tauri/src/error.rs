@@ -1,7 +1,7 @@
 //! Why a command failed, in words for the user.
 
 use gk_client::ClientError;
-use gk_proto::invite::InviteError;
+use gk_proto::{invite::InviteError, username};
 use serde::{Serialize, Serializer, ser::SerializeStruct as _};
 
 #[derive(Debug, thiserror::Error)]
@@ -12,8 +12,17 @@ pub enum AppError {
     Invite(#[from] InviteError),
     #[error("{0}")]
     Invalid(&'static str),
+    /// The login name typed for a seat code.
+    #[error("{}", username::RULE)]
+    LoginName,
     #[error("Anyone who can reach this address can use your models.")]
     AddressUnconfirmed,
+    /// The server of an invite could not be reached; why is in the log.
+    #[error(
+        "The server {0} cannot be reached. Check your internet connection or ask whoever sent you \
+         the invite."
+    )]
+    Unreachable(String),
     #[error("the passphrase of an admin connection is never remembered")]
     AdminPassphrase,
     #[error(
@@ -47,6 +56,15 @@ impl From<tauri_plugin_opener::Error> for AppError {
 }
 
 impl AppError {
+    /// A failure to ask, or to join, the server `host` of an invite.
+    pub fn from_invite_server(host: &str, error: ClientError) -> Self {
+        if matches!(error, ClientError::Connection(_) | ClientError::Timeout) {
+            tracing::warn!(%error, host, "the server of an invite cannot be reached");
+            return Self::Unreachable(host.to_owned());
+        }
+        error.into()
+    }
+
     pub fn is_wrong_passphrase(&self) -> bool {
         matches!(self, Self::Client(error) if matches!(**error, ClientError::WrongPassphrase))
     }
@@ -55,6 +73,9 @@ impl AppError {
     fn kind(&self) -> &'static str {
         match self {
             Self::AddressUnconfirmed => "address_unconfirmed",
+            Self::Invalid(_) => "invalid",
+            Self::LoginName => "login_name",
+            Self::Client(error) if error.is_name_taken() => "login_name",
             Self::Client(error) if matches!(**error, ClientError::HostKeyMismatch) => {
                 "host_key_mismatch"
             }
@@ -69,5 +90,56 @@ impl Serialize for AppError {
         reply.serialize_field("kind", self.kind())?;
         reply.serialize_field("message", &self.to_string())?;
         reply.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_front_end_learns_which_failures_it_reacts_to() {
+        let refused = |code: &str| {
+            AppError::from(ClientError::Refused {
+                code: code.to_owned(),
+                message: "Refused.".to_owned(),
+            })
+        };
+        for (error, expected) in [
+            (AppError::LoginName, "login_name"),
+            (refused("name_taken"), "login_name"),
+            (refused("quota_reached"), "other"),
+            (ClientError::HostKeyMismatch.into(), "host_key_mismatch"),
+            (ClientError::MaybeJoined.into(), "other"),
+            (AppError::AddressUnconfirmed, "address_unconfirmed"),
+            (AppError::Invalid("Enter a name."), "invalid"),
+        ] {
+            let reply = serde_json::to_value(&error).expect("serialises");
+            assert_eq!(reply["kind"], expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_a_server_that_cannot_be_reached_is_said_to_be_so() {
+        let unreachable = "The server gate.example cannot be reached. Check your internet \
+                           connection or ask whoever sent you the invite.";
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        for (error, expected) in [
+            (russh::Error::IO(refused).into(), unreachable),
+            (ClientError::Timeout, unreachable),
+            (
+                ClientError::HostKeyMismatch,
+                "the server's host key is not the one from the invite",
+            ),
+            // The invite may be used up, which trying again would not mend.
+            (
+                ClientError::MaybeJoined,
+                "the server's answer was lost; you may have joined already, ask your admin before \
+                 you try again",
+            ),
+        ] {
+            let shown = AppError::from_invite_server("gate.example", error).to_string();
+            assert_eq!(shown, expected);
+        }
     }
 }

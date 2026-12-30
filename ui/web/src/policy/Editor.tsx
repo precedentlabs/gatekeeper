@@ -15,14 +15,24 @@ import { Switch } from "@gatekeeper/shared/components/switch";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { ArrowLeft, WandSparkles } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { Link, useBeforeUnload, useBlocker } from "react-router";
 
 import { ApiError } from "../api/client";
 import { usePolicies, useSavePolicy } from "../api/policies";
+import { ScopeContext } from "../api/scope";
 import { Canvas, FIT_VIEW } from "./Canvas";
 import type { Catalog } from "./catalog";
-import { grantsNothing } from "./graph";
+import { grantsNothing, idleBudgets } from "./graph";
 import { Palette } from "./Palette";
 import { SidePanel } from "./SidePanel";
 import {
@@ -75,6 +85,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
   const { base, draft, dirty, content, edit, load, setBase } = useDraft(policy);
   const policies = usePolicies();
   const save = useSavePolicy();
+  const scope = useContext(ScopeContext);
   const { fitView } = useReactFlow();
   const [failure, setFailure] = useState<Failure>();
   const [conflict, setConflict] = useState(false);
@@ -82,6 +93,14 @@ function EditorPage({ policy, catalog }: EditorProps) {
 
   const graph = useGraph(draft);
   const inert = useMemo(() => grantsNothing(graph, catalog), [graph, catalog]);
+  const idle = useMemo(() => idleBudgets(graph, catalog), [graph, catalog]);
+  /** The token limit fields of the open side panel. */
+  const tokenLimits = useRef<HTMLDivElement>(null);
+  const openTokenLimits = useCallback((id: string) => {
+    // The panel has to be there before its field can take the focus.
+    flushSync(() => edit((d) => select(d, id)));
+    tokenLimits.current!.querySelector("button")!.focus();
+  }, []);
   const selected = draft.nodes.filter((node) => node.selected);
   const open = selected.length === 1 ? selected[0] : undefined;
   const refusal = failure?.content === content ? failure : undefined;
@@ -148,7 +167,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
         <>
           {dirty && <Badge tone="warning">unsaved changes</Badge>}
           <Button asChild variant="ghost">
-            <Link to="/admin/policies">
+            <Link to={`/${scope}policies`}>
               <ArrowLeft />
               All policies
             </Link>
@@ -175,9 +194,10 @@ function EditorPage({ policy, catalog }: EditorProps) {
     >
       <section
         aria-label="Policy editor"
+        data-fills
         // An edit during a save would be neither in it nor in its answer.
         inert={save.isPending}
-        className="-mb-10 flex h-[calc(100dvh-104px)] min-h-120 flex-col overflow-hidden rounded-xl border bg-surface max-md:mb-0 max-md:h-auto"
+        className="-mb-10 flex min-h-120 flex-[1_1_0px] flex-col overflow-hidden rounded-xl border bg-surface max-md:mb-0 max-md:flex-none"
       >
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b px-3 py-2">
           <label className="flex items-center gap-2 text-label font-medium text-muted">
@@ -234,6 +254,8 @@ function EditorPage({ policy, catalog }: EditorProps) {
             graph={graph}
             catalog={catalog}
             inert={inert}
+            idle={idle}
+            onTokenLimits={openTokenLimits}
             refused={refusal?.block}
             open={open}
             edit={edit}
@@ -246,6 +268,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
               catalog={catalog}
               timezone={draft.timezone}
               missing={inert.get(open.id)}
+              tokenLimits={tokenLimits}
               onSettings={(settings) => edit((d) => changeSettings(d, open.id, settings))}
               onLink={(link) => edit((d) => addLink(d, link))}
               onUnlink={(link) => edit((d) => removeLink(d, link))}

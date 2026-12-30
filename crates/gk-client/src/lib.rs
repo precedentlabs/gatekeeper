@@ -2,8 +2,10 @@
 //! desktop app both drive it.
 
 pub mod backoff;
+pub mod http;
 pub mod join;
 pub mod keys;
+pub mod limits;
 pub mod profile;
 pub mod session;
 pub mod tunnel;
@@ -21,6 +23,8 @@ pub enum ClientError {
     Listen { addr: SocketAddr, error: io::Error },
     #[error("a passphrase is required")]
     PassphraseRequired,
+    #[error("a seat code needs your first name, last name and username")]
+    PersonRequired,
     #[error("the passphrase is wrong or the key file is damaged")]
     WrongPassphrase,
     #[error("the server's host key is not the one from the invite")]
@@ -33,13 +37,26 @@ pub enum ClientError {
     Timeout,
     #[error("connection failed: {0}")]
     Connection(#[from] Box<russh::Error>),
-    #[error("the join request failed: {0}")]
+    #[error("the request to the server failed: {0}")]
     Http(#[from] hyper::Error),
     /// The server's own error code and message, for example `invalid_invite`.
     #[error("{message}")]
-    InviteRefused { code: String, message: String },
-    #[error("the server gave an unexpected answer to the invite")]
+    Refused { code: String, message: String },
+    #[error("the server gave an unexpected answer")]
     UnexpectedReply,
+    /// A join was sent, and it is not known what became of it.
+    #[error(
+        "the server's answer was lost; you may have joined already, ask your admin before you try \
+         again"
+    )]
+    MaybeJoined,
+}
+
+impl ClientError {
+    /// Whether the server refused the login name chosen for a seat code; another one can be tried.
+    pub fn is_name_taken(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if code == "name_taken")
+    }
 }
 
 impl From<russh::Error> for ClientError {

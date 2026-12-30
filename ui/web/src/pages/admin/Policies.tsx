@@ -19,10 +19,11 @@ import {
 import { toast } from "@gatekeeper/shared/components/toast";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Plus } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Loaded } from "../../api/Loaded";
+import { useAssignedProviders } from "../../api/assigned";
 import type { ApiError } from "../../api/client";
 import { useGroups } from "../../api/groups";
 import { useModels } from "../../api/models";
@@ -33,6 +34,7 @@ import {
   useSavePolicy,
 } from "../../api/policies";
 import { useProviders } from "../../api/providers";
+import { ScopeContext } from "../../api/scope";
 import { useUsers } from "../../api/users";
 import { Editor } from "../../policy/Editor";
 import { TimezoneSelect, browserTimezone } from "../../policy/TimezoneSelect";
@@ -48,14 +50,15 @@ function useCatalog() {
   const groups = useGroups();
   const providers = useProviders();
   const models = useModels();
+  const assigned = useAssignedProviders();
   const catalog = useMemo(
     () =>
-      users.data && groups.data && providers.data && models.data
-        ? toCatalog(users.data, groups.data, providers.data, models.data)
+      users.data && groups.data && providers.data && models.data && assigned.data
+        ? toCatalog(users.data, groups.data, providers.data, models.data, assigned.data)
         : undefined,
-    [users.data, groups.data, providers.data, models.data],
+    [users.data, groups.data, providers.data, models.data, assigned.data],
   );
-  const queries: UseQueryResult<unknown, ApiError>[] = [users, groups, providers, models];
+  const queries: UseQueryResult<unknown, ApiError>[] = [users, groups, providers, models, assigned];
   const query =
     queries.find(({ data }) => data === undefined) ??
     queries.find(({ isError }) => isError) ??
@@ -66,6 +69,7 @@ function useCatalog() {
 function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
   const [name, setName] = useState("");
   const [timezone, setTimezone] = useState(browserTimezone);
+  const base = useContext(ScopeContext);
   const create = useCreatePolicy();
   const navigate = useNavigate();
 
@@ -74,10 +78,13 @@ function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
       title="New policy"
       action="Create policy"
       onClose={onClose}
-      onSubmit={async () => {
+      onSubmit={() => {
         const policy = { name: name.trim(), timezone, enabled: true, sort, blocks: [], edges: [] };
-        const { id } = await create.mutateAsync(policy);
-        await navigate(`/admin/policies/${id}`);
+        // Runs only while this form is shown: a late answer must not lead back from another page,
+        // perhaps into another tenant.
+        return create.mutateAsync(policy, {
+          onSuccess: ({ id }) => navigate(`/${base}policies/${id}`),
+        });
       }}
     >
       <Field label="Name">
@@ -103,6 +110,7 @@ function NewPolicy({ sort, onClose }: { sort: number; onClose: () => void }) {
 type PolicyListProps = { policies: Policy[]; refresh: () => void };
 
 function PolicyList({ policies, refresh }: PolicyListProps) {
+  const base = useContext(ScopeContext);
   const { catalog } = useCatalog();
   const save = useSavePolicy();
   const remove = useDeletePolicy();
@@ -194,7 +202,7 @@ function PolicyList({ policies, refresh }: PolicyListProps) {
                     </TableCell>
                     <TableCell className="whitespace-normal">
                       <Link
-                        to={`/admin/policies/${id}`}
+                        to={`/${base}policies/${id}`}
                         className="font-medium text-accent hover:underline"
                       >
                         {name}
@@ -262,11 +270,12 @@ function PolicyEditor({ policy }: { policy: Policy }) {
 }
 
 function PolicyNotFound() {
+  const base = useContext(ScopeContext);
   return (
     <Page title="Policy not found">
       <p className="text-muted">
         It may have been deleted.{" "}
-        <Link to="/admin/policies" className="text-accent hover:underline">
+        <Link to={`/${base}policies`} className="text-accent hover:underline">
           All policies
         </Link>
       </p>

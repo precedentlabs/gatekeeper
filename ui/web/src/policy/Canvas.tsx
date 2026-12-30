@@ -59,13 +59,25 @@ type CanvasProps = {
   graph: Graph;
   catalog: Catalog;
   inert: ReadonlyMap<string, string>;
+  idle: ReadonlyMap<string, ReadonlySet<string>>;
+  onTokenLimits: (blockId: string) => void;
   refused: string | undefined;
   /** The block shown in the side panel. */
   open: BlockNode | undefined;
   edit: (change: (draft: Draft) => Draft) => void;
 };
 
-export function Canvas({ draft, graph, catalog, inert, refused, open, edit }: CanvasProps) {
+export function Canvas({
+  draft,
+  graph,
+  catalog,
+  inert,
+  idle,
+  onTokenLimits,
+  refused,
+  open,
+  edit,
+}: CanvasProps) {
   const { getViewport, setViewport, screenToFlowPosition } = useReactFlow();
   const container = useRef<HTMLDivElement>(null);
   const [start, setStart] = useState<OnConnectStartParams | null>(null);
@@ -81,8 +93,8 @@ export function Canvas({ draft, graph, catalog, inert, refused, open, edit }: Ca
   }, [start, graph, catalog]);
 
   const state = useMemo(
-    () => ({ catalog, inert, linkable, refused }),
-    [catalog, inert, linkable, refused],
+    () => ({ catalog, inert, idle, onTokenLimits, linkable, refused }),
+    [catalog, inert, idle, onTokenLimits, linkable, refused],
   );
 
   // The side panel takes space from the canvas and may cover the block it shows.

@@ -17,12 +17,13 @@ use tokio::{
     task::spawn_blocking,
     time::timeout,
 };
+use tracing::Instrument as _;
 
 use super::{Failure, PARALLEL, list, log};
 use crate::{
     catalog::{AuthStyle, Credential, Endpoint, Model, Route, UserToken},
     error::ApiError,
-    state::{AppState, Snapshot},
+    state::{AppState, Globals, Snapshot, both_permits},
 };
 
 /// Someone waits for the answer.
@@ -72,6 +73,8 @@ struct Names {
 /// Which models a user is shown.
 pub struct Shown<'a> {
     live: &'a Snapshot,
+    /// What the service offers now, which may be less than `live` knows.
+    globals: Arc<Globals>,
     user: i64,
     /// By endpoint. One that is not here is unknown.
     lists: HashMap<i64, Listing>,
@@ -154,6 +157,9 @@ impl Shown<'_> {
     /// The one rule for every list of models. The user must have a path to the model. A request for
     /// a model that is not shown for its lists is sent all the same: the provider decides.
     pub fn shows(&self, model: &Model) -> bool {
+        if !self.globals.is_offered(model) {
+            return false;
+        }
         match self.live.user_token(self.user, model) {
             Ok(None) => return true,
             Ok(Some(_)) => {}
@@ -195,7 +201,12 @@ pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> 
     };
     // What came in time counts.
     let _ = timeout(TIMEOUT, all).await;
-    Shown { live, user, lists }
+    Shown {
+        live,
+        globals: state.shared.globals.load_full(),
+        user,
+        lists,
+    }
 }
 
 /// Asks every endpoint that would get the user's token with a request for a published model of the
@@ -285,11 +296,11 @@ async fn fetch(
     turn: Option<OwnedSemaphorePermit>,
 ) -> Result<Listing, Option<StatusCode>> {
     // It is never closed. The time for the answer starts with the permit.
-    let permit = Arc::clone(&state.user_lists_at_once).acquire_owned().await;
+    let permits = both_permits(&state.user_lists_at_once, &state.shared.user_lists_at_once).await;
     let (state, endpoint) = (Arc::clone(state), Arc::clone(endpoint));
     let token = Arc::clone(token);
-    let task = tokio::spawn(async move {
-        let _permits = (permit, turn);
+    let task = async move {
+        let _permits = (permits, turn);
         let asked = Instant::now();
         let answer = match list(&state, &endpoint, Some(&token), TIMEOUT).await {
             Ok(found) if found.is_complete => {
@@ -300,7 +311,7 @@ async fn fetch(
             Err(failure) => {
                 let status = match failure {
                     Failure::Refused(status) => Some(status),
-                    Failure::NoAnswer(_) | Failure::NotAList => None,
+                    Failure::NoAnswer(_) | Failure::NotPublic | Failure::NotAList => None,
                 };
                 log(&endpoint, Some(&token), failure);
                 Err(status)
@@ -310,9 +321,11 @@ async fn fetch(
         let kept = Kept { asked, listing };
         state.user_lists.keep((token.id, endpoint.id), kept);
         answer
-    });
+    };
     // The task fails only by a panic, and then there is no list.
-    task.await.unwrap_or(Err(None))
+    tokio::spawn(task.in_current_span())
+        .await
+        .unwrap_or(Err(None))
 }
 
 #[cfg(test)]
@@ -328,13 +341,13 @@ mod tests {
     };
 
     use super::{
-        super::tests::{Log, Upstream, add},
+        super::tests::{Upstream, add},
         *,
     };
     use crate::{
         catalog::{ApiSet, Catalog, Kind},
         prices::Prices,
-        server::testing::state,
+        server::testing::{Log, state},
         store::{
             providers::{self, EndpointUpdate, OnNewHost},
             testing::{
@@ -577,6 +590,9 @@ mod tests {
             policy: Engine::compile(&PolicySet::default()),
             catalog: Catalog::default(),
             tokens: std::iter::once(((1, 1), Arc::new(token))).collect(),
+            warn_percent: 80,
+            block_names: HashMap::default(),
+            mirrored: Vec::new(),
         };
         for (case, endpoints, expected) in cases {
             let known = (0..).zip(&endpoints).filter_map(|(id, (_, names))| {
@@ -598,7 +614,6 @@ mod tests {
                     enabled,
                 }),
                 upstream_name: "m".into(),
-                prices: Prices::default(),
             });
             let mut model = Model {
                 id: 1,
@@ -608,10 +623,13 @@ mod tests {
                 description: "".into(),
                 provider: "local".into(),
                 per_user_token: true,
+                prices: Prices::default(),
                 routes: routes.collect(),
+                global: None,
             };
             let mut shown = Shown {
                 live: &live,
+                globals: Arc::default(),
                 user: 1,
                 lists,
             };

@@ -9,8 +9,8 @@ npm ci --ignore-scripts --prefix ui
 node scripts/third-party-licenses.mjs
 ```
 
-It covers 545 Rust crates, linked into the server or the desktop app on at least one of the
-released platforms, 92 npm packages in the web UI and the desktop app, and 6 components that come in
+It covers 554 Rust crates, linked into the server or the desktop app on at least one of the
+released platforms, 93 npm packages in the web UI and the desktop app, and 6 components that come in
 neither. A crate that offers a choice of licences is listed under the one taken; an npm package under
 the expression it states. The source of every crate and package, those under MPL-2.0 included, is the
 published one of the named version on <https://crates.io> or <https://www.npmjs.com>.
@@ -18,12 +18,12 @@ published one of the named version on <https://crates.io> or <https://www.npmjs.
 | Licence | Components |
 |---|---|
 | 0BSD | 2 |
-| Apache-2.0 | 364 |
+| Apache-2.0 | 368 |
 | Apache-2.0 OR MIT | 1 |
 | BSD-3-Clause | 11 |
 | BSL-1.0 | 2 |
 | ISC | 21 |
-| MIT | 219 |
+| MIT | 225 |
 | MIT AND ISC AND BSD-3-Clause | 1 |
 | MIT OR Apache-2.0 | 1 |
 | MPL-2.0 | 5 |
@@ -85,7 +85,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ### Apache-2.0
 
-Used by: aead 0.6.1, aes 0.9.4, aes-gcm 0.11.1, anyhow 1.0.105, arboard 3.7.0, arc-swap 1.9.5, argon2 0.6.0, async-channel 2.5.0, async-executor 1.14.1, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.95, atomic-waker 1.1.2, aws-lc-sys 0.48.0, base16ct 1.0.0, base64 0.21.7, base64 0.23.1, base64ct 1.8.3, bcrypt-pbkdf 0.11.0, bit-set 0.11.1, bit-vec 0.10.2, bitflags 2.13.2, blake2 0.11.0, block-buffer 0.12.3, block-padding 0.4.2, blocking 1.7.0, blowfish 0.10.0, bytemuck 1.25.2, camino 1.2.6, cbc 0.2.1, cfg-if 1.0.5, chacha20 0.10.2, cipher 0.5.3, cmov 0.5.4, concurrent-queue 2.5.0, const-oid 0.10.3, core-foundation 0.10.1, core-foundation-sys 0.8.7, core-graphics 0.25.0, core-graphics-types 0.2.0, cpubits 0.1.1, cpufeatures 0.3.2, crossbeam-channel 0.5.17, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-bigint 0.7.12, crypto-common 0.2.2, ctr 0.10.1, ctutils 0.4.9, curve25519-dalek-derive 0.1.1, delegate 0.13.5, der 0.8.3, digest 0.11.3, directories 6.0.0, dirs 6.0.0, dirs 7.0.0, dirs-sys 0.5.0, dispatch2 0.3.1, displaydoc 0.2.7, downcast-rs 1.2.1, dtoa 1.0.11, dunce 1.0.5, dyn-clone 1.0.20, elliptic-curve 0.14.3, embed_plist 1.2.2, enum_dispatch 0.3.13, equivalent 1.0.3, erased-serde 0.4.12, errno 0.3.15, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, fdeflate 0.3.7, ff 0.14.0, field-offset 0.3.8, fixedbitset 0.5.9, flate2 1.2.0, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.7.0, gethostname 1.1.0, ghash 0.6.0, glob 0.3.4, group 0.14.0, half 2.7.1, hashbrown 0.15.5, hashbrown 0.17.2, hashlink 0.12.3, heck 0.5.0, hex-literal 1.1.0, hkdf 0.13.0, hmac 0.13.0, html5ever 0.40.1, httparse 1.10.1, httpdate 1.0.4, hybrid-array 0.4.16, hyper-rustls 0.27.11, ident_case 1.0.1, idna 1.1.0, idna_adapter 1.2.2, image 0.25.10, indexmap 2.15.0, inout 0.2.6, itoa 1.0.19, keccak 0.2.4, kem 0.3.0, keyboard-types 0.8.3, lazy_static 1.5.1, libappindicator 0.10.0, libappindicator-sys 0.10.0, libc 0.2.192, linux-raw-sys 0.12.1, lock_api 0.4.14, lock_api 0.5.0, log 0.4.35, markup5ever 0.40.0, md5 0.8.1, mime 0.3.18, miniz_oxide 0.8.9, miniz_oxide 0.9.1, ml-kem 0.3.8, module-lattice 0.2.7, muda 0.22.3, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-conv 0.2.2, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, objc2-app-kit 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-exception-helper 0.1.1, objc2-quartz-core 0.3.2, objc2-security 0.3.2, objc2-service-management 0.3.2, objc2-web-kit 0.3.2, once_cell 1.21.4, openssl-probe 0.2.2, ordered-stream 0.2.1, p256 0.14.0, p384 0.14.0, pageant 0.2.5, parking 2.2.1, parking_lot 0.12.5, parking_lot 0.13.0, parking_lot_core 0.10.0, parking_lot_core 0.9.12, pbkdf2 0.13.0, pem-rfc7468 1.0.0, percent-encoding 2.3.2, petgraph 0.8.3, pin-project-lite 0.2.19, piper 0.2.5, pkcs5 0.8.1, pkcs8 0.11.0, png 0.18.1, polling 3.12.0, poly1305 0.9.1, polyval 0.7.3, portable-atomic 1.15.0, primefield 0.14.0, primeorder 0.14.0, proc-macro2 1.0.113, quote 1.0.47, rand 0.10.5, raw-window-handle 0.6.2, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rpassword 8.0.0, rtoolbox 0.0.8, russh 0.67.1, russh-cryptovec 0.66.2, russh-util 0.66.0, rustc-hash 2.1.5, rustix 1.1.7, rustls 0.23.49, rustls-native-certs 0.8.5, rustls-platform-verifier 0.7.1, rustversion 1.0.23, ryu 1.0.23, salsa20 0.11.0, scopeguard 1.2.0, scrypt 0.12.0, sec1 0.8.1, secret-service 5.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, serde_urlencoded 0.7.1, serde_with 3.25.0, serde_with_macros 3.25.0, serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2, servo_arc 0.5.0, sha1 0.11.0, sha2 0.11.3, sha3 0.12.0, shake 0.1.0, signal-hook-registry 1.4.9, signature 3.0.0, siphasher 1.0.6, smallvec 1.16.7, socket2 0.6.7, spki 0.8.1, sponge-cursor 0.1.0, ssh-cipher 0.4.0, ssh-derive 0.4.3, ssh-encoding 0.4.3, ssh-key 0.7.1, stable_deref_trait 1.2.1, string_cache 0.11.0, syn 2.0.119, syn 3.0.12, sync_wrapper 1.0.3, tagptr 0.2.0, tauri 2.13.1, tauri-codegen 2.8.1, tauri-macros 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-clipboard-manager 2.5.0, tauri-plugin-opener 2.7.3, tauri-plugin-single-instance 2.5.5, tauri-runtime 2.13.1, tauri-runtime-wry 2.14.0, tauri-utils 2.11.1, tempfile 3.27.0, tendril 0.5.1, thiserror 2.0.27, thiserror-impl 2.0.27, thread_local 1.1.10, time 0.3.55, time-core 0.1.9, time-macros 0.2.32, tray-icon 0.27.0, typeid 1.0.3, unicase 2.10.0, unicode-ident 1.0.27, unicode-segmentation 1.14.0, universal-hash 0.6.1, url 2.5.9, utf8_iter 1.1.0, utf8parse 0.2.2, utf_types 1.0.0, uuid 1.30.0, web_atoms 0.3.0, weezl 0.1.12, window-vibrancy 0.8.1, wl-clipboard-rs 0.9.5, wnaf 0.14.1, wry 0.58.2, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.6, zune-jpeg 0.5.19
+Used by: aead 0.6.1, aes 0.9.4, aes-gcm 0.11.1, anyhow 1.0.105, arboard 3.7.0, arc-swap 1.9.5, argon2 0.6.0, async-channel 2.5.0, async-executor 1.14.1, async-io 2.7.0, async-lock 3.5.0, async-process 2.6.0, async-recursion 1.2.0, async-signal 0.2.15, async-task 4.8.0, async-trait 0.1.95, atomic-waker 1.1.2, aws-lc-sys 0.48.0, base16ct 1.0.0, base64 0.21.7, base64 0.23.1, base64ct 1.8.3, bcrypt-pbkdf 0.11.0, bit-set 0.11.1, bit-vec 0.10.2, bitflags 2.13.2, blake2 0.11.0, block-buffer 0.12.3, block-padding 0.4.2, blocking 1.7.0, blowfish 0.10.0, bytemuck 1.25.2, camino 1.2.6, cbc 0.2.1, cfg-if 1.0.5, chacha20 0.10.2, cipher 0.5.3, cmov 0.5.4, concurrent-queue 2.5.0, const-oid 0.10.3, core-foundation 0.10.1, core-foundation-sys 0.8.7, core-graphics 0.25.0, core-graphics-types 0.2.0, cpubits 0.1.1, cpufeatures 0.3.2, crossbeam-channel 0.5.17, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-bigint 0.7.12, crypto-common 0.2.2, ctr 0.10.1, ctutils 0.4.9, curve25519-dalek-derive 0.1.1, delegate 0.13.5, der 0.8.3, digest 0.11.3, directories 6.0.0, dirs 6.0.0, dirs 7.0.0, dirs-sys 0.5.0, dispatch2 0.3.1, displaydoc 0.2.7, downcast-rs 1.2.1, dtoa 1.0.11, dunce 1.0.5, dyn-clone 1.0.20, elliptic-curve 0.14.3, embed_plist 1.2.2, enum_dispatch 0.3.13, equivalent 1.0.3, erased-serde 0.4.12, errno 0.3.15, event-listener 5.4.2, event-listener-strategy 0.5.4, fastrand 2.5.0, fdeflate 0.3.7, ff 0.14.0, field-offset 0.3.8, fixedbitset 0.5.9, flate2 1.2.0, fnv 1.0.7, form_urlencoded 1.2.3, futures-lite 2.7.0, gethostname 1.1.0, ghash 0.6.0, glob 0.3.4, group 0.14.0, half 2.7.1, hashbrown 0.15.5, hashbrown 0.17.2, hashlink 0.12.3, heck 0.5.0, hex-literal 1.1.0, hkdf 0.13.0, hmac 0.13.0, html5ever 0.40.1, httparse 1.10.1, httpdate 1.0.4, hybrid-array 0.4.16, hyper-rustls 0.27.11, ident_case 1.0.1, idna 1.1.0, idna_adapter 1.2.2, image 0.25.10, indexmap 2.15.0, inout 0.2.6, itoa 1.0.19, keccak 0.2.4, kem 0.3.0, keyboard-types 0.8.3, lazy_static 1.5.1, libappindicator 0.10.0, libappindicator-sys 0.10.0, libc 0.2.192, linux-raw-sys 0.12.1, lock_api 0.4.14, lock_api 0.5.0, log 0.4.35, mac-notification-sys 0.6.16, markup5ever 0.40.0, md5 0.8.1, mime 0.3.18, miniz_oxide 0.8.9, miniz_oxide 0.9.1, ml-kem 0.3.8, module-lattice 0.2.7, muda 0.22.3, num 0.4.3, num-bigint 0.4.8, num-complex 0.4.6, num-conv 0.2.2, num-integer 0.1.47, num-iter 0.1.46, num-rational 0.4.2, num-traits 0.2.19, objc2-app-kit 0.3.2, objc2-core-foundation 0.3.2, objc2-core-graphics 0.3.2, objc2-exception-helper 0.1.1, objc2-quartz-core 0.3.2, objc2-security 0.3.2, objc2-service-management 0.3.2, objc2-web-kit 0.3.2, once_cell 1.21.4, openssl-probe 0.2.2, ordered-stream 0.2.1, p256 0.14.0, p384 0.14.0, pageant 0.2.5, parking 2.2.1, parking_lot 0.12.5, parking_lot 0.13.0, parking_lot_core 0.10.0, parking_lot_core 0.9.12, pbkdf2 0.13.0, pem-rfc7468 1.0.0, percent-encoding 2.3.2, petgraph 0.8.3, pin-project-lite 0.2.19, piper 0.2.5, pkcs5 0.8.1, pkcs8 0.11.0, png 0.18.1, polling 3.12.0, poly1305 0.9.1, polyval 0.7.3, portable-atomic 1.15.0, primefield 0.14.0, primeorder 0.14.0, proc-macro2 1.0.113, quote 1.0.47, rand 0.10.5, raw-window-handle 0.6.2, regex 1.13.2, regex-automata 0.4.19, regex-syntax 0.8.12, rpassword 8.0.0, rtoolbox 0.0.8, russh 0.67.1, russh-cryptovec 0.66.2, russh-util 0.66.0, rustc-hash 2.1.5, rustix 1.1.7, rustls 0.23.49, rustls-native-certs 0.8.5, rustls-platform-verifier 0.7.1, rustversion 1.0.23, ryu 1.0.23, salsa20 0.11.0, scopeguard 1.2.0, scrypt 0.12.0, sec1 0.8.1, secret-service 5.2.0, security-framework 3.7.0, security-framework-sys 2.17.0, semver 1.0.28, serde 1.0.230, serde-untagged 0.1.9, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.29.1, serde_json 1.0.157, serde_path_to_error 0.1.20, serde_repr 0.1.21, serde_urlencoded 0.7.1, serde_with 3.25.0, serde_with_macros 3.25.0, serialize-to-javascript 0.1.2, serialize-to-javascript-impl 0.1.2, servo_arc 0.5.0, sha1 0.11.0, sha2 0.11.3, sha3 0.12.0, shake 0.1.0, signal-hook-registry 1.4.9, signature 3.0.0, siphasher 1.0.6, smallvec 1.16.7, socket2 0.6.7, spki 0.8.1, sponge-cursor 0.1.0, ssh-cipher 0.4.0, ssh-derive 0.4.3, ssh-encoding 0.4.3, ssh-key 0.7.1, stable_deref_trait 1.2.1, string_cache 0.11.0, syn 2.0.119, syn 3.0.12, sync_wrapper 1.0.3, tagptr 0.2.0, tauri 2.13.1, tauri-codegen 2.8.1, tauri-macros 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-clipboard-manager 2.5.0, tauri-plugin-notification 2.8.1, tauri-plugin-opener 2.7.3, tauri-plugin-single-instance 2.5.5, tauri-runtime 2.13.1, tauri-runtime-wry 2.14.0, tauri-utils 2.11.1, tauri-winrt-notification 0.8.1, tempfile 3.27.0, tendril 0.5.1, thiserror 2.0.27, thiserror-impl 2.0.27, thread_local 1.1.10, time 0.3.55, time-core 0.1.9, time-macros 0.2.32, tray-icon 0.27.0, typeid 1.0.3, unicase 2.10.0, unicode-ident 1.0.27, unicode-segmentation 1.14.0, universal-hash 0.6.1, url 2.5.9, utf8_iter 1.1.0, utf8parse 0.2.2, utf_types 1.0.0, uuid 1.30.0, web_atoms 0.3.0, weezl 0.1.12, window-vibrancy 0.8.1, wl-clipboard-rs 0.9.5, wnaf 0.14.1, wry 0.58.2, x11rb 0.13.2, x11rb-protocol 0.13.2, zeroize 1.9.2, zune-core 0.5.6, zune-jpeg 0.5.19
 
 ````text
 Apache License
@@ -501,7 +501,7 @@ Apache License
 
 ### Apache-2.0
 
-Used by: anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, colorchoice 1.0.6, crc32fast 1.5.6, ctor 1.0.15, dpi 0.1.2, fallible-iterator 0.3.0, fallible-streaming-iterator 0.1.9, foreign-types 0.5.0, foreign-types-macros 0.2.4, foreign-types-shared 0.3.1, hex 0.4.3, is_terminal_polyfill 1.70.2, json-patch 5.0.0, once_cell_polyfill 1.70.2, quick-error 2.0.1, tao 0.38.0, winapi 0.3.9
+Used by: anstyle 1.0.15, anstyle-parse 1.0.1, anstyle-query 1.1.6, anstyle-wincon 3.0.12, colorchoice 1.0.6, crc32fast 1.5.6, ctor 1.0.15, dpi 0.1.2, fallible-iterator 0.3.0, fallible-streaming-iterator 0.1.9, foreign-types 0.5.0, foreign-types-macros 0.2.4, foreign-types-shared 0.3.1, hex 0.4.3, is_terminal_polyfill 1.70.2, json-patch 5.0.0, notify-rust 4.19.1, once_cell_polyfill 1.70.2, quick-error 2.0.1, tao 0.38.0, winapi 0.3.9
 
 ````text
 Apache License
@@ -7663,7 +7663,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-Used by: @radix-ui/react-checkbox 1.4.8 (npm), @radix-ui/react-collection 1.2.6 (npm), @radix-ui/react-compose-refs 1.1.7 (npm), @radix-ui/react-context 1.3.2 (npm), @radix-ui/react-dialog 1.3.8 (npm), @radix-ui/react-direction 1.2.2 (npm), @radix-ui/react-dismissable-layer 1.3.1 (npm), @radix-ui/react-dropdown-menu 2.3.3 (npm), @radix-ui/react-focus-guards 1.2.4 (npm), @radix-ui/react-focus-scope 1.4.1 (npm), @radix-ui/react-id 1.1.9 (npm), @radix-ui/react-menu 2.3.3 (npm), @radix-ui/react-popper 1.5.3 (npm), @radix-ui/react-portal 1.3.3 (npm), @radix-ui/react-presence 1.1.17 (npm), @radix-ui/react-primitive 2.2.6 (npm), @radix-ui/react-roving-focus 1.3.1 (npm), @radix-ui/react-select 2.5.3 (npm), @radix-ui/react-slot 1.5.6 (npm), @radix-ui/react-switch 1.4.8 (npm), @radix-ui/react-use-callback-ref 1.1.9 (npm), @radix-ui/react-use-controllable-state 1.3.6 (npm), @radix-ui/react-use-effect-event 0.0.9 (npm), @radix-ui/react-use-is-hydrated 0.1.5 (npm), @radix-ui/react-use-layout-effect 1.1.8 (npm), @radix-ui/react-use-size 1.1.10 (npm), @radix-ui/react-visually-hidden 1.2.19 (npm), @radix-ui/utils 0.0.8 (npm)
+Used by: @radix-ui/react-checkbox 1.4.8 (npm), @radix-ui/react-collection 1.2.6 (npm), @radix-ui/react-compose-refs 1.1.7 (npm), @radix-ui/react-context 1.3.2 (npm), @radix-ui/react-dialog 1.3.8 (npm), @radix-ui/react-direction 1.2.2 (npm), @radix-ui/react-dismissable-layer 1.3.1 (npm), @radix-ui/react-dropdown-menu 2.3.3 (npm), @radix-ui/react-focus-guards 1.2.4 (npm), @radix-ui/react-focus-scope 1.4.1 (npm), @radix-ui/react-id 1.1.9 (npm), @radix-ui/react-menu 2.3.3 (npm), @radix-ui/react-popover 1.5.1 (npm), @radix-ui/react-popper 1.5.3 (npm), @radix-ui/react-portal 1.3.3 (npm), @radix-ui/react-presence 1.1.17 (npm), @radix-ui/react-primitive 2.2.6 (npm), @radix-ui/react-roving-focus 1.3.1 (npm), @radix-ui/react-select 2.5.3 (npm), @radix-ui/react-slot 1.5.6 (npm), @radix-ui/react-switch 1.4.8 (npm), @radix-ui/react-use-callback-ref 1.1.9 (npm), @radix-ui/react-use-controllable-state 1.3.6 (npm), @radix-ui/react-use-effect-event 0.0.9 (npm), @radix-ui/react-use-is-hydrated 0.1.5 (npm), @radix-ui/react-use-layout-effect 1.1.8 (npm), @radix-ui/react-use-size 1.1.10 (npm), @radix-ui/react-visually-hidden 1.2.19 (npm), @radix-ui/utils 0.0.8 (npm)
 
 ````text
 MIT License
@@ -7803,7 +7803,7 @@ THE SOFTWARE.
 
 ### MIT
 
-Used by: atk 0.19.0, atk-sys 0.19.0, cairo-rs 0.22.11, cairo-sys-rs 0.22.9, cargo_metadata 0.23.1, endi 1.1.1, gdk 0.19.0, gdk-pixbuf 0.22.11, gdk-pixbuf-sys 0.22.9, gdk-sys 0.19.0, gdkwayland-sys 0.19.0, gdkx11 0.19.0, gdkx11-sys 0.19.0, gio 0.22.11, gio-sys 0.22.11, glib 0.22.11, glib-macros 0.22.11, glib-sys 0.22.11, gobject-sys 0.22.9, gtk 0.19.0, gtk-sys 0.19.0, gtk3-macros 0.19.0, pango 0.22.9, pango-sys 0.22.11, winnow 1.0.5, x11 2.21.0, x11-dl 2.21.0, zmij 1.0.23, zvariant_utils 4.2.0
+Used by: atk 0.19.0, atk-sys 0.19.0, cairo-rs 0.22.11, cairo-sys-rs 0.22.9, cargo_metadata 0.23.1, endi 1.1.1, gdk 0.19.0, gdk-pixbuf 0.22.11, gdk-pixbuf-sys 0.22.9, gdk-sys 0.19.0, gdkwayland-sys 0.19.0, gdkx11 0.19.0, gdkx11-sys 0.19.0, gio 0.22.11, gio-sys 0.22.11, glib 0.22.11, glib-macros 0.22.11, glib-sys 0.22.11, gobject-sys 0.22.9, gtk 0.19.0, gtk-sys 0.19.0, gtk3-macros 0.19.0, pango 0.22.9, pango-sys 0.22.11, winnow 1.0.5, x11 2.21.0, x11-dl 2.21.0, zmij 1.0.23, zvariant_utils 4.2.1
 
 ````text
 Permission is hereby granted, free of charge, to any
@@ -10549,7 +10549,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-Used by: zbus 5.19.1, zbus_macros 5.19.1, zbus_names 4.3.5, zvariant 5.15.1, zvariant_derive 5.15.1
+Used by: zbus 5.19.2, zbus 6.11.0, zbus_macros 5.19.2, zbus_macros 6.11.0, zbus_names 4.3.5, zbus_utils 6.2.1, zvariant 5.15.2, zvariant_derive 5.15.1
 
 ````text
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -10609,6 +10609,77 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+````
+
+### MIT
+
+Used by: zocket 0.3.0
+
+````text
+Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
+### MIT
+
+Used by: zruntime 0.3.1
+
+````text
+Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
+
+Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 ````
 
 ### MIT

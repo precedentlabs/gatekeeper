@@ -4,10 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    ADMIN_ROUTES, busy, call, change_and_leave, check_my_models, create_group_grant,
-    create_policies, delete, fixture, get, insert, leave, post, publish_and_rename_a_model, put,
-    refused, request, requests, seed_accounts, seed_catalog, send, send_and_leave, set_keys,
-    shifted, sql, test_and_discover,
+    busy, change_and_leave, check_my_models, create_group_grant, create_policies, insert, leave,
+    publish_and_rename_a_model, request, requests, seed_accounts, seed_catalog, send,
+    send_and_leave, set_keys, shifted, sql, test_and_discover,
 };
 use futures_util::future::join_all;
 use gatekeeper::{
@@ -19,12 +18,17 @@ use gatekeeper::{
 };
 use gk_client::tunnel::TunnelState;
 use gk_policy::{BlockSettings, Qos};
-use gk_proto::{crypto, invite::Invite};
+use gk_proto::{
+    crypto,
+    invite::{Invite, InviteFor},
+};
 use harness::{
     Server, detail,
     gateway::{chat, ok, require_tokens, running, set_token, spawn, status, token_gateway},
+    management::{ADMIN_ROUTES, call, delete, fixture, get, post, put, refused, user_change},
     new_key, refusal, until,
     upstream::{Reply, Upstream, gate},
+    within,
 };
 use http::Method;
 use jiff::{SignedDuration, Timestamp};
@@ -32,6 +36,7 @@ use russh::keys::{Algorithm, PrivateKey};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::subscriber::NoSubscriber;
 
 /// Whether an audit event passes a filter.
 type Matches = Box<dyn Fn(&Value) -> bool>;
@@ -51,119 +56,11 @@ pub mod api {
     };
 
     use super::harness::{
-        Client, Server, in_time, until,
+        Client, Server, holding, in_time,
+        management::{fixture, get, post, put, refused},
+        until,
         upstream::{Reply, Upstream},
     };
-
-    /// Every admin route, with ids that exist in no database.
-    pub const ADMIN_ROUTES: [(Method, &str); 43] = [
-        (Method::GET, "users"),
-        (Method::POST, "users"),
-        (Method::PUT, "users/99"),
-        (Method::DELETE, "users/99"),
-        (Method::GET, "users/99/keys"),
-        (Method::POST, "users/99/keys"),
-        (Method::PUT, "users/99/keys/99"),
-        (Method::DELETE, "users/99/keys/99"),
-        (Method::POST, "users/99/invites"),
-        (Method::GET, "users/99/tokens"),
-        (Method::PUT, "users/99/tokens/99"),
-        (Method::DELETE, "users/99/tokens/99"),
-        (Method::POST, "users/99/tokens/99/check"),
-        (Method::GET, "groups"),
-        (Method::POST, "groups"),
-        (Method::PUT, "groups/99"),
-        (Method::DELETE, "groups/99"),
-        (Method::GET, "providers"),
-        (Method::POST, "providers"),
-        (Method::PUT, "providers/99"),
-        (Method::DELETE, "providers/99"),
-        (Method::POST, "endpoints"),
-        (Method::PUT, "endpoints/99"),
-        (Method::DELETE, "endpoints/99"),
-        (Method::POST, "endpoints/99/test"),
-        (Method::POST, "endpoints/99/discover"),
-        (Method::GET, "models"),
-        (Method::POST, "models"),
-        (Method::PUT, "models/99"),
-        (Method::DELETE, "models/99"),
-        (Method::GET, "prices"),
-        (Method::PUT, "prices"),
-        (Method::GET, "policies"),
-        (Method::POST, "policies"),
-        (Method::PUT, "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000"),
-        (
-            Method::DELETE,
-            "policies/0c7b7a52-5d0f-4f0e-9a51-3f1f5f3a0000",
-        ),
-        (Method::GET, "usage?from=0&to=1&bucket=day"),
-        (Method::GET, "audit"),
-        (Method::GET, "audit.jsonl"),
-        (Method::GET, "access-review"),
-        (Method::GET, "access-review.csv"),
-        (Method::GET, "settings"),
-        (Method::PUT, "settings"),
-    ];
-
-    /// The status and body; a body that is not JSON is a string.
-    pub async fn call(
-        client: &Client,
-        method: Method,
-        path: &str,
-        body: Option<&str>,
-    ) -> (u16, Value) {
-        let path = format!("/gatekeeper/api/{path}");
-        let mut request = client
-            .request(method, &path)
-            .header("x-gatekeeper-csrf", "1");
-        if let Some(body) = body {
-            request = request
-                .header("content-type", "application/json")
-                .body(body.to_owned());
-        }
-        let response = in_time(&path, request.send()).await.expect("an answer");
-        let status = response.status().as_u16();
-        let body = response.bytes().await.expect("a complete body");
-        let body = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
-        };
-        (status, body)
-    }
-
-    async fn ok(client: &Client, method: Method, path: &str, body: Option<&Value>) -> Value {
-        let what = format!("{method} {path}");
-        let body = body.map(Value::to_string);
-        let (status, answer) = call(client, method, path, body.as_deref()).await;
-        assert_eq!(status, 200, "{what}: {answer}");
-        answer
-    }
-
-    pub async fn get(client: &Client, path: &str) -> Value {
-        ok(client, Method::GET, path, None).await
-    }
-
-    pub async fn post(client: &Client, path: &str, body: &Value) -> Value {
-        ok(client, Method::POST, path, Some(body)).await
-    }
-
-    pub async fn put(client: &Client, path: &str, body: &Value) -> Value {
-        ok(client, Method::PUT, path, Some(body)).await
-    }
-
-    pub async fn delete(client: &Client, path: &str) {
-        let (status, answer) = call(client, Method::DELETE, path, None).await;
-        assert_eq!((status, &answer), (204, &Value::Null), "DELETE {path}");
-    }
-
-    /// The status and error code of a refused call.
-    pub async fn refused(client: &Client, method: Method, path: &str, body: &str) -> (u16, String) {
-        let (status, answer) = call(client, method, path, Some(body)).await;
-        let code = answer["error"]["code"].as_str().unwrap_or_default();
-        (status, code.to_owned())
-    }
 
     /// Sends a request on a connection of its own; [`leave`] gives it up.
     pub async fn send(client: &Client, method: &str, path: &str, body: &str) -> TcpStream {
@@ -208,7 +105,7 @@ pub mod api {
     ) {
         until("a change that was begun and then given up", async || {
             // Until the request is given up, the change cannot commit.
-            let writer = holding(server);
+            let writer = holding(server.state());
             let answer = send_and_leave(sender, method, path, body).await;
             assert_eq!(answer, "", "{path}: given up before it was answered");
             drop(writer);
@@ -219,14 +116,6 @@ pub mod api {
             done.then_some(())
         })
         .await;
-    }
-
-    /// `ui/shared/fixtures/<name>.json`.
-    #[expect(clippy::disallowed_methods, reason = "a small file, in a test")]
-    pub fn fixture(name: &str) -> Value {
-        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/shared/fixtures");
-        let json = std::fs::read(format!("{folder}/{name}.json")).expect(name);
-        serde_json::from_slice(&json).expect(name)
     }
 
     /// The objects of an array without the fields that are not columns of their table.
@@ -352,16 +241,18 @@ pub mod api {
             }
             insert(server, "discovered_model", discovered).await;
         }
-        insert(server, "model", rows(&fixture("models"), &["endpoints"])).await;
-        let shown = [
-            "public_name",
-            "published",
-            "provider_id",
-            "provider",
-            "endpoint_name",
-            "unpriced",
-        ];
-        insert(server, "model_endpoint", rows(&fixture("prices"), &shown)).await;
+        let models = fixture("models");
+        insert(server, "model", rows(&models, &["endpoints", "unpriced"])).await;
+        let models = models.as_array().expect("models").iter();
+        let served = models.flat_map(|model| {
+            let endpoints = model["endpoints"].as_array().expect("endpoints").iter();
+            endpoints.map(|endpoint| {
+                let mut row = endpoint.clone();
+                row["model_id"] = model["id"].clone();
+                row
+            })
+        });
+        insert(server, "model_endpoint", served.collect()).await;
         state.reload().await.expect("reloads");
     }
 
@@ -427,17 +318,6 @@ pub mod api {
         releases
     }
 
-    /// Holds the database's writer until the returned sender is dropped.
-    fn holding(server: &Server) -> std::sync::mpsc::Sender<()> {
-        let (release, held) = std::sync::mpsc::channel();
-        server.state().db.write_detached("a test", move |_| {
-            // Fails when the sender is dropped.
-            let _ = held.recv();
-            Ok(())
-        });
-        release
-    }
-
     pub fn now() -> i64 {
         Timestamp::now().as_millisecond()
     }
@@ -450,7 +330,7 @@ pub mod api {
                "provider_name": "p", "api": "chat", "status": 200, "duration_ms": 1,
                "queued_ms": 0, "tok_in": 0, "tok_cache_read": 0, "tok_cache_write": 0,
                "tok_out": 0, "cost_nusd": 0, "estimated": false, "conn_id": 1,
-               "ip": "192.0.2.1", "bytes_in": 1, "bytes_out": 1})
+               "ip": "192.0.2.1", "bytes_in": 1, "bytes_out": 1, "global": false})
     }
 
     /// The rows of as many requests as a fixture bucket counts, whose sums are those of the
@@ -500,7 +380,7 @@ pub mod api {
             .expect("published");
         let admit = || {
             live.policy
-                .admit(&state.counters, 1, claude.id, Timestamp::now())
+                .admit(&state.counters, 1, claude.id, None, Timestamp::now())
                 .expect("allowed")
         };
         let _running = admit();
@@ -556,7 +436,7 @@ pub mod api {
             (
                 &created["display_name"],
                 &created["description"],
-                &created["endpoints"][0]["unpriced"]
+                &created["unpriced"]
             ),
             (&json!("Qwen"), &json!("For code."), &json!(true))
         );
@@ -597,6 +477,7 @@ pub mod api {
         .await;
         let settings = |all_models: bool, rpm: Value| {
             json!({"rpm": rpm, "concurrency": null, "windows": null, "qos": null,
+                   "budget": null, "tokens_in": null, "tokens_out": null,
                    "all_models": all_models, "counting": "per_member"})
         };
         let policy = json!({
@@ -658,7 +539,8 @@ async fn accounts_look_like_the_fixtures() {
     let admin = server.connect("alice", true).await;
     server.audited(Kind::LoginAccepted, 1).await;
     seed_accounts(&server).await;
-    let me = fixture("me");
+    let mut me = fixture("me");
+    me["organization"] = json!({"slug": "a", "name": "Tenant a"});
     assert_eq!(get(&admin, "me").await, me);
     let users = fixture("users");
     assert_eq!(get(&admin, "admin/users").await, users);
@@ -673,7 +555,13 @@ async fn accounts_look_like_the_fixtures() {
     let before = Timestamp::now();
     let created = post(&admin, "admin/users/2/invites", &json!({"is_admin": false})).await;
     let invite = Invite::decode(created["invite"].as_str().expect("an invite")).expect("valid");
-    assert_eq!((invite.username.as_str(), invite.is_admin), ("bob", false));
+    let InviteFor::Person { username, is_admin } = &invite.kind else {
+        panic!("for one person")
+    };
+    assert_eq!(
+        (&*invite.tenant, &**username, *is_admin),
+        ("a", "bob", false)
+    );
     let expires = created["expires_at"].as_i64().expect("a time");
     let valid_for = SignedDuration::from_hours(72);
     assert!(expires >= (before + valid_for).as_millisecond());
@@ -705,7 +593,8 @@ async fn accounts_are_managed_and_their_rules_hold() {
     )
     .await;
     assert_eq!(team, json!({"id": 1, "name": "team", "user_ids": [1]}));
-    let new = json!({"username": "bob", "display_name": " Bob ", "group_ids": [1]});
+    let new =
+        json!({"username": "bob", "display_name": " Bob ", "ends_at": null, "group_ids": [1]});
     let bob = post(&admin, "admin/users", &new).await;
     assert_eq!(
         (&bob["id"], &bob["display_name"], &bob["group_ids"]),
@@ -716,7 +605,7 @@ async fn accounts_are_managed_and_their_rules_hold() {
         &admin,
         Method::POST,
         "admin/users",
-        Some(r#"{"username":"=cmd","display_name":"","group_ids":[]}"#),
+        Some(r#"{"username":"=cmd","display_name":"","ends_at":null,"group_ids":[]}"#),
     )
     .await;
     assert_eq!(status, 400);
@@ -724,10 +613,13 @@ async fn accounts_are_managed_and_their_rules_hold() {
     assert!(message.contains("a-z, 0-9"), "{message}");
     let long = "x".repeat(101);
     for name in [long.as_str(), "a\u{202e}b", "a\nb"] {
-        let body = json!({"username": "eve", "display_name": name, "group_ids": []}).to_string();
+        let body =
+            json!({"username": "eve", "display_name": name, "ends_at": null, "group_ids": []})
+                .to_string();
         let answer = refused(&admin, Method::POST, "admin/users", &body).await;
         assert_eq!(answer, (400, "invalid_request".to_owned()), "{name:?}");
-        let body = json!({"display_name": name, "enabled": true, "group_ids": []}).to_string();
+        let body = json!({"display_name": name, "enabled": true, "ends_at": null, "group_ids": []})
+            .to_string();
         let answer = refused(&admin, Method::PUT, "admin/users/2", &body).await;
         assert_eq!(answer.0, 400, "{name:?}");
     }
@@ -793,7 +685,12 @@ async fn the_last_admin_key_stays() {
         (
             Method::PUT,
             "admin/users/1",
-            r#"{"display_name":"","enabled":false,"group_ids":[]}"#,
+            r#"{"display_name":"","enabled":false,"ends_at":null,"group_ids":[]}"#,
+        ),
+        (
+            Method::PUT,
+            "admin/users/1",
+            r#"{"display_name":"","enabled":true,"ends_at":4102444800000,"group_ids":[]}"#,
         ),
         (Method::DELETE, "admin/users/1", ""),
         (
@@ -810,7 +707,7 @@ async fn the_last_admin_key_stays() {
             "{method} {path}"
         );
     }
-    assert_eq!(get(&admin, "me").await["is_admin_key"], true);
+    assert_eq!(get(&admin, "me").await["role"], "admin");
     server.stop().await;
 }
 
@@ -820,7 +717,7 @@ async fn disabling_and_deleting_cut_the_tunnel_at_once() {
     let admin = server.connect("alice", true).await;
     let names = ["disabled", "deleted", "keyless"];
     let _clients = join_all(names.map(|name| server.connect(name, false))).await;
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+    let disable = user_change(false, None);
     for (n, name) in (1..).zip(names) {
         let id = server.user(name).await;
         let path = format!("admin/users/{id}");
@@ -836,6 +733,67 @@ async fn disabling_and_deleting_cut_the_tunnel_at_once() {
         assert_eq!(closed.len(), n, "{name}");
         assert_eq!(closed[n - 1].username.as_deref(), Some(name));
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_end_date_is_a_time_or_null_and_always_said() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let bob = format!("admin/users/{}", server.user("bob").await);
+    for ends_at in ["", r#""ends_at":9223372036854775807,"#] {
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "admin/users",
+                format!(r#"{{"username":"eve","display_name":"",{ends_at}"group_ids":[]}}"#),
+            ),
+            (
+                Method::PUT,
+                &bob,
+                format!(r#"{{"display_name":"","enabled":true,{ends_at}"group_ids":[]}}"#),
+            ),
+        ] {
+            let answer = refused(&admin, method, path, &body).await;
+            assert_eq!(answer, (400, "invalid_request".to_owned()), "{body}");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_tunnel_closes_when_the_access_of_its_user_ends() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    let _bob = server.connect("bob", false).await;
+    let _carol = server.connect("carol", false).await;
+    let [bob, carol] = [server.user("bob").await, server.user("carol").await];
+    let until_then = async |user: i64, end: i64| {
+        let change = user_change(true, Some(end));
+        let saved = put(&admin, &format!("admin/users/{user}"), &change).await;
+        assert_eq!(saved["ends_at"], end);
+    };
+
+    // The tunnel was opened without an end date, so the new one has to reach it.
+    let end = (Timestamp::now() + SignedDuration::from_secs(2)).as_millisecond();
+    until_then(bob, end).await;
+    let closed = server.audited(Kind::ConnectionClosed, 1).await;
+    assert!(Timestamp::now().as_millisecond() >= end, "not before");
+    assert_eq!(closed[0].username.as_deref(), Some("bob"));
+    assert_eq!(detail(&closed[0])["reason"], "access_ended");
+    let refused = server.audited(Kind::LoginRefused, 1).await;
+    assert_eq!(detail(&refused[0])["reason"], "access_ended");
+
+    // A date that has passed already closes at once.
+    until_then(carol, 1).await;
+    let closed = server.audited(Kind::ConnectionClosed, 2);
+    let closed = within(Duration::from_secs(1), "carol's tunnel", closed).await;
+    assert_eq!(detail(&closed[1])["reason"], "access_ended");
+
+    let review = get(&admin, "admin/access-review").await;
+    let users = review["users"].as_array().expect("users").iter();
+    let enabled: Vec<_> = users.map(|user| user["enabled"].as_bool()).collect();
+    assert_eq!(enabled, [Some(true), Some(false), Some(false)]);
     server.stop().await;
 }
 
@@ -857,7 +815,7 @@ async fn a_change_takes_effect_when_its_sender_leaves_at_once() {
         let keys = get(&admin, &path).await;
         format!("{path}/{}", keys[0]["id"])
     };
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": []}).to_string();
+    let disable = user_change(false, None).to_string();
     for (n, sender, method, path, body, is_done) in [
         (
             1,
@@ -901,6 +859,8 @@ async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_ha
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("log");
     let file = tokio::fs::File::create(&path).await.expect("a new file");
+    // Else a thread of another test, which has no log, could turn a span off for all threads.
+    let _ = tracing::subscriber::set_global_default(NoSubscriber::default());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(file.into_std().await)
@@ -924,8 +884,11 @@ async fn a_change_that_does_not_come_into_force_is_logged_although_its_sender_ha
     change_and_leave(&server, &admin, change, is_done).await;
     until("a line in the log", async || {
         let log = tokio::fs::read_to_string(&path).await.expect("readable");
-        log.contains("a change is stored but not in force")
-            .then_some(())
+        let line = log
+            .lines()
+            .find(|line| line.contains("a change is stored but not in force"))?;
+        assert!(line.contains("realm{name=a}"), "{line}");
+        Some(())
     })
     .await;
     server.stop().await;
@@ -952,7 +915,7 @@ async fn admins_who_end_their_own_connection_get_the_answer_first() {
             }
             "keyless" => delete(&own, &key).await,
             "disabled" => {
-                let change = json!({"display_name": "", "enabled": false, "group_ids": []});
+                let change = user_change(false, None);
                 assert_eq!(put(&own, &user, &change).await["enabled"], false);
             }
             _ => delete(&own, &user).await,
@@ -1054,7 +1017,7 @@ fn reports_cannot_keep_a_disabled_user_connected() {
         })
         .await;
 
-        let disable = json!({"display_name": "", "enabled": false, "group_ids": []});
+        let disable = user_change(false, None);
         let cut = async {
             bob.reached("cut off", |state| *state != TunnelState::Connected)
                 .await;
@@ -1084,6 +1047,8 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
     let mut leases: Vec<Lease> = Vec::new();
     let live = state.live.load_full();
     let want = |name: &str, api| gatekeeper::proxy::balance::Want {
+        tenant: 0,
+        class: Qos::Normal,
         user: 1,
         model: live.catalog.by_name(name).expect("published"),
         api,
@@ -1108,6 +1073,8 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
             AbortOnDropHandle::new(tokio::spawn(async move {
                 let live = state.live.load_full();
                 let want = gatekeeper::proxy::balance::Want {
+                    tenant: 0,
+                    class: Qos::Normal,
                     user: 1,
                     model: live.catalog.by_name("qwen3-coder").expect("published"),
                     api: gatekeeper::catalog::Api::Chat,
@@ -1137,8 +1104,6 @@ async fn the_catalog_looks_like_the_fixtures_with_its_live_state() {
     assert_eq!(get(&admin, "admin/providers").await, providers);
     let models = fixture("models");
     assert_eq!(get(&admin, "admin/models").await, models);
-    let prices = fixture("prices");
-    assert_eq!(get(&admin, "admin/prices").await, prices);
     drop(leases);
     server.stop().await;
 }
@@ -1277,54 +1242,67 @@ async fn the_token_options_are_stored_with_the_name_or_not_at_all() {
 }
 
 #[tokio::test]
-async fn a_price_table_is_stored_whole_or_not_at_all() {
+async fn a_table_of_prices_is_stored_whole_or_not_at_all() {
     let server = Server::start().await;
     let admin = server.connect("alice", true).await;
     seed_catalog(&server).await;
-    let row = |model: i64, endpoint: i64, price: Value| {
-        json!({"model_id": model, "endpoint_id": endpoint, "price_in": price,
-               "price_cache_read": null, "price_cache_write": null, "price_out": 2})
+    let row = |model: i64, price: Value| {
+        json!({"model_id": model, "price_in": price,
+               "price_cache_read": null, "price_cache_write": null, "price_out": 0})
     };
-    let good = row(1, 1, json!(7));
-    let before = get(&admin, "admin/prices").await;
-    let mut missing = row(2, 2, json!(1));
+    let good = row(1, json!(7));
+    let before = get(&admin, "admin/models").await;
+    let mut missing = row(2, json!(1));
     missing.as_object_mut().expect("fields").remove("price_out");
     for (case, bad, code, named) in [
-        ("fraction", row(2, 2, json!(1.5)), "invalid_price", (2, 2)),
-        ("negative", row(2, 2, json!(-1)), "invalid_price", (2, 2)),
+        ("fraction", row(2, json!(1.5)), "invalid_price", Some(2)),
+        ("negative", row(2, json!(-1)), "invalid_price", Some(2)),
         (
             "too large",
-            row(2, 2, json!(u64::MAX)),
+            row(2, json!(u64::MAX)),
             "invalid_price",
-            (2, 2),
+            Some(2),
         ),
-        ("unknown pair", row(2, 1, json!(1)), "invalid_price", (2, 1)),
-        ("repeated", row(1, 1, json!(7)), "invalid_price", (1, 1)),
-        ("text", row(2, 2, json!("1")), "invalid_request", (0, 0)),
-        ("missing key", missing, "invalid_request", (0, 0)),
+        (
+            "unknown model",
+            row(99, json!(1)),
+            "invalid_price",
+            Some(99),
+        ),
+        ("repeated", row(1, json!(7)), "invalid_price", Some(1)),
+        ("text", row(2, json!("1")), "invalid_request", None),
+        ("missing key", missing, "invalid_request", None),
     ] {
         let body = json!([good, bad]).to_string();
         let (status, answer) = call(&admin, Method::PUT, "admin/prices", Some(&body)).await;
         let error = &answer["error"];
         assert_eq!((status, &error["code"]), (400, &json!(code)), "{case}");
-        if named != (0, 0) {
-            assert_eq!(
-                (error["model_id"].as_i64(), error["endpoint_id"].as_i64()),
-                (Some(named.0), Some(named.1)),
-                "{case}"
-            );
-        }
-        assert_eq!(get(&admin, "admin/prices").await, before, "{case}");
+        assert_eq!(error["model_id"].as_i64(), named, "{case}");
+        assert_eq!(get(&admin, "admin/models").await, before, "{case}");
     }
     let saved = put(&admin, "admin/prices", &json!([good])).await;
+    assert_eq!(saved, get(&admin, "admin/models").await);
+    let prices = [
+        "price_in",
+        "price_cache_read",
+        "price_cache_write",
+        "price_out",
+        "unpriced",
+    ];
     assert_eq!(
-        (&saved[0]["price_in"], &saved[0]["price_cache_read"]),
-        (&json!(7), &Value::Null)
+        prices.map(|field| &saved[0][field]),
+        [
+            &json!(7),
+            &Value::Null,
+            &Value::Null,
+            &json!(0),
+            &json!(false)
+        ]
     );
     // In force without a restart.
     let live = server.state().live.load_full();
     let model = live.catalog.by_name("gpt-5").expect("published");
-    assert_eq!(model.routes[0].prices.input, Some(7));
+    assert_eq!(model.prices.input, Some(7));
     server.stop().await;
 }
 
@@ -1426,6 +1404,7 @@ async fn a_policy_is_saved_over_the_version_that_was_edited() {
         let mut block = json!({
             "id": format!("00000000-0000-0000-0000-{id:012}"),
             "settings": {"rpm": null, "concurrency": null, "windows": null, "qos": null,
+                         "budget": null, "tokens_in": null, "tokens_out": null,
                          "all_models": false, "counting": "per_member"},
             "x": 0.5, "y": 0.5,
         });
@@ -1448,7 +1427,7 @@ async fn a_policy_is_saved_over_the_version_that_was_edited() {
         "edges": [link(1, 2), link(2, 3)],
     });
     // The provider of this model requires user tokens.
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     let created = post(&admin, "admin/policies", &new).await;
     // In force for the next request.
     assert_eq!(get(&admin, "me/models").await[0]["public_name"], "gpt-5");
@@ -1537,7 +1516,7 @@ async fn the_review_as_csv_starts_no_formula() {
             line.starts_with(r#"'=cmd(),"'+1,""x""",yes,'@team,"#),
             "{line}"
         );
-        assert_eq!(line.matches(',').count() - 1, 20, "{line}");
+        assert_eq!(line.matches(',').count() - 1, 23, "{line}");
     }
     assert!(lines[1].contains(",key,laptop,SHA512:"), "{}", lines[1]);
     assert!(
@@ -1545,10 +1524,10 @@ async fn the_review_as_csv_starts_no_formula() {
         "{}",
         lines[1]
     );
-    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(15)));
+    assert_eq!(lines[3], format!("zoe,,no,,,user{}", ",".repeat(18)));
     assert!(
         lines[2].ends_with(
-            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,always,normal,yes"
+            ",openai,group,team,00000000-0000-0000-0000-000000000002,7,unlimited,unlimited,unlimited,unlimited,always,normal,yes"
         ),
         "{}",
         lines[2]
@@ -1758,12 +1737,17 @@ async fn settings_change_only_what_they_are_sent() {
     })
     .await;
     let address = json!({"public_address": "gate.example.com:2222"});
-    put(&admin, "admin/settings", &address).await;
+    let of_service = "service/settings";
+    let service = server.connect("service/anna", true).await;
     let invite = async || {
         let created = post(&admin, "admin/users/1/invites", &json!({"is_admin": false})).await;
         let invite = Invite::decode(created["invite"].as_str().expect("text")).expect("valid");
         (invite.host, invite.port)
     };
+    let config_address = ("10.20.0.5".to_owned(), 2222);
+    assert_eq!(invite().await, config_address);
+    let saved = put(&service, of_service, &address).await;
+    assert_eq!(saved["public_address"], "gate.example.com:2222");
     assert_eq!(invite().await, ("gate.example.com".to_owned(), 2222));
 
     let old = api::now() - 400 * 86_400_000;
@@ -1795,7 +1779,7 @@ async fn settings_change_only_what_they_are_sent() {
         r#"{"usage_retention_days":3651}"#,
         r#"{"usage_retention_days":null}"#,
         r#"{"usage_retention_days":30.5}"#,
-        r#"{"public_address":"no port"}"#,
+        r#"{"public_address":null}"#,
         r#"{"retention":30}"#,
     ] {
         let answer = refused(&admin, Method::PUT, "admin/settings", body).await;
@@ -1820,10 +1804,12 @@ async fn settings_change_only_what_they_are_sent() {
         json!({"object": "setting", "old": {"audit_retention_days": 365},
                "new": {"audit_retention_days": 100}})
     );
-    let cleared = put(&admin, "admin/settings", &json!({"public_address": null})).await;
+    let cleared = json!({"public_address": null, "audit_retention_days": 200});
+    let cleared = put(&service, of_service, &cleared).await;
     assert_eq!(cleared["public_address"], Value::Null);
-    assert_eq!(cleared["audit_retention_days"], 100);
-    assert_eq!(invite().await, ("10.20.0.5".to_owned(), 2222));
+    assert_eq!(cleared["audit_retention_days"], 200);
+    assert_eq!(get(&admin, "admin/settings").await, shorter, "its own");
+    assert_eq!(invite().await, config_address);
     server.stop().await;
 }
 
@@ -1976,7 +1962,7 @@ async fn a_token_that_cannot_be_kept_or_used_is_refused() {
 
     // While the switch is off a token can only be removed.
     put(&alice, &own, &json!({"token": "sk-1"})).await;
-    require_tokens(server, provider, false).await;
+    require_tokens(server.state(), provider, false).await;
     assert_eq!(get(&alice, "me/tokens").await, json!([]));
     for (client, path) in [(&alice, &own), (&admin, &users)] {
         for (method, path) in [
@@ -2207,7 +2193,7 @@ async fn providers_and_the_review_name_users_without_a_token() {
     let admin = server.connect("alice", true).await;
     seed_accounts(&server).await;
     seed_catalog(&server).await;
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     sql(&server, "UPDATE user_token SET set_at = 1798455600000").await;
     let tokens = fixture("provider_tokens");
     assert_eq!(get(&admin, "admin/users/1/tokens").await, tokens);
@@ -2243,7 +2229,7 @@ async fn providers_and_the_review_name_users_without_a_token() {
         [names(without), names(rest)]
     };
     assert_eq!(missing().await, json!([alice, bob]));
-    set_token(&server, 1, 1, "sk-alice").await;
+    set_token(server.state(), 1, 1, "sk-alice").await;
     assert_eq!(missing().await, json!([bob]));
     assert_eq!(reviewed(0).await, ["", "anthropic local openai"]);
     assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);
@@ -2263,10 +2249,13 @@ async fn providers_and_the_review_name_users_without_a_token() {
     switch["per_user_token"] = true.into();
     let on = put(&admin, "admin/providers/1", &switch).await;
     assert_eq!(on["tokens_missing"], json!([bob]));
-    // A disabled user needs none, but the review says what is missing.
-    let disable = json!({"display_name": "", "enabled": false, "group_ids": [1]});
-    put(&admin, "admin/users/2", &disable).await;
-    assert_eq!(missing().await, json!([]));
+    // A user who is disabled or past the end date needs none, but the review says what is missing.
+    for (enabled, ends_at) in [(false, None), (true, Some(1))] {
+        let change = json!({"display_name": "", "enabled": enabled, "ends_at": ends_at,
+                            "group_ids": [1]});
+        put(&admin, "admin/users/2", &change).await;
+        assert_eq!(missing().await, json!([]), "{change}");
+    }
     assert_eq!(reviewed(1).await, ["openai", "anthropic local"]);
     server.stop().await;
 }

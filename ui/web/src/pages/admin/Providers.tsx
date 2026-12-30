@@ -1,4 +1,10 @@
-import type { Endpoint, Model, OnNewHost, PriceListing, Provider } from "@gatekeeper/shared/api";
+import type {
+  AssignedProvider,
+  Endpoint,
+  Model,
+  OnNewHost,
+  Provider,
+} from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
@@ -11,12 +17,16 @@ import {
   SelectValue,
 } from "@gatekeeper/shared/components/select";
 import { Switch } from "@gatekeeper/shared/components/switch";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Loaded } from "../../api/Loaded";
+import { useAssignedProviders } from "../../api/assigned";
+import type { ApiError } from "../../api/client";
 import { useModels } from "../../api/models";
-import { usePrices } from "../../api/prices";
 import { useCreateProvider, useProviders, useUpdateProvider } from "../../api/providers";
+import { useIsService } from "../../api/scope";
+import { AssignedCard } from "./providers/AssignedCard";
 import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog, type ModelTarget } from "./providers/ModelDialog";
 import { ProviderCard, useDiscovery } from "./providers/ProviderCard";
@@ -32,6 +42,8 @@ function ProviderDialog({
   onCreated: (provider: Provider) => void;
   onClose: () => void;
 }) {
+  // User tokens are for an organization's own providers only.
+  const isOfService = useIsService();
   const create = useCreateProvider();
   const update = useUpdateProvider();
   const [name, setName] = useState(provider?.name ?? "");
@@ -62,12 +74,14 @@ function ProviderDialog({
           />
         )}
       </Field>
-      <Field
-        label="Per-user token required"
-        help="Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models."
-      >
-        {(control) => <Switch {...control} checked={perUser} onCheckedChange={setPerUser} />}
-      </Field>
+      {!isOfService && (
+        <Field
+          label="Per-user token required"
+          help="Requests carry each user's own token instead of the endpoint's API key. Users without a token do not see the models."
+        >
+          {(control) => <Switch {...control} checked={perUser} onCheckedChange={setPerUser} />}
+        </Field>
+      )}
       {choosing && (
         <Field
           label="When an endpoint moves to a new host"
@@ -97,11 +111,12 @@ function ProviderDialog({
 type ProviderListProps = {
   providers: Provider[];
   models: Model[];
-  prices: PriceListing[];
+  /** The global ones, shown below the organization's own. */
+  assigned: UseQueryResult<AssignedProvider[], ApiError>;
   onRefresh: () => void;
 };
 
-function ProviderList({ providers, models, prices, onRefresh }: ProviderListProps) {
+function ProviderList({ providers, models, assigned, onRefresh }: ProviderListProps) {
   const discovery = useDiscovery();
   /** `null` creates. */
   const [editing, setEditing] = useState<Provider | null>();
@@ -125,7 +140,7 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
         </>
       }
     >
-      {providers.length === 0 && (
+      {providers.length === 0 && assigned.data?.length === 0 && (
         <p className="text-muted">
           No providers yet. Add one, give it an endpoint and publish its models.
         </p>
@@ -140,6 +155,12 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
           onModel={(target) => setModelOf({ providerId: provider.id, target })}
         />
       ))}
+      {/* A failure of this list leaves the organization's own providers in place. */}
+      <Loaded query={assigned}>
+        {(global) =>
+          global.map((provider) => <AssignedCard key={provider.id} provider={provider} />)
+        }
+      </Loaded>
       {editing !== undefined && (
         <ProviderDialog
           provider={editing}
@@ -159,8 +180,10 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
         <ModelDialog
           provider={modelProvider}
           target={modelOf!.target}
-          models={models}
-          prices={prices}
+          models={[
+            ...models,
+            ...(assigned.data ?? []).flatMap((p) => p.models.filter((model) => model.assigned)),
+          ]}
           onClose={() => setModelOf(undefined)}
         />
       )}
@@ -171,22 +194,21 @@ function ProviderList({ providers, models, prices, onRefresh }: ProviderListProp
 export function Providers() {
   const providers = useProviders();
   const models = useModels();
-  const prices = usePrices();
+  const assigned = useAssignedProviders();
   return (
     <Loaded query={providers}>
       {(list) => (
         <Loaded query={models}>
           {(known) => (
-            <Loaded query={prices}>
-              {(rows) => (
-                <ProviderList
-                  providers={list}
-                  models={known}
-                  prices={rows}
-                  onRefresh={() => void providers.refetch()}
-                />
-              )}
-            </Loaded>
+            <ProviderList
+              providers={list}
+              models={known}
+              assigned={assigned}
+              onRefresh={() => {
+                void providers.refetch();
+                void assigned.refetch();
+              }}
+            />
           )}
         </Loaded>
       )}

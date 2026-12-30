@@ -2,12 +2,13 @@
 
 const count = new Intl.NumberFormat("en-US");
 const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
-/** Nano-USD as dollars, with at least `decimals` decimals. */
-export function nanoUsdFormat(decimals: number): (nusd: number) => string {
+/** Nano-USD as dollars, rounded to `decimals` decimals; an amount that has more shows up to `most`. */
+export function nanoUsdFormat(decimals: number, most = decimals): (nusd: number) => string {
   const usd = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
     minimumFractionDigits: decimals,
+    maximumFractionDigits: most,
   });
   return (nusd) => usd.format(nusd / 1_000_000_000);
 }

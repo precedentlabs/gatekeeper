@@ -7,12 +7,14 @@ import type { Range } from "../../api/usage";
 import { RangePicker, rangeLabel } from "../../charts/RangePicker";
 import { UsageCharts } from "../../charts/UsageCharts";
 import { UsageFigures } from "../../charts/UsageFigures";
+import { MonthlyLimits } from "../../limits/MonthlyLimits";
 
 export function Overview() {
   const [range, setRange] = useState<Range>("24h");
   const usage = useMyUsage(range);
   return (
     <Page title="Overview" actions={<RangePicker value={range} onChange={setRange} />}>
+      <MonthlyLimits />
       <Loaded query={usage}>
         {(report) => (
           <>

@@ -1,4 +1,4 @@
-//! What the made-up company has done with `GateKeeper` so far.
+//! What the people of a made-up organization have done with `GateKeeper` so far.
 
 use std::{sync::Arc, time::Duration};
 
@@ -6,8 +6,9 @@ use anyhow::Context as _;
 use gatekeeper::{
     catalog::{Catalog, Model},
     prices::Usage,
+    realm::Realm,
     ssh::Identity,
-    store::usage::Completion,
+    store::{monthly_use::Charged, usage::Completion},
 };
 use http::HeaderValue;
 use jiff::{SignedDuration, Timestamp, ToSpan as _, civil::Weekday, tz::TimeZone};
@@ -72,7 +73,7 @@ pub fn usage(
     rng: &mut StdRng,
     now: Timestamp,
     shifts: &[Shift<'_>],
-    catalog: &Catalog,
+    (realm, catalog): (Realm, &Catalog),
 ) -> anyhow::Result<Vec<Completion>> {
     let mut completions = Vec::new();
     for shift in shifts {
@@ -86,7 +87,7 @@ pub fn usage(
                     .choose(rng)
                     .context("no models")?;
                 let model = catalog.by_name(name).context("an unknown model")?;
-                completions.push(completion(rng, shift, ts, model)?);
+                completions.push(completion(rng, (realm, shift), ts, model)?);
             }
         }
     }
@@ -112,6 +113,8 @@ fn favourites(group: Option<&str>) -> &'static [&'static str] {
             "gpt-oss-120b",
             "text-embedding-3-large",
         ],
+        Some("Marketing") => &["gpt-5-mini", "mistral-small"],
+        Some("Teachers" | "Course") => &["glm-4.6", "glm-4.6", "mistral-small"],
         Some(_) => &["gpt-5-mini"],
         None => &["qwen3-coder"],
     }
@@ -119,7 +122,7 @@ fn favourites(group: Option<&str>) -> &'static [&'static str] {
 
 fn completion(
     rng: &mut StdRng,
-    shift: &Shift<'_>,
+    (realm, shift): (Realm, &Shift<'_>),
     ts: Timestamp,
     model: &Arc<Model>,
 ) -> anyhow::Result<Completion> {
@@ -174,6 +177,7 @@ fn completion(
     Ok(Completion {
         ts,
         identity: Identity {
+            realm,
             user_id: who.user_id,
             username: who.username.into(),
             key_id: who.key_id,
@@ -191,10 +195,11 @@ fn completion(
         duration: ttfb + Duration::from_millis(12 * usage.output),
         ttfb: Some(ttfb),
         usage,
-        cost_nusd: route.prices.cost_nusd(&usage),
+        cost_nusd: model.prices.cost_nusd(&usage),
         estimated: status == 499,
         user_agent: Some(HeaderValue::from_static(user_agent)),
         bytes_in: 4 * (usage.input_uncached + usage.cache_read + usage.cache_write),
         bytes_out: 40 * usage.output,
+        charged: Charged::default(),
     })
 }

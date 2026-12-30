@@ -11,9 +11,9 @@ pub mod models;
 pub mod records;
 pub mod responses;
 pub mod session_key;
-pub mod sse;
 pub mod uploads;
 pub mod upstream;
+pub mod upstream_error;
 pub mod usage;
 
 use std::sync::Arc;
@@ -38,7 +38,7 @@ use self::{
     body::Body,
     meter::{Admitted, Meter},
     records::Records,
-    responses::Responses,
+    responses::{EndpointKey, Responses},
     session_key::SessionKey,
     uploads::Uploads,
     upstream::Outgoing,
@@ -143,7 +143,7 @@ async fn relay(
     clock: impl Fn() -> Timestamp + Send,
 ) -> Result<Response, ApiError> {
     let (head, body) = request.into_parts();
-    let max = u64::from(state.config.max_body_mib.get()) << 20;
+    let max = u64::from(state.shared.config.max_body_mib.get()) << 20;
     let uploads = &state.proxy.uploads;
     // Until this returns: with the head of the answer, after which there is no retry.
     let upload = uploads.read(identity.user_id, body, max).await?;
@@ -159,16 +159,21 @@ async fn relay(
     let place = state.proxy.records.reserve().await?;
     let live = state.live.load_full();
     let (model, token) = find_model(state, &live, &identity, body.model())?;
-    let (model, token) = (Arc::clone(model), token.cloned());
+    let token = token.cloned();
+    if model.global.is_some() && !state.shared.ledger.is_writable() {
+        return Err(ApiError::NoEndpoint);
+    }
     let speaks = |route: &Route| route.endpoint.apis.contains(operation.api);
     if !model.routes.iter().any(speaks) {
         return Err(ApiError::UnsupportedApi);
     }
     let forced = previous
         .map(|id| {
-            let endpoint = state.proxy.responses.endpoint(&id, identity.user_id);
-            endpoint
-                .filter(|&id| model.routes.iter().any(|route| route.endpoint.id == id))
+            let key = state.proxy.responses.endpoint(&id, identity.user_id);
+            let mut routes = model.routes.iter();
+            routes
+                .find(|route| key == Some(EndpointKey::new(&model, route)))
+                .map(|route| route.endpoint.id)
                 .ok_or(ApiError::PreviousResponseNotFound)
         })
         .transpose()?;
@@ -176,7 +181,9 @@ async fn relay(
     let (now, arrived) = (clock(), Instant::now());
     let (user, id) = (identity.user_id, model.id);
     let permit = if operation.is_limited {
-        let permit = live.policy.admit(&state.counters, user, id, now);
+        let global = model.global.as_ref();
+        let assigned = global.map(|global| &global.assignment.limits);
+        let permit = live.policy.admit(&state.counters, user, id, assigned, now);
         permit.map(Some)
     } else {
         live.policy.check_open(user, id, now).map(|()| None)
@@ -212,7 +219,16 @@ async fn relay(
         forced,
         arrived,
     };
-    match upstream::send(state, &outgoing, &mut meter).await {
+    let answer = match upstream::send(state, &outgoing, &mut meter).await {
+        Ok(answer) if model.global.is_some() && upstream_error::is_hidden(answer.status()) => {
+            // It costs nothing, also if the client leaves before it is read.
+            meter.set_sent(false);
+            let endpoint = meter.endpoint().map(|key| key.id);
+            Err(upstream_error::read(answer, endpoint).await)
+        }
+        answer => answer,
+    };
+    match answer {
         Ok(answer) => Ok(meter.relay(answer, body.hides_usage())),
         Err(error) => {
             meter.fail(&error);
@@ -239,10 +255,12 @@ fn find_model<'a>(
     live: &'a Snapshot,
     identity: &Identity,
     name: &str,
-) -> Result<(&'a Arc<Model>, Option<&'a Arc<UserToken>>), ApiError> {
+) -> Result<(Arc<Model>, Option<&'a Arc<UserToken>>), ApiError> {
     let user = identity.user_id;
-    let error = match live.catalog.by_name(name) {
-        Some(model) if live.policy.can_use(user, model.id) => match live.user_token(user, model) {
+    let globals = state.shared.globals.load();
+    let model = live.catalog.by_name(name);
+    let error = match model.and_then(|model| globals.in_force(model)) {
+        Some(model) if live.policy.can_use(user, model.id) => match live.user_token(user, &model) {
             Ok(token) => return Ok((model, token)),
             Err(error) => error,
         },
@@ -258,6 +276,7 @@ fn refuse(state: &AppState, identity: &Identity, model: &str, error: ApiError) -
         ApiError::ModelNotFound => "unknown_model",
         ApiError::Denied(Denial::NoAccess) => "not_allowed",
         ApiError::Denied(Denial::OutsideWindow { .. }) => "outside_window",
+        ApiError::Denied(Denial::Monthly { .. }) => "monthly_limit",
         ApiError::Denied(Denial::Rate { .. }) => "rate",
         ApiError::Denied(Denial::Concurrency) => "streams",
         ApiError::EndpointBusy => "endpoint_busy",
@@ -350,6 +369,7 @@ mod tests {
         add_policy(&state.db, policy).await.expect("valid");
         state.reload().await.expect("reloads");
         let identity = Identity {
+            realm: state.realm,
             user_id,
             username: "alice".into(),
             key_id: 1,
@@ -487,8 +507,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_that_does_not_answer_in_time_is_not_asked_again() {
-        assert_eq!(after_silence(false).await, 503);
-        assert_eq!(after_silence(true).await, 429, "of the other endpoint");
+        assert_eq!(Box::pin(after_silence(false)).await, 503);
+        assert_eq!(
+            Box::pin(after_silence(true)).await,
+            429,
+            "of the other endpoint"
+        );
     }
 
     #[tokio::test]

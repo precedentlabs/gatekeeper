@@ -207,7 +207,7 @@ export function EndpointDialog({ provider, endpoint, onCreated, onClose }: Endpo
         </Field>
         <Field
           label="Maximum running requests"
-          help="Requests this endpoint serves at once. More wait in a queue by QoS class for up to 30 s. Empty is unlimited."
+          help="Requests this endpoint serves at once. More wait in a queue by priority class for up to 30 s. Empty is unlimited."
         >
           {(control) => (
             <Input {...control} type="number" min={1} step={1} {...text("max_running")} />

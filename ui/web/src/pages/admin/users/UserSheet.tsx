@@ -12,9 +12,10 @@ import {
 } from "@gatekeeper/shared/components/sheet";
 import { toast } from "@gatekeeper/shared/components/toast";
 import { formatDate, formatDateTime } from "@gatekeeper/shared/format";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useContext, useState } from "react";
 
 import { Loaded } from "../../../api/Loaded";
+import { ScopeContext, useIsService } from "../../../api/scope";
 import {
   useCreateUserKey,
   useDeleteUser,
@@ -23,10 +24,11 @@ import {
   useUpdateUserKey,
   useUserKeys,
 } from "../../../api/users";
-import { CheckList } from "@gatekeeper/shared/components/check-list";
+import { EndDateField, endsAt } from "../../../end-date/EndDateField";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
 import { TokenList } from "../../../tokens/TokenList";
+import { GroupCheckList } from "./GroupCheckList";
 
 type UserSheetProps = {
   user: User;
@@ -36,36 +38,56 @@ type UserSheetProps = {
 };
 
 function Profile({ user, groups }: { user: User; groups: Group[] }) {
+  const isOfService = useIsService();
   const update = useUpdateUser();
-  const [displayName, setDisplayName] = useState(user.display_name);
-  const [groupIds, setGroupIds] = useState(user.group_ids);
+  // Only what was edited: another admin may change the rest while the sheet is open.
+  const [edits, setEdits] = useState<{ displayName?: string; groupIds?: number[]; day?: string }>({});
+  const { displayName = user.display_name, groupIds = user.group_ids, day } = edits;
 
   function save(event: FormEvent) {
     event.preventDefault();
     update.mutate(
-      { id: user.id, enabled: user.enabled, display_name: displayName, group_ids: groupIds },
-      { onSuccess: () => toast.success("User saved") },
+      {
+        id: user.id,
+        enabled: user.enabled,
+        display_name: displayName,
+        group_ids: groupIds,
+        ends_at: endsAt(user.ends_at, day),
+      },
+      {
+        onSuccess: () => {
+          toast.success("User saved");
+          // Unless something was edited since.
+          setEdits((now) => (now === edits ? {} : now));
+        },
+      },
     );
   }
 
   return (
     <form onSubmit={save} className="flex flex-col items-start gap-3">
-      <Field label="Display name" error={update.error?.message}>
+      <Field label="Display name">
         {(control) => (
           <Input
             {...control}
             value={displayName}
-            onChange={(event) => setDisplayName(event.target.value)}
+            onChange={(event) => setEdits({ ...edits, displayName: event.target.value })}
           />
         )}
       </Field>
-      <CheckList
-        legend="Groups"
-        items={groups.map((group) => ({ id: group.id, label: group.name }))}
-        selected={groupIds}
-        onChange={setGroupIds}
-        empty="There are no groups yet."
-      />
+      {!isOfService && (
+        <GroupCheckList
+          groups={groups}
+          selected={groupIds}
+          onChange={(groupIds) => setEdits({ ...edits, groupIds })}
+        />
+      )}
+      <EndDateField stored={user.ends_at} day={day} onChange={(day) => setEdits({ ...edits, day })} />
+      {update.error && (
+        <p role="alert" className="text-label text-danger">
+          {update.error.message}
+        </p>
+      )}
       <Button type="submit" size="small" disabled={update.isPending}>
         Save
       </Button>
@@ -74,10 +96,12 @@ function Profile({ user, groups }: { user: User; groups: Group[] }) {
 }
 
 function PasteKeyDialog({ userId, onClose }: { userId: number; onClose: () => void }) {
+  // A service admin has only admin keys.
+  const isOfService = useIsService();
   const create = useCreateUserKey(userId);
   const [name, setName] = useState("");
   const [publicKey, setPublicKey] = useState("");
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(isOfService);
   return (
     <FormDialog
       title="Paste public key"
@@ -110,15 +134,18 @@ function PasteKeyDialog({ userId, onClose }: { userId: number; onClose: () => vo
           />
         )}
       </Field>
-      <label className="flex cursor-pointer items-center gap-2">
-        <Checkbox checked={isAdmin} onCheckedChange={(checked) => setIsAdmin(checked === true)} />
-        Admin key
-      </label>
+      {!isOfService && (
+        <label className="flex cursor-pointer items-center gap-2">
+          <Checkbox checked={isAdmin} onCheckedChange={(checked) => setIsAdmin(checked === true)} />
+          Admin key
+        </label>
+      )}
     </FormDialog>
   );
 }
 
 function Keys({ userId }: { userId: number }) {
+  const isOfService = useIsService();
   const keys = useUserKeys(userId);
   const update = useUpdateUserKey(userId);
   const remove = useDeleteUserKey(userId);
@@ -130,20 +157,22 @@ function Keys({ userId }: { userId: number }) {
         <span className="font-medium">{key.name}</span>
         {key.is_admin && <Badge tone="warning">admin</Badge>}
         <div className="ml-auto flex gap-2">
-          <ConfirmButton
-            label={key.is_admin ? "Remove admin" : "Make admin"}
-            name={`${key.is_admin ? "Remove admin from" : "Make admin"} ${key.name}`}
-            title={key.is_admin ? "Remove admin rights" : "Make this an admin key"}
-            description={
-              key.is_admin
-                ? `${key.name} can no longer manage GateKeeper. Its tunnel drops at once.`
-                : `Whoever holds ${key.name} can manage GateKeeper. Its tunnel drops at once.`
-            }
-            action={key.is_admin ? "Remove admin" : "Make admin"}
-            onConfirm={() =>
-              update.mutateAsync({ id: key.id, name: key.name, is_admin: !key.is_admin })
-            }
-          />
+          {!isOfService && (
+            <ConfirmButton
+              label={key.is_admin ? "Remove admin" : "Make admin"}
+              name={`${key.is_admin ? "Remove admin from" : "Make admin"} ${key.name}`}
+              title={key.is_admin ? "Remove admin rights" : "Make this an admin key"}
+              description={
+                key.is_admin
+                  ? `${key.name} can no longer manage GateKeeper. Its tunnel drops at once.`
+                  : `Whoever holds ${key.name} can manage GateKeeper. Its tunnel drops at once.`
+              }
+              action={key.is_admin ? "Remove admin" : "Make admin"}
+              onConfirm={() =>
+                update.mutateAsync({ id: key.id, name: key.name, is_admin: !key.is_admin })
+              }
+            />
+          )}
           <ConfirmButton
             label="Delete"
             name={`Delete key ${key.name}`}
@@ -189,6 +218,8 @@ function Keys({ userId }: { userId: number }) {
 /** Everything about one user. */
 export function UserSheet({ user, groups, onInvite, onClose }: UserSheetProps) {
   const remove = useDeleteUser();
+  const base = useContext(ScopeContext);
+  const isOfService = useIsService();
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="w-140 gap-6">
@@ -203,16 +234,18 @@ export function UserSheet({ user, groups, onInvite, onClose }: UserSheetProps) {
             A one-time code that registers a new key on their machine.
           </p>
           <div className="flex gap-2">
-            <Button size="small" onClick={() => onInvite(false)}>
-              New invite
-            </Button>
+            {!isOfService && (
+              <Button size="small" onClick={() => onInvite(false)}>
+                New invite
+              </Button>
+            )}
             <Button size="small" onClick={() => onInvite(true)}>
               New admin invite
             </Button>
           </div>
         </section>
         <Keys userId={user.id} />
-        <TokenList base={`admin/users/${user.id}`} own={false} />
+        {!isOfService && <TokenList base={`${base}users/${user.id}`} own={false} />}
         <div className="border-t pt-4">
           <ConfirmButton
             label="Delete user"

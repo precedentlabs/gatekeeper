@@ -1,5 +1,7 @@
 //! The tray icon and its menu, which follow the connections.
 
+use std::iter;
+
 use gk_client::tunnel::TunnelState;
 use tauri::{
     AppHandle, Manager as _, Wry,
@@ -36,6 +38,8 @@ struct Entry {
     id: String,
     title: String,
     is_active: bool,
+    /// Whether there is an address for client programs to copy.
+    has_url: bool,
 }
 
 /// The states of the icon; of several connections, the greatest shows.
@@ -99,7 +103,21 @@ impl Entry {
             id: connection.profile.id.clone(),
             title: format!("{name}: {}", describe(&connection.status)),
             is_active: is_active(&connection.status.state),
+            has_url: connection.url.is_some(),
         }
+    }
+
+    /// The items of its submenu: what each does, and its text.
+    fn items(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let toggle = if self.is_active {
+            ("disconnect", "Disconnect")
+        } else {
+            ("connect", "Connect")
+        };
+        let urls = [("copy", "Copy URL"), ("skill", "Copy agent skill URL")];
+        iter::once(toggle)
+            .chain(self.has_url.then_some(urls).into_iter().flatten())
+            .chain(iter::once(("open", "Open dashboard")))
     }
 }
 
@@ -143,28 +161,12 @@ impl Tray {
 fn menu(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let menu = Menu::new(app)?;
-    for Entry {
-        id,
-        title,
-        is_active,
-    } in entries
-    {
-        let toggle = if *is_active {
-            item(&format!("disconnect:{id}"), "Disconnect")?
-        } else {
-            item(&format!("connect:{id}"), "Connect")?
-        };
-        menu.append(&Submenu::with_items(
-            app,
-            title,
-            true,
-            &[
-                &toggle,
-                &item(&format!("copy:{id}"), "Copy URL")?,
-                &item(&format!("skill:{id}"), "Copy agent skill URL")?,
-                &item(&format!("open:{id}"), "Open dashboard")?,
-            ],
-        )?)?;
+    for entry in entries {
+        let submenu = Submenu::new(app, &entry.title, true)?;
+        for (action, text) in entry.items() {
+            submenu.append(&item(&format!("{action}:{}", entry.id), text)?)?;
+        }
+        menu.append(&submenu)?;
     }
     if !entries.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -216,6 +218,23 @@ mod tests {
     use gk_client::tunnel::Failure;
 
     use super::*;
+
+    #[test]
+    fn only_a_connection_with_an_address_offers_to_copy_one() {
+        for (has_url, expected) in [
+            (true, &["connect", "copy", "skill", "open"] as &[&str]),
+            (false, &["connect", "open"]),
+        ] {
+            let entry = Entry {
+                id: String::new(),
+                title: String::new(),
+                is_active: false,
+                has_url,
+            };
+            let actions: Vec<_> = entry.items().map(|(action, _)| action).collect();
+            assert_eq!(actions, expected);
+        }
+    }
 
     #[test]
     fn the_icon_shows_the_state_that_needs_attention_most() {

@@ -2,7 +2,8 @@
 
 Coding guideline for `gatekeeper`: a self-hosted LLM gateway reached only through a post-quantum
 SSH tunnel. A user's SSH key is the identity; admins decide in a visual policy editor who may use
-which model, when, how fast and with what priority. It reports cost but never limits it. Cargo
+which model, when, how fast and with what priority. It reports cost and can limit money and tokens
+per month. One installation serves one or many tenants, each with a database of its own. Cargo
 workspace plus npm workspaces.
 **Edition 2024.**
 
@@ -29,7 +30,7 @@ compiler; on Linux the desktop app also needs `pkg-config` and the libraries tha
 | UI types and tests (gate) | `npm run typecheck --prefix ui && npm test --prefix ui` |
 | Browser for the end-to-end tests (once, and after a Playwright update) | `npm exec --prefix ui -- playwright install chromium` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
-| Server with a made-up company's data, on ports 8080 and 8081 | `cargo run -p gatekeeper --example demo` |
+| Server with the data of a made-up company and a school, on ports 8080 to 8082 | `cargo run -p gatekeeper --example demo` |
 | README screenshots, from that server (after a visible UI change) | `npm run screenshots --workspace @gatekeeper/e2e --prefix ui` |
 | Desktop app, release build (after `npm ci --ignore-scripts --prefix ui`) | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |
@@ -60,9 +61,9 @@ Layer boundaries, not an index: open the crate's `//!` header for detail.
 
 | Crate | Owns |
 |---|---|
-| `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, shared constants |
+| `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, server-sent event framing, shared constants |
 | `crates/gk-policy` | policy engine: compile, admit, counters. Pure: no I/O, no clock, time is passed in |
-| `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses tunnel traffic; only the join exchange speaks HTTP |
+| `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses what local programs send; speaks HTTP only on channels it opened itself: joining and monthly limits |
 | `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL |
 | `ui/shared`, `ui/web`, `ui/desktop` | shared components and API types, web UI, Tauri front end |
 | `ui/e2e` | browser tests: the web UI on the server of `crates/gatekeeper/examples/demo`, through real tunnels |
@@ -74,8 +75,9 @@ Before writing a parser, encoder, name rule or formatter, grep `gk-proto` and th
 
 - **`gk_proto::crypto::preferred()` is the whole crypto requirement.** Client and server both use
   it; nothing weakens it, and there is no setting, feature or fallback that does.
-- **Identity is created in `crates/gatekeeper/src/ssh.rs` and nowhere else.** No header, query or
+- **Identity is created in `crates/gatekeeper/src/ssh/login.rs` and nowhere else.** No header, query or
   body value is ever trusted as identity.
+- Code that works for a tenant holds only that tenant's database; nothing takes a tenant id beside it.
 - The server never opens a TCP connection on a client's behalf.
 - Secrets (invite codes, API keys, user tokens, passphrases, private keys, `master.key`) and prompt or response
   text never reach a log line, an error message, a table or an API response. Types holding a

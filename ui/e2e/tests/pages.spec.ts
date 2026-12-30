@@ -23,6 +23,16 @@ const ADMIN_PAGES = [
   ["admin/settings", "Settings"],
 ] as const;
 
+const SERVICE_PAGES = [
+  ["service/tenants", "Tenants"],
+  ["service/providers", "Providers"],
+  ["service/prices", "Prices"],
+  ["service/invoices", "Invoices"],
+  ["service/users", "Service admins"],
+  ["service/security", "Security"],
+  ["service/settings", "Settings"],
+] as const;
+
 /** Every control has a name that a screen reader can say. */
 async function expectNames(part: Locator) {
   const roles = "button|checkbox|combobox|dialog|group|link|option|searchbox|spinbutton|switch|textbox";
@@ -31,11 +41,17 @@ async function expectNames(part: Locator) {
   expect(tree.split("\n").filter((line) => nameless.test(line))).toEqual([]);
 }
 
-for (const [tunnel, pages] of [
-  ["EVERYDAY", USER_PAGES],
-  ["ADMIN", ADMIN_PAGES],
+for (const [where, tunnel, pages] of [
+  ["with the everyday key", "EVERYDAY", USER_PAGES],
+  ["with the admin key", "ADMIN", ADMIN_PAGES],
+  ["with the service key", "SERVICE", SERVICE_PAGES],
+  [
+    "in an organization opened by a service admin",
+    "SERVICE",
+    ADMIN_PAGES.map(([path, title]) => [`service/tenants/acme/${path}`, title] as const),
+  ],
 ] as const) {
-  test.describe(`with the ${tunnel.toLowerCase()} key`, () => {
+  test.describe(where, () => {
     test.use({ tunnel });
 
     for (const [path, title] of pages) {
@@ -83,6 +99,12 @@ test("a small laptop shows the last column of the widest tables", async ({ page,
     username: "maximiliane.von.hohenstein-berg1",
     display_name: "Maximiliane Friederike von Hohenstein-Bergmann",
     group_ids: [id],
+    ends_at: null,
+  });
+  const tomorrow = Date.now() + 86_400_000;
+  await api(request, "POST", "seat-invites", {
+    ...{ seats: 1000, group_ids: [id] },
+    ...{ expires_at: tomorrow, access_ends_at: tomorrow + 86_400_000 },
   });
   // 1024 px without the scroll bar, which this browser hides.
   await page.setViewportSize({ width: 1009, height: 900 });
@@ -91,9 +113,11 @@ test("a small laptop shows the last column of the widest tables", async ({ page,
     ["policies", "Delete Night shift"],
     ["providers", "Delete endpoint anthropic"],
     ["users", "Keys and invites of maximiliane.von.hohenstein-berg1"],
+    // The table of the seat codes is on the same page and drawn once its own answer is there.
+    ["users", /^Close the seat code of /],
     ["groups", `Delete ${group}`],
     ["access-review", "Keys and models of maximiliane.von.hohenstein-berg1"],
-  ]) {
+  ] as [string, string | RegExp][]) {
     await page.goto(`/gatekeeper/admin/${path}`);
     await expect(page.getByRole("button", { name: button, exact: true })).toBeVisible();
     const tooWide = await page
@@ -114,16 +138,16 @@ test("while the code of a page loads, the page before stays and the navigation w
   const main = page.getByRole("main");
   await expect(main).toHaveAttribute("aria-busy", "false");
   await page.route(/\/assets\/Usage-/, () => {}); // never answered
-  const address = page.getByLabel("New address");
-  const before = await address.inputValue();
-  await address.focus();
+  const days = page.getByRole("spinbutton", { name: "Audit log, days" });
+  const before = await days.inputValue();
+  await days.focus();
   // Without the mouse, which would move the focus by itself.
   await page.getByRole("link", { name: "Usage", exact: true }).dispatchEvent("click");
   await expect(main).toHaveAttribute("aria-busy", "true");
-  await page.keyboard.type("lost");
-  await expect(address).toHaveValue(before);
+  await page.keyboard.type("1");
+  await expect(days).toHaveValue(before);
   await expect(main.getByRole("status").first()).toHaveText("Loading");
-  await expect(main.locator("> div")).toHaveCSS("opacity", "0.45");
+  await expect(main.locator("> [inert]")).toHaveCSS("opacity", "0.45");
   await expect(page.locator("h1")).toHaveText("Settings");
   await page.getByRole("link", { name: "Groups" }).click();
   await opened(page, "Groups");
@@ -152,8 +176,11 @@ test.describe("when the code of a page is gone", () => {
   });
 });
 
-for (const [path, opener, title] of [
-  ["users", "New user", "New user"],
+// `through`: a button of the first dialog that hands over to the one under test.
+for (const [path, opener, title, through] of [
+  ["users", "Invite people", "Invite people"],
+  ["users", "Invite people", "New user", "One person"],
+  ["users", "Invite people", "Several people (seats)", "Several people (seats)"],
   ["users", "Keys and invites of lars.jensen", "Lars Jensen"],
   ["groups", "Edit Research", "Edit group"],
   ["groups", "Delete Marketing", "Delete group"],
@@ -162,10 +189,11 @@ for (const [path, opener, title] of [
   ["providers", "Publish gpt-5-nano", "Publish model"],
   ["policies", "New policy", "New policy"],
 ] as const) {
-  test(`the dialog of "${opener}" takes the focus and gives it back`, async ({ page }) => {
+  test(`the dialog "${title}" of "${opener}" takes the focus and gives it back`, async ({ page }) => {
     await page.goto(`/gatekeeper/admin/${path}`);
     const button = page.getByRole("button", { name: opener, exact: true });
     await button.press("Enter");
+    if (through) await page.getByRole("button", { name: through, exact: true }).press("Enter");
     const dialog = page.getByRole(/^Delete/.test(opener) ? "alertdialog" : "dialog", { name: title });
     await expect(dialog.locator(":focus")).toHaveCount(1);
     await expectNames(dialog);

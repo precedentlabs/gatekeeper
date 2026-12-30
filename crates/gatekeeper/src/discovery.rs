@@ -3,6 +3,7 @@
 pub mod user_lists;
 
 use std::{
+    error::Error,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,26 +12,36 @@ use bytes::BytesMut;
 use futures_util::{StreamExt as _, stream};
 use http::{HeaderMap, StatusCode};
 use jiff::Timestamp;
+use rusqlite::Transaction;
 use serde::Deserialize;
 use tokio::{
     task::spawn_blocking,
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::{
     catalog::{Endpoint, Kind, UserToken},
     error::ApiError,
     proxy::{headers, upstream},
+    public_ip::NotPublic,
     state::AppState,
     store::providers,
+    tenants::Tenants,
 };
 
 const INTERVAL: Duration = Duration::from_mins(5);
+/// How long the endpoints of one realm may take in a round. Less than [`INTERVAL`], so that a realm
+/// whose endpoints do not answer does not delay the next round of the others. It is enough for 64 such
+/// endpoints.
+const REALM_WITHIN: Duration = Duration::from_mins(4);
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// The list of `OpenRouter`, with hundreds of models and long descriptions, has about 1 MiB.
 const MAX_BODY: usize = 8 << 20;
 const PARALLEL: usize = 8;
+/// How many realms ask their endpoints at once.
+const REALMS_AT_ONCE: usize = 16;
 
 /// The answer to `GET /models`. Other fields are not read.
 #[derive(Deserialize)]
@@ -46,73 +57,124 @@ struct Listed {
 }
 
 /// The models an endpoint listed.
-struct Found {
+pub struct Found {
     names: Vec<String>,
     /// There are no more than these.
     is_complete: bool,
 }
 
-/// Why no models were found. `NoAnswer` can quote the endpoint, and so its API key or a user's token:
-/// only `log` reads it.
+impl Found {
+    pub fn store(
+        &self,
+        transaction: &Transaction<'_>,
+        now: Timestamp,
+        endpoint_id: i64,
+    ) -> Result<(), ApiError> {
+        if !self.is_complete {
+            tracing::warn!(endpoint = endpoint_id, "it has more models than it listed");
+        }
+        providers::save_discovered(transaction, now, endpoint_id, &self.names)
+    }
+}
+
+/// Why no models were found. `NoAnswer` can quote the endpoint, and so its API key or a user's
+/// token: only `log` reads it.
 enum Failure {
     NoAnswer(reqwest::Error),
+    NotPublic,
     Refused(StatusCode),
     NotAList,
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        if anyhow::Chain::new(&error).any(<dyn Error>::is::<NotPublic>) {
+            Self::NotPublic
+        } else {
+            Self::NoAnswer(error)
+        }
+    }
+}
+
+impl From<NotPublic> for Failure {
+    fn from(NotPublic: NotPublic) -> Self {
+        Self::NotPublic
+    }
 }
 
 /// How an endpoint reacts to a request.
 pub struct Test {
     /// `None` if it did not answer.
     pub status: Option<StatusCode>,
+    /// It was not asked: the tenant may use public addresses only, and it has none.
+    pub not_public: bool,
     pub duration: Duration,
 }
 
-/// Discovers the models of every enabled endpoint, now and every five minutes, until `stop`.
-pub async fn run(state: Arc<AppState>, stop: CancellationToken) {
+/// Discovers the models of every enabled endpoint of all realms, now and every five minutes, until
+/// `stop`. Tenants that are suspended or over are left out.
+pub async fn run(tenants: Arc<Tenants>, stop: CancellationToken) {
     let mut ticks = interval(INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let rounds = async {
         loop {
             ticks.tick().await;
-            if let Err(error) = discover_all(&state).await {
-                let error = format!("{:#}", anyhow::Error::from(error));
-                tracing::error!(error, "a discovery round failed");
-            }
+            stream::iter(tenants.realms())
+                .for_each_concurrent(REALMS_AT_ONCE, async |state| {
+                    discover_realm(&state).instrument(state.span()).await;
+                })
+                .await;
         }
     };
     stop.run_until_cancelled(rounds).await;
 }
 
-/// Asks one endpoint now, also a disabled one, and stores what it lists.
-pub async fn discover(state: &AppState, endpoint_id: i64) -> Result<(), ApiError> {
+/// Asks one endpoint now, also a disabled one.
+pub async fn discover(state: &AppState, endpoint_id: i64) -> Result<Found, ApiError> {
     let endpoint = load(state, endpoint_id).await?;
-    let found = list(state, &endpoint, None, TIMEOUT)
+    list(state, &endpoint, None, TIMEOUT)
         .await
-        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, None, failure)))?;
-    save(state, endpoint_id, found).await
+        .map_err(|failure| ApiError::InvalidRequest(log(&endpoint, None, failure)))
 }
 
 /// Sends the request that [`discover`] sends, without reading the answer.
 pub async fn test(state: &AppState, endpoint_id: i64) -> Result<Test, ApiError> {
     let endpoint = load(state, endpoint_id).await?;
     let start = Instant::now();
-    let status = match request(state, &endpoint, None, TIMEOUT).send().await {
-        Ok(answer) => Some(answer.status()),
-        Err(error) => {
-            log(&endpoint, None, Failure::NoAnswer(error));
-            None
+    let (status, not_public) = match ask(state, &endpoint, None, TIMEOUT).await {
+        Ok(answer) => (Some(answer.status()), false),
+        Err(failure) => {
+            let not_public = matches!(failure, Failure::NotPublic);
+            log(&endpoint, None, failure);
+            (None, not_public)
         }
     };
     Ok(Test {
         status,
+        not_public,
         duration: start.elapsed(),
     })
+}
+
+async fn discover_realm(state: &AppState) {
+    // Only now: its turn may come minutes after the round began.
+    if state.refusal(Timestamp::now()).is_some() {
+        return;
+    }
+    match timeout(REALM_WITHIN, discover_all(state)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let error = format!("{:#}", anyhow::Error::from(error));
+            tracing::error!(error, "a discovery round failed");
+        }
+        Err(_) => tracing::warn!("a discovery round took too long and was ended"),
+    }
 }
 
 async fn discover_all(state: &AppState) -> Result<(), ApiError> {
     // Puts changes into force whose own reload failed.
     state.reload().await?;
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let endpoints = state
         .db
         .read(move |conn| providers::upstreams(conn, &cipher))
@@ -137,7 +199,7 @@ async fn discover_all(state: &AppState) -> Result<(), ApiError> {
 }
 
 async fn load(state: &AppState, endpoint_id: i64) -> Result<Endpoint, ApiError> {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     state
         .db
         .read(move |conn| providers::upstream(conn, &cipher, endpoint_id))
@@ -145,34 +207,31 @@ async fn load(state: &AppState, endpoint_id: i64) -> Result<Endpoint, ApiError> 
 }
 
 async fn save(state: &AppState, endpoint_id: i64, found: Found) -> Result<(), ApiError> {
-    if !found.is_complete {
-        tracing::warn!(endpoint = endpoint_id, "it has more models than it listed");
-    }
     state
         .db
-        .write(move |transaction| {
-            providers::save_discovered(transaction, Timestamp::now(), endpoint_id, &found.names)
-        })
+        .write(move |transaction| found.store(transaction, Timestamp::now(), endpoint_id))
         .await
 }
 
 /// `token` is that of the user on whose behalf it asks, if any; `timeout` is for the whole answer.
-fn request(
+async fn ask(
     state: &AppState,
     endpoint: &Endpoint,
     token: Option<&UserToken>,
     timeout: Duration,
-) -> reqwest::RequestBuilder {
+) -> Result<reqwest::Response, Failure> {
     let mut url = endpoint.url("models");
     if endpoint.kind == Kind::Anthropic {
         // It lists 20 models unless told otherwise.
         url.set_query(Some("limit=1000"));
     }
-    state
-        .upstream
+    let answer = state
+        .client(endpoint, false)?
         .get(url)
         .headers(headers::to_upstream(&HeaderMap::new(), endpoint, token))
         .timeout(timeout)
+        .send();
+    Ok(answer.await?)
 }
 
 async fn list(
@@ -181,15 +240,12 @@ async fn list(
     token: Option<&UserToken>,
     timeout: Duration,
 ) -> Result<Found, Failure> {
-    let mut answer = request(state, endpoint, token, timeout)
-        .send()
-        .await
-        .map_err(Failure::NoAnswer)?;
+    let mut answer = ask(state, endpoint, token, timeout).await?;
     if !answer.status().is_success() {
         return Err(Failure::Refused(answer.status()));
     }
     let mut body = BytesMut::new();
-    while let Some(chunk) = answer.chunk().await.map_err(Failure::NoAnswer)? {
+    while let Some(chunk) = answer.chunk().await? {
         if body.len() + chunk.len() > MAX_BODY {
             return Err(Failure::NotAList);
         }
@@ -219,6 +275,7 @@ fn log(endpoint: &Endpoint, token: Option<&UserToken>, failure: Failure) -> &'st
             Some(status.as_u16()),
             None,
         ),
+        Failure::NotPublic => ("The endpoint has no public address.", None, None),
         Failure::NotAList => ("The endpoint did not send a list of models.", None, None),
     };
     let id = endpoint.id;
@@ -229,23 +286,33 @@ fn log(endpoint: &Endpoint, token: Option<&UserToken>, failure: Failure) -> &'st
 
 #[cfg(test)]
 mod tests {
-    use std::{io, net::Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use axum::{Router, body::Body, extract::State, http::Request, response::Response};
     use http::header::AUTHORIZATION;
     use parking_lot::Mutex;
     use tokio::{net::TcpListener, time::sleep};
-    use tracing::subscriber::DefaultGuard;
 
     use super::*;
     use crate::{
         catalog::AuthStyle,
-        server::testing::state,
+        files,
+        realm::{Realm, Standing},
+        server::testing::{self, Log, pass, state, tenants},
         store::{
             providers::{ApiKeyUpdate, EndpointUpdate, OnNewHost},
             testing::{ADMIN, NOW, add_model, add_provider, endpoint, require_tokens, write},
         },
+        tenants::Served,
     };
+
+    async fn until(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !is_so().await {
+            assert!(Instant::now() < deadline, "too late: {what}");
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
 
     /// Answers every request with the same status and body.
     #[derive(Clone, Default)]
@@ -306,7 +373,7 @@ mod tests {
     ) -> i64 {
         let provider = add_provider(&state.db, "local").await;
         let base_url = base_url.to_owned();
-        let cipher = Arc::clone(&state.cipher);
+        let cipher = state.cipher.clone();
         write(&state.db, move |t| {
             let mut new = EndpointUpdate {
                 base_url: &base_url,
@@ -331,38 +398,6 @@ mod tests {
         models.map(|model| model.upstream_name).collect()
     }
 
-    #[derive(Clone, Default)]
-    pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().write(bytes)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Log {
-        /// Catches what this thread logs until the guard is dropped.
-        pub(super) fn capture() -> (Self, DefaultGuard) {
-            let log = Self::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer({
-                    let log = log.clone();
-                    move || log.clone()
-                })
-                .finish();
-            (log, tracing::subscriber::set_default(subscriber))
-        }
-
-        pub(super) fn text(&self) -> String {
-            String::from_utf8(self.0.lock().clone()).expect("text")
-        }
-    }
-
     #[tokio::test]
     async fn a_failed_discovery_keeps_what_is_known_and_logs_only_the_status() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -371,9 +406,11 @@ mod tests {
         // On demand, a disabled endpoint is asked too.
         let gpu = add(&state, &base_url, |new| new.enabled = false).await;
         upstream.says(200, r#"{"data":[{"id":"a","x":1},{"id":"b"}],"y":{}}"#);
-        discover(&state, gpu).await.expect("a list of models");
+        let listed = discover(&state, gpu).await.expect("a list of models");
+        save(&state, gpu, listed).await.expect("stored");
         upstream.says(200, r#"{"data":[{"id":"c"}],"has_more":false}"#);
-        discover(&state, gpu).await.expect("a list of models");
+        let listed = discover(&state, gpu).await.expect("a list of models");
+        save(&state, gpu, listed).await.expect("stored");
         assert_eq!(found(&state, gpu).await, ["a", "b", "c"]);
 
         let (log, logging) = Log::capture();
@@ -390,7 +427,7 @@ mod tests {
             ),
         ] {
             upstream.says(status, body);
-            let error = discover(&state, gpu).await.expect_err(case).to_string();
+            let error = discover(&state, gpu).await.err().expect(case).to_string();
             assert!(!error.contains("SECRET"), "{case}: {error}");
         }
         drop(logging);
@@ -456,10 +493,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_realm_that_takes_too_long_delays_no_round_of_the_others() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = tenants(&dir);
+        let state = Arc::clone(&tenants.get("acme").expect("a tenant").state);
+        let (upstream, base_url) = Upstream::start().await;
+        let gpu = add(&state, &base_url, |_| {}).await;
+        upstream.says(200, r#"{"data":[{"id":"new"}]}"#);
+        let _held = tenants.service.state.db.hold_reads();
+        let (log, _logging) = Log::capture();
+        let stop = CancellationToken::new();
+        let running = tokio::spawn(run(Arc::clone(&tenants), stop.clone()));
+        let is_found = async || !found(&state, gpu).await.is_empty();
+        until("the models of the tenant", is_found).await;
+        upstream.says(500, "");
+        pass(REALM_WITHIN).await;
+        pass(INTERVAL.saturating_sub(REALM_WITHIN)).await;
+        // Of each realm one line, which names it.
+        let lines = [
+            "realm{name=service}: gatekeeper::discovery: a discovery round took too long",
+            "realm{name=acme}: gatekeeper::discovery: listing models failed",
+        ];
+        let are_logged = async || lines.iter().all(|line| log.text().contains(line));
+        until("a line of each realm", are_logged).await;
+        stop.cancel();
+        running.await.expect("ends");
+        assert_eq!(upstream.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_that_is_suspended_when_its_turn_comes_is_not_asked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (service, acme) = testing::states(&dir);
+        let (of_service, base_url) = Upstream::start().await;
+        add(&service, &base_url, |_| {}).await;
+        let (of_tenants, base_url) = Upstream::start().await;
+        add(&acme, &base_url, |_| {}).await;
+        // One more than have a turn at once. They share a database, and with it the endpoint.
+        let key = files::master_key(&service.shared.config).expect("a key");
+        let states: Vec<_> = (0..=REALMS_AT_ONCE)
+            .map(|n| {
+                let standing = Standing {
+                    slug: n.to_string().into(),
+                    ..Standing::service()
+                };
+                let (shared, db) = (Arc::clone(&acme.shared), Arc::clone(&acme.db));
+                let realm = (Realm::Tenant(1), standing);
+                Arc::new(AppState::new(shared, realm, db, key.cipher(acme.realm)))
+            })
+            .collect();
+        let served = states.iter().map(|state| Served::new(Arc::clone(state)));
+        let tenants = Tenants::new(Served::new(service), served);
+
+        let held = acme.db.hold_reads();
+        let running = tokio::spawn(run(tenants, CancellationToken::new()));
+        until("the first round", async || of_service.requests() == 1).await;
+        // The others have their turn now, but the last one waits for the end of one of them.
+        for state in &states {
+            state.standing.store(Arc::new(Standing {
+                suspended: true,
+                ..Standing::service()
+            }));
+        }
+        drop(held);
+        let others = REALMS_AT_ONCE - 1; // one more if the service was done in time
+        until("the others", async || of_tenants.requests() >= others).await;
+        pass(INTERVAL).await;
+        // The second round starts when all of the first is done.
+        until("the second round", async || of_service.requests() == 2).await;
+        running.abort();
+        assert!(of_tenants.requests() < states.len());
+    }
+
+    #[tokio::test]
     async fn it_runs_until_it_is_stopped_and_publishes_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = state(&dir);
+        let tenants = tenants(&dir);
+        let state = Arc::clone(&tenants.get("acme").expect("a tenant").state);
         let (upstream, base_url) = Upstream::start().await;
+        let of_service = add(&tenants.service.state, &base_url, |_| {}).await;
         let gpu = add(&state, &base_url, |_| {}).await;
         let provider = state.db.read(move |conn| providers::endpoint(conn, gpu));
         let provider = provider.await.map(|endpoint| endpoint.provider_id);
@@ -469,12 +581,12 @@ mod tests {
         require_tokens(&state.db, provider, OnNewHost::Delete).await;
         upstream.says(200, r#"{"data":[{"id":"new"}]}"#);
         let stop = CancellationToken::new();
-        let running = tokio::spawn(run(Arc::clone(&state), stop.clone()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while found(&state, gpu).await.is_empty() {
-            assert!(Instant::now() < deadline, "nothing discovered");
-            sleep(Duration::from_millis(5)).await;
-        }
+        let running = tokio::spawn(run(Arc::clone(&tenants), stop.clone()));
+        let are_found = async || {
+            !found(&state, gpu).await.is_empty()
+                && !found(&tenants.service.state, of_service).await.is_empty()
+        };
+        until("the models of both realms", are_found).await;
         stop.cancel();
         running.await.expect("ends");
         // A change whose own reload never came is in force now.

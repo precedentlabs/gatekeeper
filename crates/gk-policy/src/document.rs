@@ -1,6 +1,6 @@
 //! The policy document: one shape for the database, the management API and the engine.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use foldhash::HashMap;
 use jiff::civil::Time;
@@ -63,19 +63,53 @@ pub struct BlockSettings {
     pub windows: Option<Windows>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub qos: Option<Qos>,
+    /// Micro-USD per calendar month.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub budget: Option<Limit<NonZeroU64>>,
+    /// Input tokens per calendar month, with those read from and written to the cache.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub tokens_in: Option<Limit<NonZeroU64>>,
+    /// Output tokens per calendar month.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub tokens_out: Option<Limit<NonZeroU64>>,
     /// Covers every published model of the provider. Only read on provider blocks.
     pub all_models: bool,
     /// Only read on group blocks.
     pub counting: Counting,
 }
 
+impl BlockSettings {
+    pub fn has_monthly_limit(&self) -> bool {
+        let limits = [self.budget, self.tokens_in, self.tokens_out];
+        limits
+            .iter()
+            .any(|limit| matches!(limit, Some(Limit::Max(_))))
+    }
+}
+
 /// `"unlimited"` or a number above 0: no access is expressed by having no path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Limit {
+pub enum Limit<N = NonZeroU32> {
     Unlimited,
     #[serde(untagged)]
-    Max(NonZeroU32),
+    Max(N),
+}
+
+impl<N> Limit<N> {
+    /// `None` is unlimited.
+    pub fn max(self) -> Option<N> {
+        match self {
+            Self::Unlimited => None,
+            Self::Max(max) => Some(max),
+        }
+    }
+}
+
+impl<N> From<Option<N>> for Limit<N> {
+    fn from(max: Option<N>) -> Self {
+        max.map_or(Self::Unlimited, Self::Max)
+    }
 }
 
 /// `"any"` or a list of windows.
@@ -169,6 +203,8 @@ mod hour_minute {
 mod tests {
     use super::*;
 
+    const INHERIT: &str = r#""rpm":null,"concurrency":null,"windows":null,"qos":null,"budget":null,"tokens_in":null,"tokens_out":null"#;
+
     /// Settings with `limits` in front of the keys every block has.
     fn settings(limits: &str) -> String {
         format!(r#"{{{limits},"all_models":false,"counting":"per_member"}}"#)
@@ -176,11 +212,12 @@ mod tests {
 
     #[test]
     fn json_is_read_and_written_unchanged() {
-        let inherit = settings(r#""rpm":null,"concurrency":null,"windows":null,"qos":null"#);
-        let unlimited =
-            settings(r#""rpm":"unlimited","concurrency":"unlimited","windows":"any","qos":"high""#);
+        let inherit = settings(INHERIT);
+        let unlimited = settings(
+            r#""rpm":"unlimited","concurrency":"unlimited","windows":"any","qos":"high","budget":"unlimited","tokens_in":"unlimited","tokens_out":"unlimited""#,
+        );
         let limited = settings(
-            r#""rpm":60,"concurrency":4,"windows":[{"days":["mon","fri"],"from":"08:00","to":"18:00"}],"qos":"low""#,
+            r#""rpm":60,"concurrency":4,"windows":[{"days":["mon","fri"],"from":"08:00","to":"18:00"}],"qos":"low","budget":50000000,"tokens_in":5000000000,"tokens_out":1"#,
         );
         let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
         let json = format!(
@@ -223,13 +260,19 @@ mod tests {
 
     #[test]
     fn wrong_settings_are_refused() {
-        let inherit = settings(r#""rpm":null,"concurrency":null,"windows":null,"qos":null"#);
+        let inherit = settings(INHERIT);
         serde_json::from_str::<BlockSettings>(&inherit).expect("valid before the change");
         for (key, replacement) in [
             ("rpm", ""),
             ("concurrency", ""),
             ("windows", ""),
             ("qos", ""),
+            ("budget", ""),
+            ("tokens_in", ""),
+            ("tokens_out", ""),
+            ("budget", r#""budget":0,"#),
+            ("tokens_in", r#""tokens_in":"none","#),
+            ("tokens_out", r#""tokens_out":0.5,"#),
             ("rpm", r#""rpm":"unlimted","#),
             ("rpm", r#""rpm":0,"#),
             ("concurrency", r#""concurrency":0,"#),

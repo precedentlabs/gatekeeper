@@ -28,7 +28,7 @@ const ADVICE: Record<Failure, string> = {
   host_key_changed:
     "Someone may be impersonating the server, so GateKeeper did not log in. Ask your admin in person or by phone whether the server has a new key. If it has, delete this connection and add it again with a new invite. If not, stay disconnected.",
   login_rejected:
-    "Your account may be disabled or this computer's key removed. Ask your admin; for a removed key you need a new invite.",
+    "Your account may be disabled, your organization suspended, or this computer's key removed. Ask your admin; for a removed key you need a new invite.",
   wrong_server: "Check the server address and port under Edit, or ask your admin for the right ones.",
   port_in_use:
     "Another program uses this port. Close that program, or choose another local port under Edit.",
@@ -154,26 +154,31 @@ export function ConnectionCard({ connection, onEdit, onDelete }: ConnectionCardP
       </div>
       <Problem status={status} server={server} onEdit={onEdit} />
       <div className="flex flex-wrap items-center gap-2 border-t border-hairline-faint pt-3">
-        <div className="flex min-w-0 flex-1 basis-60 items-center gap-1">
-          <code
-            className={cn("truncate font-mono text-label", status.state !== "connected" && "text-muted")}
-          >
-            {url}
-          </code>
-          <CopyButton text={url} label={`Copy URL of ${name}`} write={() => backend.copyUrl(id, "api")} />
-        </div>
+        {url !== null && (
+          <>
+            <div className="flex min-w-0 flex-1 basis-60 items-center gap-1">
+              <code
+                className={cn("truncate font-mono text-label", status.state !== "connected" && "text-muted")}
+              >
+                {url}
+              </code>
+              <CopyButton text={url} label={`Copy URL of ${name}`} write={() => backend.copyUrl(id, "api")} />
+            </div>
+            <Button
+              size="small"
+              aria-label={`Copy agent skill URL of ${name}`}
+              onClick={() =>
+                run(backend.copyUrl(id, "skill").then(() => toast.success("Agent skill URL copied")))
+              }
+            >
+              <Bot />
+              Copy agent skill URL
+            </Button>
+          </>
+        )}
         <Button
           size="small"
-          aria-label={`Copy agent skill URL of ${name}`}
-          onClick={() =>
-            run(backend.copyUrl(id, "skill").then(() => toast.success("Agent skill URL copied")))
-          }
-        >
-          <Bot />
-          Copy agent skill URL
-        </Button>
-        <Button
-          size="small"
+          className={url === null ? "ml-auto" : undefined}
           disabled={status.state !== "connected"}
           onClick={() => run(backend.openDashboard(id))}
         >

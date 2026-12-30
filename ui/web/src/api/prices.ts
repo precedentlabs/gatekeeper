@@ -1,10 +1,7 @@
-import type { PriceListing, PriceUpdate } from "@gatekeeper/shared/api";
+import type { Model, PriceUpdate } from "@gatekeeper/shared/api";
 
-import { api } from "./client";
-import { useGet, useWrite } from "./query";
+import { useAdminWrite } from "./query";
 
-export const usePrices = () => useGet<PriceListing[]>("admin/prices");
-
-/** All rows or none; answers with the whole list. */
+/** All rows or none; answers with every model. */
 export const useSavePrices = () =>
-  useWrite((rows: PriceUpdate[]) => api.put<PriceListing[]>("admin/prices", rows));
+  useAdminWrite((api, rows: PriceUpdate[]) => api.put<Model[]>("prices", rows));

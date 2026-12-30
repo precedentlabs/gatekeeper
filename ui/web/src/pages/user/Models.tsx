@@ -1,5 +1,4 @@
 import type { LimitUse, MyModel } from "@gatekeeper/shared/api";
-import { cn } from "@gatekeeper/shared/cn";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
 import { CopyButton } from "@gatekeeper/shared/components/copy-button";
@@ -17,11 +16,10 @@ import { Loaded } from "../../api/Loaded";
 import { useMyModels } from "../../api/me";
 import { useTokens } from "../../api/tokens";
 import { QOS_NAMES } from "../../policy/describe";
+import { Meter } from "../../limits/Meter";
+import { INK, limitView } from "../../limits/view";
 import { TokenList } from "../../tokens/TokenList";
-import { limitView, windowText } from "./limits";
-
-const FILL = { neutral: "bg-accent", warning: "bg-warning", danger: "bg-danger" };
-const INK = { neutral: "", warning: "text-warning", danger: "text-danger" };
+import { windowText } from "./limits";
 
 function Limit({ use }: { use: LimitUse | null }) {
   const { text, filled, tone } = limitView(use);
@@ -29,9 +27,7 @@ function Limit({ use }: { use: LimitUse | null }) {
   return (
     <div className="inline-flex flex-col items-end gap-1">
       <span className={INK[tone]}>{text}</span>
-      <span aria-hidden className="h-1.5 w-24 overflow-hidden rounded-bar bg-hairline">
-        <span className={cn("block h-full", FILL[tone])} style={{ width: `${filled * 100}%` }} />
-      </span>
+      <Meter filled={filled} tone={tone} className="w-24" />
     </div>
   );
 }
@@ -51,7 +47,7 @@ function ModelCard({ model }: { model: MyModel }) {
             <TableHead numeric>Requests in the last minute</TableHead>
             <TableHead numeric>Running now</TableHead>
             <TableHead>Time window</TableHead>
-            <TableHead>QoS class</TableHead>
+            <TableHead>Priority class</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>

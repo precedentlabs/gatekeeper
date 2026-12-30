@@ -33,21 +33,29 @@ export type TunnelState =
 
 export type Status = { id: string; passphrase_needed: boolean } & TunnelState;
 
-export type Connection = { profile: Profile; url: string; status: Status };
+/** `url` is null for a service admin, who may use no model and so has nothing to enter in a program. */
+export type Connection = { profile: Profile; url: string | null; status: Status };
 
+/**
+ * `organization` is null for the service; `username` for a seat code, whose user says who they are.
+ */
 export type InvitePreview = Pick<
   Profile,
+  | "name"
   | "server_host"
   | "server_port"
-  | "username"
   | "host_fingerprint"
   | "is_admin"
   | "bind_addr"
   | "bind_port"
->;
+> & { organization: string | null; username: string | null };
+
+/** Who takes the seat of a seat code; `username` is the login name they choose. */
+export type Person = { first_name: string; last_name: string; username: string };
 
 export type NewConnection = Pick<Profile, "name" | "bind_addr" | "bind_port"> & {
   invite: string;
+  person: Person | null;
   passphrase: string | null;
   remember: boolean;
   address_confirmed: boolean;

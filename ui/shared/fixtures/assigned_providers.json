@@ -1,0 +1,143 @@
+[
+  {
+    "id": 5,
+    "name": "openai",
+    "assigned": true,
+    "health": "healthy",
+    "rpm": {
+      "limit": 600,
+      "used": 12
+    },
+    "concurrency": {
+      "limit": 20,
+      "used": 2
+    },
+    "monthly": [
+      {
+        "id": "assignment:5:budget",
+        "source": "assignment",
+        "name": "openai",
+        "kind": "budget",
+        "shared": true,
+        "limit": 2000000000,
+        "used": 103141620,
+        "month": "2026-12",
+        "resets_at": 1798761600000,
+        "warn_percent": 80,
+        "state": "ok"
+      },
+      {
+        "id": "assignment:5:tokens_out",
+        "source": "assignment",
+        "name": "openai",
+        "kind": "tokens_out",
+        "shared": true,
+        "limit": 5000000,
+        "used": 5000412,
+        "month": "2026-12",
+        "resets_at": 1798761600000,
+        "warn_percent": 80,
+        "state": "used_up"
+      }
+    ],
+    "models": [
+      {
+        "id": 5,
+        "public_name": "gpt-5-mini",
+        "display_name": "GPT-5 mini",
+        "description": "General purpose",
+        "apis": [
+          "chat",
+          "completions",
+          "responses"
+        ],
+        "price_in": 1250000,
+        "price_cache_read": 125000,
+        "price_cache_write": 0,
+        "price_out": 10000000,
+        "assigned": true,
+        "hidden_by_own": false
+      },
+      {
+        "id": 6,
+        "public_name": "qwen3-coder",
+        "display_name": "Qwen3 Coder",
+        "description": "",
+        "apis": [
+          "chat"
+        ],
+        "price_in": 0,
+        "price_cache_read": 0,
+        "price_cache_write": 0,
+        "price_out": 0,
+        "assigned": true,
+        "hidden_by_own": true
+      }
+    ]
+  },
+  {
+    "id": 6,
+    "name": "anthropic",
+    "assigned": true,
+    "health": "healthy",
+    "rpm": null,
+    "concurrency": null,
+    "monthly": [],
+    "models": [
+      {
+        "id": 8,
+        "public_name": "claude-opus-4-5",
+        "display_name": "Claude Opus 4.5",
+        "description": "",
+        "apis": [
+          "messages"
+        ],
+        "price_in": 5000000,
+        "price_cache_read": 500000,
+        "price_cache_write": 6250000,
+        "price_out": 25000000,
+        "assigned": true,
+        "hidden_by_own": false
+      },
+      {
+        "id": 9,
+        "public_name": "claude-haiku-4-5",
+        "display_name": "Claude Haiku 4.5",
+        "description": "",
+        "apis": [
+          "messages"
+        ],
+        "price_in": 1000000,
+        "price_cache_read": 100000,
+        "price_cache_write": 1250000,
+        "price_out": 5000000,
+        "assigned": true,
+        "hidden_by_own": false
+      }
+    ]
+  },
+  {
+    "id": 4,
+    "name": "mistral",
+    "assigned": false,
+    "health": "unhealthy",
+    "rpm": null,
+    "concurrency": null,
+    "monthly": [],
+    "models": [
+      {
+        "id": 7,
+        "public_name": "mistral-large",
+        "display_name": "Mistral Large",
+        "description": "",
+        "apis": [],
+        "price_in": 2000000,
+        "price_cache_read": 200000,
+        "price_cache_write": 0,
+        "price_out": 6000000,
+        "assigned": false,
+        "hidden_by_own": false
+      }
+    ]
+  }
+]

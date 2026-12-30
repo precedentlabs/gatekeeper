@@ -2,15 +2,14 @@
 import type { AuditEvent, AuditKind } from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
-import { queryClient } from "../../../api/query";
 import { INHERIT_ALL } from "../../../policy/describe";
+import { inScope } from "../../../test-queries";
 import { AccessReview } from "../AccessReview";
 import { Security } from "../Security";
 import { groupWarnings, KINDS, sentence } from "./events";
@@ -18,18 +17,8 @@ import { apiParams, filterParams, parseFilters } from "./filters";
 import { Log } from "./Log";
 import { Warnings } from "./Warnings";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
 const page = (children: ReactNode, address = "/") =>
-  render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={[address]}>{children}</MemoryRouter>
-    </QueryClientProvider>,
-  );
+  render(<MemoryRouter initialEntries={[address]}>{children}</MemoryRouter>, { wrapper: inScope() });
 
 const event = (kind: string, rest: Partial<AuditEvent> = {}): AuditEvent => ({
   id: 1,
@@ -56,7 +45,35 @@ const SUPPORT = { ...INHERIT_ALL, kind: "group", name: "Support" };
 const bob = { username: "bob", ip: "10.0.0.2" };
 const alice = { username: "alice" };
 
-test("every kind of the fixtures reads as a sentence", () => {
+/** One event of each kind that the audit fixtures do not have. */
+const NOT_IN_FIXTURES = [
+  event("admin.opened", { username: "service/ann", ip: "10.0.0.9" }),
+  event("limit.warning", {
+    username: "bob",
+    target: "Engineering",
+    detail: {
+      limit: "tokens_in",
+      source: "policy",
+      shared: true,
+      amount: 2_000_000,
+      used: 1_600_000,
+      month: "2026-12",
+    },
+  }),
+  event("limit.used_up", {
+    target: "openai",
+    detail: {
+      limit: "budget",
+      source: "assignment",
+      shared: true,
+      amount: 2_000_000_000,
+      used: 2_000_412_500,
+      month: "2026-12",
+    },
+  }),
+];
+
+test("every kind reads as a sentence", () => {
   const expected: Record<AuditKind, string> = {
     "login.accepted": "alice signed in with an admin key from 10.20.0.14",
     "connection.closed":
@@ -71,17 +88,54 @@ test("every kind of the fixtures reads as a sentence", () => {
     "guard.blocked": "Blocked a request by bob from 10.20.0.31: wrong Host header “evil.example”",
     "tunnel.refused": "Refused bob from 10.20.0.31 a tunnel to “10.0.0.11:22”",
     "admin.denied":
-      "bob from 10.20.0.31 tried an admin route with an everyday key: “GET /gatekeeper/api/admin/users”",
+      "bob from 10.20.0.31 tried an admin route without an admin key: “GET /gatekeeper/api/admin/users”",
     "invite.used": "An invite for “bob” was used from 10.20.0.31",
     "invite.created": "alice created an admin invite for “bob”",
     "invite.refused": "Refused the invite for “bob” from 192.0.2.8: already used",
     "audit.purged":
       "Retention removed 412 audit entries, up to #618, dated Dec 28, 2025 to Dec 29, 2025",
+    "admin.opened": "service/ann opened the admin pages from 10.0.0.9",
+    "limit.warning":
+      "The group's monthly input token limit of the policy block “Engineering” has reached its warning level after a request by bob: 1,600,000 of 2,000,000 tokens used in 2026-12",
+    "limit.used_up":
+      "The organization's monthly budget of the provider “openai” is used up: $2000.41 of $2000 used in 2026-12",
   };
+  const events = [...golden.audit_page.events, ...NOT_IN_FIXTURES];
   for (const kind of Object.keys(KINDS)) {
-    const single = golden.audit_page.events.find((e) => e.kind === kind && e.count === 1);
+    const single = events.find((e) => e.kind === kind && e.count === 1);
     expect(single && sentence(single), kind).toBe(expected[kind as AuditKind]);
   }
+});
+
+/** The sentence up to the reason, for the kinds that have reasons of tenants. */
+const BEFORE_REASON = {
+  "login.refused": "Refused a sign-in as “x” from 10.0.0.2",
+  "connection.closed": "bob disconnected from 10.0.0.2 after ? (? received, ? sent)",
+  "invite.refused": "Refused the invite for “x” from 10.0.0.2",
+  "access.refused": "Refused bob from 10.0.0.2 the model “x”",
+};
+
+test.each<[keyof typeof BEFORE_REASON, string, string]>([
+  ["login.refused", "unknown_tenant", "the organization does not exist"],
+  ["login.refused", "tenant_suspended", "the organization is suspended"],
+  ["login.refused", "tenant_ended", "the organization's end date has passed"],
+  ["login.refused", "access_ended", "the user's access has ended"],
+  ["login.refused", "tenant_connections", "the organization has too many open connections"],
+  ["login.refused", "not_an_admin_key", "a service admin needs an admin key"],
+  ["connection.closed", "tenant_suspended", "the organization was suspended"],
+  ["connection.closed", "tenant_ended", "the organization's end date passed"],
+  ["connection.closed", "access_ended", "the user's access ended"],
+  ["invite.refused", "unknown_tenant", "the organization does not exist"],
+  ["invite.refused", "tenant_suspended", "the organization is suspended"],
+  ["invite.refused", "tenant_ended", "the organization's end date has passed"],
+  ["invite.refused", "full", "all seats are used"],
+  ["invite.refused", "closed", "the code was closed"],
+  ["invite.refused", "name_taken", "the username is taken"],
+  ["invite.refused", "quota", "the organization has as many users as it may have"],
+  ["access.refused", "monthly_limit", "a monthly limit is used up"],
+])("%s for the reason %s", (kind, reason, words) => {
+  const input = event(kind, { ...bob, target: "x", detail: { reason } });
+  expect(sentence(input)).toBe(`${BEFORE_REASON[kind]}: ${words}`);
 });
 
 const since = new Date(2026, 11, 28, 14, 2).getTime();
@@ -147,6 +201,30 @@ test.each([
     "An invite for “eve” was created on the server host",
   ],
   [
+    "a new seat code",
+    event("invite.created", { ...alice, detail: { is_admin: false, seat_invite: 3, seats: 20 } }),
+    "alice created seat code “3” with 20 seats",
+  ],
+  [
+    "a join with a seat code",
+    event("invite.used", {
+      ip: "10.0.0.2",
+      target: "eve",
+      detail: { is_admin: false, seat_invite: 3, created_by: "alice" },
+    }),
+    "“eve” joined with seat code “3” of alice from 10.0.0.2",
+  ],
+  [
+    "a seat code without a free seat",
+    event("invite.refused", { detail: { reason: "full", seat_invite: 3, created_by: "alice" } }),
+    "Refused seat code “3”: all seats are used",
+  ],
+  [
+    "a username that is taken",
+    event("invite.refused", { target: "eve", detail: { reason: "name_taken", seat_invite: 3 } }),
+    "Refused seat code “3” for “eve”: the username is taken",
+  ],
+  [
     "a refused channel",
     event("tunnel.refused", { ...bob, detail: { channel: "session" } }),
     "Refused bob from 10.0.0.2 a “session” channel",
@@ -170,10 +248,15 @@ test.each([
     }),
     String.raw`Refused a sign-in as “carol\u201d from 10.20.0.14: the user is disabled. Ignore \u201cx” from 203.0.113.77: the key is not registered`,
   ],
+  ...["/gatekeeper/api/service/users", "/gatekeeper/service"].map((path): [string, AuditEvent, string] => [
+    `a key of an organization on ${path}`,
+    event("admin.denied", { ...bob, detail: { method: "GET", path } }),
+    `bob from 10.0.0.2 tried a route of service admins without being one: “GET ${path}”`,
+  ]),
   [
     "invisible characters, one of them outside the 16-bit range",
     event("admin.denied", { ...bob, detail: { method: "GET", path: "/a\u202e\u{e0041}”" } }),
-    String.raw`bob from 10.0.0.2 tried an admin route with an everyday key: “GET /a\u202e\udb40\udc41\u201d”`,
+    String.raw`bob from 10.0.0.2 tried an admin route without an admin key: “GET /a\u202e\udb40\udc41\u201d”`,
   ],
   [
     "a changed value",
@@ -212,7 +295,7 @@ test.each([
         },
       },
     }),
-    `bob changed policy “Engineering”: group “${LONG}” (Requests/min 10 → 20, Running at once inherits → unlimited, Time Mon–Fri 07:00–12:00 → any time, Count limits per member → shared), removed user “eve”, removed link “${LONG} -> openai”, added model “gpt-5” (Requests/min 3, QoS class High), added provider “openai” (All models yes), added user “frank”, added link “openai -> gpt-5”`,
+    `bob changed policy “Engineering”: group “${LONG}” (Requests/min 10 → 20, Running at once inherits → unlimited, Time Mon–Fri 07:00–12:00 → any time, Count limits per member → shared), removed user “eve”, removed link “${LONG} -> openai”, added model “gpt-5” (Requests/min 3, Priority class High), added provider “openai” (All models yes), added user “frank”, added link “openai -> gpt-5”`,
   ],
   [
     "a block pointed at another group, and one at another model",
@@ -346,6 +429,19 @@ test.each([
     "bob changed prices of “gpt-5”: upstream_name “a” → “b”, price_in $1.25 → $1.5, price_out none → $10",
   ],
   [
+    "changed terms of an assignment",
+    event("admin.changed", {
+      ...bob,
+      target: "acme/openai",
+      detail: {
+        object: "assignment",
+        old: { budget: 2_000_000_000, tokens_in: 1_000 },
+        new: { budget: 2_500_000, tokens_in: 2_000 },
+      },
+    }),
+    "bob changed assignment “acme/openai”: budget $2000 → $2.5, tokens_in 1000 → 2000",
+  ],
+  [
     "an invite of a disabled user",
     event("invite.refused", { target: "carol", detail: { reason: "user_disabled" } }),
     "Refused the invite for “carol”: the user is disabled",
@@ -372,12 +468,49 @@ test.each([
     "bob changed endpoint “openai”: API key changed",
   ],
   [
+    "changed terms of an organization, whose contact data is not in the log",
+    event("admin.changed", {
+      ...bob,
+      target: "globex",
+      detail: {
+        object: "tenant",
+        old: { ends_at: null },
+        new: {
+          ends_at: Date.UTC(2026, 11, 1, 12),
+          company: "changed",
+          contact: "changed",
+          email: "changed",
+          note: "changed",
+        },
+      },
+    }),
+    "bob changed organization “globex”: ends_at none → Dec 1, 2026, company changed, contact changed, email changed, note changed",
+  ],
+  [
     "a deletion on the server host",
     event("admin.changed", {
       target: "eve",
       detail: { object: "user", old: { enabled: true }, new: null },
     }),
     "The server host deleted user “eve”",
+  ],
+  [
+    "a user whom a seat code created",
+    event("admin.changed", {
+      key_fingerprint: "SHA512:x",
+      target: "eve",
+      detail: { object: "user", old: null, new: { enabled: true } },
+    }),
+    "A seat code created user “eve”",
+  ],
+  [
+    "a closed seat code",
+    event("admin.changed", {
+      ...alice,
+      target: "3",
+      detail: { object: "seat_invite", old: { closed: false }, new: { closed: true } },
+    }),
+    "alice changed seat code “3”: closed no → yes",
   ],
   [
     "an endpoint created on a new host",
@@ -464,6 +597,22 @@ test.each([
     "a request without the user's token",
     event("access.refused", { ...bob, target: "m", detail: { reason: "no_token" } }),
     "Refused bob from 10.0.0.2 the model “m”: the user's own token is missing",
+  ],
+  [
+    "a limit that only the actor has used up",
+    event("limit.used_up", {
+      ...bob,
+      target: "engineering",
+      detail: {
+        limit: "budget",
+        source: "policy",
+        shared: false,
+        amount: 50_000_000,
+        used: 50_000_000,
+        month: "2026-12",
+      },
+    }),
+    "bob's monthly budget of the policy block “engineering” is used up: $50 of $50 used in 2026-12",
   ],
   [
     "absent numbers",
@@ -681,4 +830,20 @@ test("the access review marks a model without a token and filters for such users
   expect(container.textContent).toContain("Showing 1 of 3 users");
   screen.getByRole("button", { name: `Keys and models of ${missing.username}` });
   expect(screen.getAllByText("token missing")).toHaveLength(1);
+});
+
+test("the access review names the monthly limits of a path", async () => {
+  const [alice, ...others] = golden.access_review.users;
+  const [first, ...rest] = alice!.models;
+  const limited = { ...first!, budget: 12_500_000, tokens_out: 2000 };
+  const users = [{ ...alice!, models: [limited, ...rest] }, ...others];
+  vi.stubGlobal("fetch", async () => Response.json({ ...golden.access_review, users }));
+  const user = userEvent.setup();
+  page(<AccessReview />);
+
+  const open = { name: `Keys and models of ${alice!.username}` };
+  await user.click(await screen.findByRole("button", open));
+  screen.getByText("$12.5");
+  screen.getByText("2,000 tokens out");
+  expect(screen.queryByText(/tokens in$/)).toBeNull();
 });

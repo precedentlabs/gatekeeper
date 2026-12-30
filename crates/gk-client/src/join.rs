@@ -1,38 +1,28 @@
-//! Redeeming an invite. The only place where the client speaks HTTP.
+//! Looking at an invite and redeeming it.
 
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    path::Path,
-    time::Duration,
-};
+use std::{io::ErrorKind, net::IpAddr, path::Path, sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use gk_proto::{
-    JOIN_HOST, JOIN_USER,
+    JOIN_USER, crypto, display,
     invite::Invite,
-    join::{JoinReply, JoinRequest},
+    join::{JoinReply, JoinRequest, Person, Preview, PreviewRequest},
+    login,
 };
-use http::{
-    HeaderValue, Method, Request, StatusCode, Uri,
-    header::{CONTENT_TYPE, HOST},
-};
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
-use serde::Deserialize;
-use tokio::time::timeout;
-use tokio_util::task::AbortOnDropHandle;
+use russh::keys::PrivateKey;
+use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::{
     ClientError,
+    backoff::Backoff,
+    http::exchange,
     keys::{create_key, file_error},
     profile::{Profile, key_path},
     session::{Server, Session},
 };
 
-const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_REPLY_BYTES: usize = 64 * 1024;
+/// How long to try again while the server has no place for another connection.
+const RETRY_FOR: Duration = Duration::from_secs(15);
 
 /// What the user chooses when joining.
 pub struct NewProfile<'a> {
@@ -42,31 +32,54 @@ pub struct NewProfile<'a> {
     /// What the server calls the key in its lists, for example the name of this computer.
     pub key_name: &'a str,
     pub bind_addr: IpAddr,
-    /// `None` takes [`Profile::default_port`].
-    pub bind_port: Option<u16>,
+    pub bind_port: u16,
 }
 
-#[derive(Deserialize)]
-struct Refusal {
-    error: RefusalDetail,
+/// What a connection is called unless the user chooses a name.
+pub fn default_name(invite: &Invite) -> String {
+    if invite.tenant == login::SERVICE {
+        return format!("{}-{}", invite.host, login::SERVICE);
+    }
+    if invite.is_admin() {
+        format!("{}-admin", invite.tenant)
+    } else {
+        invite.tenant.clone()
+    }
 }
 
-#[derive(Deserialize)]
-struct RefusalDetail {
-    code: String,
-    message: String,
+/// Asks the server what the invite leads to. Nothing is registered: the key is thrown away.
+pub async fn look_up(invite: &Invite) -> Result<Preview, ClientError> {
+    let key = crypto::generate_key().map_err(russh::Error::from)?;
+    let session = connect(invite, &Arc::new(key)).await?;
+    let request = PreviewRequest {
+        tenant: invite.tenant.clone(),
+        code: invite.code,
+    };
+    let preview: Preview = exchange(&session, "/join/preview", &request).await?;
+    let name = preview.organization.as_deref().unwrap_or_default();
+    if !display::is_valid_name(name, display::NAME_CHARS) {
+        return Err(ClientError::UnexpectedReply);
+    }
+    Ok(preview)
 }
 
 /// Creates a key, registers it with `invite` and returns the profile for it, which the caller
-/// saves. After an error no key file is left. An empty passphrase counts as none; an admin invite
-/// needs one.
+/// saves.
+///
+/// After an error no key file is left. An empty passphrase counts as none; an admin invite needs
+/// one. A seat code needs the `person` who takes the seat.
 pub async fn join(
     invite: &Invite,
     new: NewProfile<'_>,
+    person: Option<Person>,
     passphrase: Option<&str>,
 ) -> Result<Profile, ClientError> {
     let passphrase = passphrase.filter(|passphrase| !passphrase.is_empty());
-    if invite.is_admin && passphrase.is_none() {
+    let of_seat = || Some(login::format(&invite.tenant, &person.as_ref()?.username));
+    let login = invite.login().or_else(of_seat);
+    let login = login.ok_or(ClientError::PersonRequired)?;
+    let is_admin = invite.is_admin();
+    if is_admin && passphrase.is_none() {
         return Err(ClientError::PassphraseRequired);
     }
     let id = Uuid::new_v4().to_string();
@@ -79,21 +92,22 @@ pub async fn join(
     .await
     .map_err(|error| file_error(&path)(error.into()))??;
 
-    let server = Server {
-        host: &invite.host,
-        port: invite.port,
-        fingerprint: invite.fingerprint,
-    };
-    let session = Session::connect(server, JOIN_USER, key).await?;
+    let session = connect(invite, &key).await?;
     let request = JoinRequest {
+        tenant: invite.tenant.clone(),
         code: invite.code,
         key_name: new.key_name.to_owned(),
+        person,
     };
-    let reply = timeout(REPLY_TIMEOUT, redeem(&session, &request))
-        .await
-        .map_err(|_| ClientError::Timeout)??;
-    if reply.username != invite.username || reply.is_admin != invite.is_admin {
-        return Err(ClientError::UnexpectedReply);
+    // Sent once: unless the server refuses it, the invite or a seat may be used up.
+    let reply = exchange(&session, "/join", &request).await;
+    match reply {
+        Ok(JoinReply {
+            login: joined,
+            is_admin: is_admin_key,
+        }) if joined == login && is_admin_key == is_admin => {}
+        Err(refused @ ClientError::Refused { .. }) => return Err(refused),
+        _ => return Err(ClientError::MaybeJoined),
     }
 
     key_file.keep();
@@ -103,52 +117,89 @@ pub async fn join(
         server_host: invite.host.clone(),
         server_port: invite.port,
         host_fingerprint: invite.fingerprint,
-        username: reply.username,
+        username: login,
         key_path: path,
         bind_addr: new.bind_addr,
-        bind_port: new
-            .bind_port
-            .unwrap_or_else(|| Profile::default_port(reply.is_admin)),
-        is_admin: reply.is_admin,
+        bind_port: new.bind_port,
+        is_admin,
         connect_on_start: false,
     })
 }
 
-async fn redeem(session: &Session, request: &JoinRequest) -> Result<JoinReply, ClientError> {
-    let channel = session
-        .open(JOIN_HOST, (Ipv4Addr::LOCALHOST, 0).into())
-        .await?;
-    let (mut sender, connection) = http1::handshake(TokioIo::new(channel.into_stream())).await?;
-    let _connection = AbortOnDropHandle::new(tokio::spawn(connection));
-
-    let mut post = Request::new(Full::new(encode(request)));
-    *post.method_mut() = Method::POST;
-    *post.uri_mut() = Uri::from_static("/join");
-    // The server's guard admits local names only.
-    let headers = post.headers_mut();
-    headers.insert(HOST, HeaderValue::from_static("localhost"));
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-    let (head, body) = sender.send_request(post).await?.into_parts();
-    let body = Limited::new(body, MAX_REPLY_BYTES)
-        .collect()
-        .await
-        .map_err(|_| ClientError::UnexpectedReply)?
-        .to_bytes();
-    if head.status == StatusCode::OK {
-        return serde_json::from_slice(&body).map_err(|_| ClientError::UnexpectedReply);
-    }
-    match serde_json::from_slice(&body) {
-        Ok(Refusal {
-            error: RefusalDetail { code, message },
-        }) => Err(ClientError::InviteRefused { code, message }),
-        Err(_) => Err(ClientError::UnexpectedReply),
+/// Logs in to join. Tries again while the server drops the connection before that, as it does when
+/// too many are waiting to log in.
+async fn connect(invite: &Invite, key: &Arc<PrivateKey>) -> Result<Session, ClientError> {
+    let server = Server {
+        host: &invite.host,
+        port: invite.port,
+        fingerprint: invite.fingerprint,
+    };
+    let deadline = Instant::now() + RETRY_FOR;
+    let mut backoff = Backoff::default();
+    loop {
+        let error = match Session::connect(server, JOIN_USER, Arc::clone(key)).await {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !is_dropped(&error) {
+            return Err(error);
+        }
+        let (_, delay_ms) = backoff.advance();
+        sleep(Duration::from_millis(delay_ms).min(left)).await;
     }
 }
 
-#[expect(clippy::expect_used, reason = "numbers and a string always serialise")]
-fn encode(request: &JoinRequest) -> Bytes {
-    serde_json::to_vec(request)
-        .expect("numbers and a string always serialise")
-        .into()
+/// Whether the server took the connection and closed it, other than one that cannot be reached.
+fn is_dropped(error: &ClientError) -> bool {
+    let ClientError::Connection(error) = error else {
+        return false;
+    };
+    match &**error {
+        russh::Error::IO(error) => matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+        ),
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::SendError
+        | russh::Error::RecvError => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gk_proto::invite::InviteFor;
+    use russh::keys::ssh_key::Fingerprint;
+
+    use super::*;
+
+    #[test]
+    fn a_connection_is_called_after_its_tenant() {
+        let person = |is_admin| InviteFor::Person {
+            username: "alice".to_owned(),
+            is_admin,
+        };
+        for (tenant, kind, expected) in [
+            ("acme", person(false), "acme"),
+            ("acme", person(true), "acme-admin"),
+            ("acme", InviteFor::Seat, "acme"),
+            ("service", person(true), "gate.example-service"),
+        ] {
+            let invite = Invite {
+                host: "gate.example".to_owned(),
+                port: 2222,
+                fingerprint: Fingerprint::Sha512([0; 64]),
+                tenant: tenant.to_owned(),
+                code: [7; 32],
+                kind,
+            };
+            assert_eq!(default_name(&invite), expected);
+        }
+    }
 }

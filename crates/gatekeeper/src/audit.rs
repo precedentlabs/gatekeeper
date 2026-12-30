@@ -43,6 +43,9 @@ pub enum Kind {
     TokenChanged,
     AccessRefused,
     AuditPurged,
+    AdminOpened,
+    LimitWarning,
+    LimitUsedUp,
 }
 
 impl Kind {
@@ -63,6 +66,9 @@ impl Kind {
             Self::TokenChanged => "token.changed",
             Self::AccessRefused => "access.refused",
             Self::AuditPurged => "audit.purged",
+            Self::AdminOpened => "admin.opened",
+            Self::LimitWarning => "limit.warning",
+            Self::LimitUsedUp => "limit.used_up",
         }
     }
 
@@ -322,6 +328,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::db::Schema;
 
     const NOW: Timestamp = Timestamp::constant(1_800_000_000, 0);
 
@@ -361,6 +368,7 @@ mod tests {
 
     fn open(dir: &Path) -> (Arc<Db>, Connection) {
         let path = dir.join("db");
+        Db::create(&path, Schema::Tenant, |_| Ok(())).expect("a new file");
         let db = Arc::new(Db::open(&path).expect("opens"));
         (db, Connection::open(path).expect("opens beside it"))
     }
@@ -605,6 +613,9 @@ mod tests {
             (Kind::TokenChanged, 3),
             (Kind::AccessRefused, 1),
             (Kind::AuditPurged, 3),
+            (Kind::AdminOpened, 3),
+            (Kind::LimitWarning, 3),
+            (Kind::LimitUsedUp, 3),
         ] {
             let event = refusal(kind, [192, 0, 2, 1].into());
             let records = written(|audit| (0..3).for_each(|_| audit.note_at(NOW, &event)));

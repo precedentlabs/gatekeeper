@@ -1,0 +1,30 @@
+[
+  {
+    "tenant_id": 1,
+    "tenant": "acme",
+    "name": "ACME",
+    "provider": "openai",
+    "model": "gpt-5-mini",
+    "requests": 18204,
+    "estimated": 12,
+    "tok_in": 41300000,
+    "tok_cache_read": 12100000,
+    "tok_cache_write": 0,
+    "tok_out": 5000412,
+    "cost_nusd": 103141620000
+  },
+  {
+    "tenant_id": 2,
+    "tenant": "globex",
+    "name": "Globex",
+    "provider": "mistral",
+    "model": "mistral-large",
+    "requests": 310,
+    "estimated": 0,
+    "tok_in": 820000,
+    "tok_cache_read": 0,
+    "tok_cache_write": 0,
+    "tok_out": 96000,
+    "cost_nusd": 2216000000
+  }
+]

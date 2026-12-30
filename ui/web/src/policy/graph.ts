@@ -1,7 +1,7 @@
 /** The graph rules of docs/design.md step 5; the server checks the same ones in `gk_policy::validate`. */
 import type { Block, BlockTarget, Edge, Policy } from "@gatekeeper/shared/api";
 
-import type { Catalog } from "./catalog";
+import { type Catalog, type CatalogModel, grantableModels } from "./catalog";
 
 export type Graph = Pick<Policy, "blocks" | "edges">;
 
@@ -96,7 +96,14 @@ function exists(target: BlockTarget, { users, groups, providers, models }: Catal
   }
 }
 
-/** Blocks on no complete path from a user or group to a published model, with what is missing. */
+/** Why the block's provider or model cannot be used now, if it cannot. */
+function withheld(target: BlockTarget, { providers, models }: Catalog): string | undefined {
+  if (target.kind === "provider") return providers.get(target.provider_id)?.withheld;
+  if (target.kind === "model") return models.get(target.model_id)?.withheld;
+  return undefined;
+}
+
+/** Blocks on no complete path from a user or group to a usable model, with what is missing. */
 export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, string> {
   // Nothing leads through a block whose user, group, provider or model was deleted.
   const blocks = byId({ ...graph, blocks: graph.blocks.filter((b) => exists(b, catalog)) });
@@ -104,13 +111,17 @@ export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, strin
   const sources = (id: string) => edges.filter((edge) => edge.to === id);
   const targets = (id: string) =>
     edges.filter((edge) => edge.from === id).map((edge) => blocks.get(edge.to));
-  const published = (block: Block | undefined) =>
-    block?.kind === "model" && catalog.models.get(block.model_id)?.published === true;
+  const grantable = (block: Block | undefined) =>
+    block?.kind === "model" && !withheld(block, catalog);
   const opens = (block: Block | undefined) =>
-    block?.kind === "provider" && (block.settings.all_models || targets(block.id).some(published));
+    block?.kind === "provider" &&
+    !withheld(block, catalog) &&
+    (block.settings.all_models || targets(block.id).some(grantable));
 
   const missing = (block: Block): string | null => {
     if (!blocks.has(block.id)) return `The ${block.kind} was deleted.`;
+    const reason = withheld(block, catalog);
+    if (reason) return reason;
     if (isSubject(block)) {
       const providers = targets(block.id);
       if (providers.length === 0) return "Link it to a provider.";
@@ -120,7 +131,6 @@ export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, strin
       if (sources(block.id).length === 0) return "Link a user or group to it.";
       return opens(block) ? null : "Link a published model to it or turn on “All models”.";
     }
-    if (!published(block)) return "The model is not published.";
     const [parent] = sources(block.id);
     if (!parent) return "Link its provider to it.";
     return sources(parent.from).length > 0 ? null : "No user or group is linked to its provider.";
@@ -132,4 +142,41 @@ export function grantsNothing(graph: Graph, catalog: Catalog): Map<string, strin
       return reason === null ? [] : [[block.id, reason] as const];
     }),
   );
+}
+
+/** A budget counts costs, and a model with no price above 0 has none. */
+export const spendsNothing = (model: CatalogModel) =>
+  !(model.price_in || model.price_cache_read || model.price_cache_write || model.price_out);
+
+/**
+ * The blocks whose budget does not limit a model at the end of one of their paths, since it spends
+ * nothing and no block of that path limits its tokens, with the names of those models.
+ */
+export function idleBudgets(graph: Graph, catalog: Catalog): Map<string, Set<string>> {
+  const blocks = byId(graph);
+  const targets = (id: string) =>
+    graph.edges.flatMap((edge) => (edge.from === id ? (blocks.get(edge.to) ?? []) : []));
+  const found = new Map<string, Set<string>>();
+
+  for (const subject of graph.blocks) {
+    if (!isSubject(subject) || !exists(subject, catalog)) continue;
+    for (const provider of targets(subject.id)) {
+      if (provider.kind !== "provider") continue;
+      const linked = targets(provider.id);
+      for (const model of grantableModels(catalog, provider.provider_id)) {
+        const own = linked.find((block) => isModel(block, model.id));
+        if (!spendsNothing(model) || (!own && !provider.settings.all_models)) continue;
+        const path = own ? [own, provider, subject] : [provider, subject];
+        /** The block whose value counts, the one nearest the model, unless that is "unlimited". */
+        const limiting = (limit: "budget" | "tokens_in" | "tokens_out") => {
+          const setter = path.find((block) => block.settings[limit] !== null);
+          return typeof setter?.settings[limit] === "number" ? setter : undefined;
+        };
+        const budgeted = limiting("budget");
+        if (!budgeted || limiting("tokens_in") || limiting("tokens_out")) continue;
+        found.set(budgeted.id, (found.get(budgeted.id) ?? new Set()).add(model.public_name));
+      }
+    }
+  }
+  return found;
 }

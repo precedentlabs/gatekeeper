@@ -10,16 +10,8 @@ const draft: ModelDraft = {
   display_name: "Coder",
   description: "",
   published: false,
-  endpoints: [
-    {
-      endpoint_id: 3,
-      upstream_name: "Qwen/Qwen3-Coder",
-      price_in: 0,
-      price_cache_read: null,
-      price_cache_write: null,
-      price_out: 0,
-    },
-  ],
+  endpoints: [{ endpoint_id: 3, upstream_name: "Qwen/Qwen3-Coder" }],
+  prices: { price_in: 0, price_cache_read: null, price_cache_write: null, price_out: 0 },
 };
 
 /** Records what is sent, in order; `refused` names the write that fails. */
@@ -44,14 +36,7 @@ const model = {
   description: "",
   endpoints: [{ endpoint_id: 3, upstream_name: "Qwen/Qwen3-Coder" }],
 };
-const row = {
-  model_id: 1,
-  endpoint_id: 3,
-  price_in: 0,
-  price_cache_read: null,
-  price_cache_write: null,
-  price_out: 0,
-};
+const row = { model_id: 1, ...draft.prices };
 const create = ["create", { ...model, provider_id: 3, published: false }];
 const unpublished = ["update", { ...model, id: 1, published: false }];
 const published = ["update", { ...model, id: 1, published: true }];
@@ -63,6 +48,7 @@ test.each<[string, Partial<ModelDraft>, keyof ModelWrites | undefined, unknown[]
   ["new: refused model gets no prices", {}, "create", [create]],
   ["retry: the model is updated, not created again", { id: 1 }, undefined, [unpublished, prices, published]],
   ["published: stays published throughout", { id: 1, published: true }, undefined, [published, prices]],
+  ["published: untouched prices are not sent", { id: 1, published: true, prices: null }, undefined, [published]],
 ])("%s", async (name, change, refused, expected) => {
   const { writes, sent } = server(refused);
   const created: number[] = [];

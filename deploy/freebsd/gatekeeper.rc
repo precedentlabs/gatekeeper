@@ -11,7 +11,9 @@
 #   gatekeeper_config  (path) The config file. Default /var/db/gatekeeper/gatekeeper.toml.
 #
 # daemon(8) runs the server as `gatekeeper`, starts it again 5 s after any exit and passes on the
-# SIGTERM of a stop. The supervisor writes the log (-o) and opens it anew on newsyslog's SIGHUP (-H).
+# SIGTERM of a stop. Its limit of open files is that of the login class `daemon`, by default the most
+# that the system allows (sysctl kern.maxfilesperproc); it needs five for each organization and one for
+# each connection. The supervisor writes the log (-o) and opens it anew on newsyslog's SIGHUP (-H).
 
 . /etc/rc.subr
 

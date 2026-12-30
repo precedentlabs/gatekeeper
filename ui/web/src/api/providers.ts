@@ -7,36 +7,35 @@ import type {
   ProviderInput,
 } from "@gatekeeper/shared/api";
 
-import { api } from "./client";
-import { useGet, useWrite } from "./query";
+import { useAdminGet, useAdminWrite } from "./query";
 
-export const useProviders = () => useGet<Provider[]>("admin/providers");
+export const useProviders = () => useAdminGet<Provider[]>("providers");
 
 export const useCreateProvider = () =>
-  useWrite((body: ProviderInput) => api.post<Provider>("admin/providers", body));
+  useAdminWrite((api, body: ProviderInput) => api.post<Provider>("providers", body));
 
 export const useUpdateProvider = () =>
-  useWrite(({ id, ...body }: ProviderInput & { id: number }) =>
-    api.put<Provider>(`admin/providers/${id}`, body),
+  useAdminWrite((api, { id, ...body }: ProviderInput & { id: number }) =>
+    api.put<Provider>(`providers/${id}`, body),
   );
 
 export const useDeleteProvider = () =>
-  useWrite((id: number) => api.delete(`admin/providers/${id}`));
+  useAdminWrite((api, id: number) => api.delete(`providers/${id}`));
 
 export const useCreateEndpoint = () =>
-  useWrite((body: EndpointCreate) => api.post<Endpoint>("admin/endpoints", body));
+  useAdminWrite((api, body: EndpointCreate) => api.post<Endpoint>("endpoints", body));
 
 export const useUpdateEndpoint = () =>
-  useWrite(({ id, ...body }: EndpointUpdate & { id: number }) =>
-    api.put<Endpoint>(`admin/endpoints/${id}`, body),
+  useAdminWrite((api, { id, ...body }: EndpointUpdate & { id: number }) =>
+    api.put<Endpoint>(`endpoints/${id}`, body),
   );
 
 export const useDeleteEndpoint = () =>
-  useWrite((id: number) => api.delete(`admin/endpoints/${id}`));
+  useAdminWrite((api, id: number) => api.delete(`endpoints/${id}`));
 
 export const useTestEndpoint = () =>
-  useWrite((id: number) => api.post<EndpointTest>(`admin/endpoints/${id}/test`));
+  useAdminWrite((api, id: number) => api.post<EndpointTest>(`endpoints/${id}/test`));
 
 /** Answers with the endpoint and its refreshed `discovered` list. */
 export const useDiscoverEndpoint = () =>
-  useWrite((id: number) => api.post<Endpoint>(`admin/endpoints/${id}/discover`));
+  useAdminWrite((api, id: number) => api.post<Endpoint>(`endpoints/${id}/discover`));

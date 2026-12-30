@@ -20,7 +20,7 @@ pub mod harness;
 /// Seeds models and policies, and reads the file.
 #[cfg(test)]
 pub mod skill {
-    use std::{net::SocketAddr, num::NonZeroU32, sync::Arc};
+    use std::{net::SocketAddr, num::NonZeroU32};
 
     use gatekeeper::{
         audit::Actor,
@@ -47,11 +47,11 @@ pub mod skill {
         name: &'static str,
         endpoints: &'static [(&'static [Api], bool)],
     ) -> (i64, i64) {
-        let cipher = Arc::clone(&server.state().cipher);
+        let cipher = server.state().cipher.clone();
         server
             .write(move |t| {
                 let (now, actor) = (Timestamp::now(), Actor::default());
-                let provider = providers::create(t, now, actor, &format!("{name}-pool"))?;
+                let provider = providers::create(t, now, actor, &format!("{name}-pool"), None)?;
                 let base_url = format!("http://{upstream}/v1");
                 let mut served = Vec::new();
                 for (n, &(apis, enabled)) in endpoints.iter().enumerate() {
@@ -92,6 +92,7 @@ pub mod skill {
 
     pub fn no_limits() -> Value {
         json!({"rpm": null, "concurrency": null, "windows": null, "qos": null,
+               "budget": null, "tokens_in": null, "tokens_out": null,
                "all_models": false, "counting": "per_member"})
     }
 
@@ -429,7 +430,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     let (alice_id, bob_id) = (server.user("alice").await, server.user("bob").await);
     let (claude, _) = model(&server, upstream.address, "claude-sonnet", CLAUDE).await;
     grant(&server, alice_id, claude, no_limits()).await;
-    require_tokens(&server, claude, true).await;
+    require_tokens(server.state(), claude, true).await;
     // Without a path to the provider, its missing token is nothing to name.
     let without_access = skill(&bob).await;
     assert_eq!(headings(&without_access), ["GateKeeper", "No models"]);
@@ -438,7 +439,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
         "{without_access}"
     );
     grant(&server, bob_id, claude, no_limits()).await;
-    set_token(&server, alice_id, claude, "sk-alice").await;
+    set_token(server.state(), alice_id, claude, "sk-alice").await;
 
     let missing = "Missing provider tokens";
     upstream.script_list(list(&["vendor/claude-sonnet"]));
@@ -458,7 +459,7 @@ async fn a_missing_user_token_is_named_with_where_to_set_it() {
     }
 
     // A model that her new token does not list is not one whose token is missing.
-    set_token(&server, alice_id, claude, "sk-new").await;
+    set_token(server.state(), alice_id, claude, "sk-new").await;
     upstream.script_list(list(&["vendor/other"]));
     let hidden = skill(&alice).await;
     assert_eq!(headings(&hidden), ["GateKeeper", "No models"]);

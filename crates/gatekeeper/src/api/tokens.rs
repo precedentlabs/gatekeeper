@@ -85,7 +85,7 @@ async fn list_own(
 }
 
 async fn tokens_of(state: &AppState, user_id: i64) -> Result<Vec<ProviderToken>, ApiError> {
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let stored = state
         .db
         .read(move |conn| user_tokens::list(conn, &cipher, user_id))
@@ -124,7 +124,7 @@ async fn store<R: Right>(
     input: TokenInput,
 ) -> Result<Json<ProviderToken>, ApiError> {
     let state = Arc::clone(&commit.state);
-    let cipher = Arc::clone(&state.cipher);
+    let cipher = state.cipher.clone();
     let stored = commit.run(move |t, now, actor| {
         let new = NewToken {
             user_id,
@@ -189,10 +189,9 @@ async fn ask<R: Right>(
     user_id: i64,
     provider_id: i64,
 ) -> Result<Json<TokenCheck>, ApiError> {
-    let state = Arc::clone(&commit.state);
-    // Changes nothing, but sends the token out: that takes the same right as a change.
-    commit.run(|_, _, _| Ok(())).await?;
+    commit.check().await?;
+    let state = &commit.state;
     let live = state.live.load_full();
-    let outcome = user_lists::check(&state, &live, user_id, provider_id).await?;
+    let outcome = user_lists::check(state, &live, user_id, provider_id).await?;
     Ok(Json(TokenCheck { outcome }))
 }

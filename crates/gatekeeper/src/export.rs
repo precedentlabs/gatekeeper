@@ -1,9 +1,9 @@
-//! Copies audit entries and requests to a file of JSON lines for log collectors.
+//! Copies audit entries and requests of all realms to one file of JSON lines for log collectors.
 //!
-//! A cursor per table is stored after the lines are on disk, so a crash repeats lines but never
-//! skips any. The file is opened anew for every write: another program may rotate, truncate or
-//! delete it. When it reaches `audit_file_max_mib` it becomes `<name>.1`, the one before that
-//! `<name>.2`, and so on; `audit_file_keep` of these older files are kept.
+//! A cursor per database and table is stored after the lines are on disk, so a crash repeats lines
+//! but never skips any. The file is opened anew for every write: another program may rotate,
+//! truncate or delete it. When it reaches `audit_file_max_mib` it becomes `<name>.1`, the one before
+//! that `<name>.2`, and so on; `audit_file_keep` of these older files are kept.
 
 use std::{
     ffi::OsString,
@@ -16,7 +16,10 @@ use std::{
 };
 
 use anyhow::Context as _;
+use foldhash::HashMap;
+use futures_util::future::join_all;
 use gk_proto::private_file;
+use rusqlite::{Connection, Transaction};
 use tokio::{
     task::spawn_blocking,
     time::{Instant, sleep},
@@ -25,15 +28,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::Config,
-    db::Db,
+    db::{Db, in_time},
+    realm::Realm,
     state::AppState,
     store::audit::{CHUNK, Chunk, Stream},
+    tenants::Tenants,
 };
 
 /// How often to look for new rows.
 const INTERVAL: Duration = Duration::from_secs(1);
 
-/// The pause after an error, such as a full disk.
+/// How often to look at a database that this process has not written to: the command line may have.
+const FULL_LOOK: Duration = Duration::from_mins(1);
+
+/// The pause of a realm after an error, such as a full disk.
 const RETRY: Duration = Duration::from_secs(10);
 
 /// How long the shutdown waits for what is not exported yet; the next start goes on from there.
@@ -41,100 +49,185 @@ const FINISH_WITHIN: Duration = Duration::from_secs(5);
 
 /// Exports until `stop` is cancelled, if the export is on. Dropping it could leave a write running
 /// beside the one of [`finish`].
-pub async fn run(state: Arc<AppState>, stop: CancellationToken) {
-    let Some(mut exporter) = Exporter::new(&state) else {
+pub async fn run(tenants: Arc<Tenants>, stop: CancellationToken) {
+    let Some(mut exporter) = Exporter::new(tenants) else {
         return;
     };
-    let mut is_failing = false;
     while !stop.is_cancelled() {
-        let result = exporter.step().await;
-        let was_failing = mem::replace(&mut is_failing, result.is_err());
-        if was_failing && result.is_ok() {
-            tracing::info!("the audit export works again");
+        if !exporter.step().await {
+            // Cancelled or not, the loop looks at `stop`.
+            let _ = stop.run_until_cancelled(sleep(INTERVAL)).await;
         }
-        let pause = match result {
-            Ok(true) => continue,
-            Ok(false) => INTERVAL,
-            Err(error) => {
-                if !was_failing {
-                    let error = format!("{error:#}");
-                    tracing::error!(
-                        error,
-                        "the audit export failed, trying again until it works"
-                    );
-                }
-                RETRY
-            }
-        };
-        // Cancelled or not, the loop looks at `stop`.
-        let _ = stop.run_until_cancelled(sleep(pause)).await;
     }
 }
 
 /// Exports what is queued or written when the server stops.
-pub async fn finish(state: &AppState) {
-    let Some(mut exporter) = Exporter::new(state) else {
+pub async fn finish(tenants: &Arc<Tenants>) {
+    let Some(mut exporter) = Exporter::new(Arc::clone(tenants)) else {
         return;
     };
     let deadline = Instant::now() + FINISH_WITHIN;
-    let export = async {
-        // Runs after everything that was queued before it.
-        exporter.db.write(|_| Ok::<_, rusqlite::Error>(())).await?;
-        while exporter.step().await? && Instant::now() < deadline {}
-        anyhow::Ok(())
+    join_all(tenants.realms().iter().map(async |state| {
+        // Runs after everything that was queued before it. An error shows in the step.
+        let _ = in_time(state.db.write(|_| Ok::<_, rusqlite::Error>(()))).await;
+    }))
+    .await;
+    // A realm that failed has no second turn before the deadline.
+    while exporter.step().await && Instant::now() < deadline {}
+}
+
+/// Waits until [`run`] has exported all that a deleted tenant has queued or written, for as long as
+/// the export fails: the log says so already.
+pub async fn catch_up(state: &AppState) {
+    if state.shared.config.audit_file.is_none() {
+        return;
+    }
+    let is_behind = |transaction: &Transaction<'_>| -> rusqlite::Result<bool> {
+        for stream in Stream::ALL {
+            let exported = stream.exported(transaction)?;
+            if stream.lines_after(transaction, None, exported)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     };
-    if let Err(error) = export.await {
-        tracing::error!(error = format!("{error:#}"), "the last audit export failed");
+    let mut pause = INTERVAL / 10;
+    // A write, because it runs after everything that was queued before it.
+    while !matches!(state.db.write(is_behind).await, Ok(false)) {
+        sleep(pause).await;
+        pause = RETRY.min(pause * 2);
     }
 }
 
 struct Exporter {
-    db: Arc<Db>,
+    tenants: Arc<Tenants>,
     files: Arc<Files>,
+    progress: HashMap<Realm, Progress>,
+    /// When the realms that failed have their next turn, all in the same step: often the file is
+    /// the cause, and then they fail and recover together.
+    retry_at: Instant,
+}
+
+/// How far the export of a realm is.
+#[derive(Default)]
+struct Progress {
     /// The id of the last row that this exporter wrote, per stream. Ahead of the stored cursor when
     /// that could not be stored, so that a retry does not fill the file with the same lines.
-    written: [(Stream, i64); 2],
+    written: [i64; Stream::ALL.len()],
+    /// When nothing was left, and what [`Db::writes`] said before that look.
+    complete: Option<(Instant, u64)>,
+    is_failing: bool,
 }
 
 impl Exporter {
     /// `None` when the export is off.
-    fn new(state: &AppState) -> Option<Self> {
+    fn new(tenants: Arc<Tenants>) -> Option<Self> {
         Some(Self {
-            db: Arc::clone(&state.db),
-            files: Arc::new(Files::new(&state.config)?),
-            written: Stream::ALL.map(|stream| (stream, 0)),
+            files: Arc::new(Files::new(&tenants.service.state.shared.config)?),
+            tenants,
+            progress: HashMap::default(),
+            retry_at: Instant::now(),
         })
     }
 
+    /// Exports the next rows of each realm that may have some. Returns whether there may be more. A
+    /// realm that fails holds up no other one. Its first failure and its recovery are logged.
+    async fn step(&mut self) -> bool {
+        let (mut has_more, mut has_failed) = (false, false);
+        let now = Instant::now();
+        let is_retry = now >= self.retry_at;
+        for state in self.tenants.realms() {
+            let progress = self.progress.entry(state.realm).or_default();
+            let is_due = if progress.is_failing {
+                is_retry
+            } else {
+                progress.may_have_more(now, &state.db)
+            };
+            if !is_due {
+                continue;
+            }
+            match progress.advance(&state, &self.files).await {
+                Ok(more) => has_more |= more,
+                Err(error) => {
+                    progress.fail(&state, &error);
+                    has_failed = true;
+                }
+            }
+        }
+        if has_failed && is_retry {
+            self.retry_at = now + RETRY;
+        }
+        has_more
+    }
+}
+
+impl Progress {
+    fn may_have_more(&self, now: Instant, db: &Db) -> bool {
+        let is_recent = self.complete.is_some_and(|(at, _)| now < at + FULL_LOOK);
+        !is_recent || self.is_changed(db)
+    }
+
+    /// Whether this process has written since nothing was left.
+    fn is_changed(&self, db: &Db) -> bool {
+        self.complete
+            .is_none_or(|(_, writes)| writes != db.writes())
+    }
+
+    /// Logs a failure unless the realm is failing already; [`Self::advance`] logs the recovery.
+    fn fail(&mut self, state: &AppState, error: &anyhow::Error) {
+        if !mem::replace(&mut self.is_failing, true) {
+            state.span().in_scope(|| {
+                tracing::error!(
+                    error = format!("{error:#}"),
+                    "the audit export failed, trying again until it works"
+                );
+            });
+        }
+    }
+
     /// Exports the next rows of each stream. Returns whether there may be more.
-    async fn step(&mut self) -> anyhow::Result<bool> {
+    async fn advance(&mut self, state: &AppState, files: &Arc<Files>) -> anyhow::Result<bool> {
+        let look = (Instant::now(), state.db.writes());
+        let is_changed = self.is_changed(&state.db);
         let mut has_more = false;
-        for (stream, written) in &mut self.written {
-            let (stream, last) = (*stream, *written);
-            let (stored, chunk) = self
-                .db
-                .read(move |conn| -> rusqlite::Result<_> {
-                    let stored = stream.exported(conn)?;
-                    Ok((stored, stream.lines_after(conn, stored.max(last))?))
-                })
-                .await
-                .context("reading new entries")?;
+        for (stream, written) in Stream::ALL.into_iter().zip(&mut self.written) {
+            let (tenant, last) = (state.tenant(), *written);
+            let read = move |conn: &Connection| -> rusqlite::Result<_> {
+                let stored = stream.exported(conn)?;
+                let chunk = stream.lines_after(conn, tenant.as_deref(), stored.max(last))?;
+                Ok((stored, chunk))
+            };
+            let found = if is_changed {
+                in_time(state.db.read(read)).await
+            } else {
+                // On the writer's connection: a look each minute would keep a reader of every idle
+                // tenant open.
+                in_time(state.db.write(move |transaction| read(transaction))).await
+            };
+            let (stored, chunk) = found.context("reading new entries")?;
             if let Some(Chunk { lines, last_id }) = chunk {
                 has_more |= lines.len() >= CHUNK;
-                let files = Arc::clone(&self.files);
-                spawn_blocking(move || files.append(&lines))
+                let file = Arc::clone(files);
+                spawn_blocking(move || file.append(&lines))
                     .await?
-                    .with_context(|| format!("writing {}", self.files.path.display()))?;
+                    .with_context(|| format!("writing {}", files.path.display()))?;
                 *written = last_id;
             }
             let last = *written;
             if last > stored {
-                self.db
-                    .write(move |transaction| stream.set_exported(transaction, last))
+                let store =
+                    move |transaction: &Transaction<'_>| stream.set_exported(transaction, last);
+                in_time(state.db.write(store))
                     .await
                     .context("storing how far the export is")?;
             }
         }
+        if mem::take(&mut self.is_failing) {
+            state
+                .span()
+                .in_scope(|| tracing::info!("the audit export works again"));
+        }
+        self.complete = (!has_more).then_some(look);
         Ok(has_more)
     }
 }
@@ -209,8 +302,8 @@ impl Files {
         path
     }
 
-    /// Moves the full file at `path` out of the way. After an error the next call goes on where this one
-    /// stopped, without removing more than one full rotation would.
+    /// Moves the full file at `path` out of the way. After an error the next call goes on where this
+    /// one stopped, without removing more than one full rotation would.
     fn rotate(&self, path: &Path) -> io::Result<()> {
         // Left over from a time when more were kept.
         let mut surplus = u64::from(self.keep) + 1;
@@ -255,44 +348,66 @@ fn open(path: &Path) -> io::Result<fs::File> {
     reason = "tests may block their own runtime"
 )]
 mod tests {
-    use std::{sync::mpsc, time::Instant as RealInstant};
+    use std::sync::mpsc;
 
     use serde_json::{Map, Value};
+    use tokio::time::timeout;
 
     use super::*;
     use crate::{
         audit::{Actor, Event, Kind, Severity},
-        server,
-        store::testing::{add_entries, add_requests, ids, write},
+        db::DATABASE_WITHIN,
+        files,
+        server::{
+            self,
+            testing::{Log, pass},
+        },
+        store::testing::{add_entries, add_requests, write},
     };
 
-    fn exporter(state: &AppState) -> Exporter {
-        Exporter::new(state).expect("the export is on")
+    fn exporter(tenants: &Arc<Tenants>) -> Exporter {
+        Exporter::new(Arc::clone(tenants)).expect("the export is on")
+    }
+
+    fn acme(tenants: &Tenants) -> Arc<AppState> {
+        Arc::clone(&tenants.get("acme").expect("a tenant").state)
     }
 
     /// Exports everything as a server that has just started.
-    async fn export(state: &AppState) -> anyhow::Result<()> {
-        let mut exporter = exporter(state);
-        while exporter.step().await? {}
-        Ok(())
+    async fn export(tenants: &Arc<Tenants>) {
+        let mut exporter = exporter(tenants);
+        while exporter.step().await {}
+    }
+
+    fn is_failing(exporter: &Exporter, realm: Realm) -> bool {
+        exporter.progress[&realm].is_failing
+    }
+
+    /// How many errors and how many recoveries the log has of a realm.
+    fn logged(log: &Log, realm: &str) -> (usize, usize) {
+        let (log, span) = (log.text(), format!("realm{{name={realm}}}"));
+        let lines = log.lines().filter(|line| line.contains(&span));
+        let count = |text| lines.clone().filter(|line| line.contains(text)).count();
+        (count("ERROR"), count("works again"))
     }
 
     fn path(state: &AppState) -> &Path {
         state
+            .shared
             .config
             .audit_file
             .as_deref()
             .expect("the export is on")
     }
 
-    /// The exported ids of a stream.
+    /// The exported ids of a stream of the tenant.
     fn exported(path: &Path, stream: &str) -> Vec<i64> {
         let lines = fs::read_to_string(path).expect("the export file");
         assert!(lines.ends_with('\n'));
         let lines = lines
             .lines()
             .map(|line| -> Value { serde_json::from_str(line).expect("JSON") });
-        let lines = lines.filter(|line| line["stream"] == stream);
+        let lines = lines.filter(|line| line["stream"] == stream && line["tenant"] == "acme");
         lines
             .map(|line| line["id"].as_i64().expect("an id"))
             .collect()
@@ -329,15 +444,16 @@ mod tests {
     #[tokio::test]
     async fn a_restart_goes_on_where_the_export_was() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = server::testing::state(&dir);
+        let tenants = server::testing::tenants(&dir);
+        let state = acme(&tenants);
         // More than one chunk.
         add_entries(&state.db, 0..2000).await;
         add_requests(&state.db, 0..3).await;
-        export(&state).await.expect("exports");
-        export(&state).await.expect("nothing is left");
+        export(&tenants).await;
+        export(&tenants).await; // nothing is left
         add_entries(&state.db, 0..1).await;
         add_requests(&state.db, 0..1).await;
-        export(&state).await.expect("exports");
+        export(&tenants).await;
         assert_eq!(exported(path(&state), "audit"), Vec::from_iter(1..=2001));
         assert_eq!(exported(path(&state), "usage"), [1, 2, 3, 4]);
         #[cfg(unix)]
@@ -355,15 +471,16 @@ mod tests {
             .await
             .expect("stored");
         add_requests(&state.db, 0..1).await;
-        export(&state).await.expect("exports");
+        export(&tenants).await;
         assert_eq!(exported(path(&state), "usage"), [1, 2, 3, 4, 3, 4, 5]);
     }
 
     #[tokio::test]
     async fn the_export_survives_what_other_programs_do_to_the_file() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = server::testing::state(&dir);
-        let mut exporter = exporter(&state);
+        let tenants = server::testing::tenants(&dir);
+        let state = acme(&tenants);
+        let mut exporter = exporter(&tenants);
         let moved = dir.path().join("moved");
         for (id, disturb) in (1..).zip([
             |_: &Path, _: &Path| Ok(()),
@@ -373,7 +490,7 @@ mod tests {
         ]) {
             disturb(path(&state), &moved).expect("the file is not locked");
             add_entries(&state.db, [id]).await;
-            assert!(!exporter.step().await.expect("exports"), "a small chunk");
+            assert!(!exporter.step().await, "a small chunk");
             assert_eq!(exported(path(&state), "audit"), [id]);
         }
         assert_eq!(exported(&moved, "audit"), [2]);
@@ -382,7 +499,8 @@ mod tests {
     #[tokio::test]
     async fn a_cursor_that_cannot_be_stored_does_not_repeat_lines_without_end() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = server::testing::state(&dir);
+        let tenants = server::testing::tenants(&dir);
+        let state = acme(&tenants);
         add_entries(&state.db, 0..3).await;
         write(&state.db, |t| {
             Ok(t.execute_batch(
@@ -392,14 +510,16 @@ mod tests {
         })
         .await
         .expect("valid SQL");
-        let mut exporter = exporter(&state);
+        let mut exporter = exporter(&tenants);
         for _ in 0..3 {
-            exporter.step().await.expect_err("the cursor is not stored");
+            assert!(!exporter.step().await);
+            assert!(is_failing(&exporter, state.realm), "no stored cursor");
+            pass(RETRY).await;
         }
         write(&state.db, |t| Ok(t.execute_batch("DROP TRIGGER full")?))
             .await
             .expect("valid SQL");
-        exporter.step().await.expect("stores the cursor");
+        exporter.step().await;
         assert_eq!(exported(path(&state), "audit"), [1, 2, 3]);
         assert_eq!(
             state.db.read(|conn| Stream::Audit.exported(conn)).await,
@@ -407,17 +527,25 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn each_failure_and_each_recovery_is_logged_once() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = server::testing::state(&dir);
-        let log = dir.path().join("server.log");
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(fs::File::create(&log).expect("a new file"))
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let tenants = server::testing::tenants(&dir);
+        let state = acme(&tenants);
+        let service = &tenants.service.state.db;
+        let (log, _logging) = Log::capture();
+        let count = |realm| logged(&log, realm);
+
+        // The service fails first, for a reason of its own, and goes on failing.
+        let damaged = "ALTER TABLE export_cursor RENAME TO gone";
+        write(service, |t| Ok(t.execute_batch(damaged)?))
+            .await
+            .expect("valid SQL");
+        let mut exporter = exporter(&tenants);
+        assert!(!exporter.step().await);
+        assert_eq!((count("service"), count("acme")), ((1, 0), (0, 0)));
         fs::create_dir(path(&state)).expect("a folder in the way of the file");
-        add_entries(&state.db, 0..4999).await;
+        add_entries(&state.db, 0..5000).await;
         // After the recovery the first chunk is exported and the second fails.
         write(&state.db, |t| {
             Ok(t.execute_batch(
@@ -428,42 +556,30 @@ mod tests {
         })
         .await
         .expect("valid SQL");
-        let count = |text| {
-            let log = fs::read_to_string(&log).expect("readable");
-            log.matches(text).count()
-        };
-
-        let stop = CancellationToken::new();
-        let task = tokio::spawn(run(Arc::clone(&state), stop.clone()));
-        sleep(RETRY * 5).await;
-        add_entries(&state.db, 0..1).await;
-        assert_eq!(ids(&state.db, "audit_event").await.len(), 5000);
-        assert_eq!(count("ERROR"), 1);
-        fs::remove_dir(path(&state)).expect("an empty folder");
-        // The clock of tokio is paused, the disk is not.
-        let deadline = RealInstant::now() + Duration::from_secs(10);
-        while count("ERROR") < 2 {
-            assert!(RealInstant::now() < deadline, "no second failure");
-            sleep(INTERVAL).await;
+        for _ in 0..3 {
+            assert!(!exporter.step().await, "nothing to go on with");
+            assert_eq!((count("service"), count("acme")), ((1, 0), (1, 0)));
+            pass(RETRY).await;
         }
-        assert_eq!(count("works again"), 1);
+        fs::remove_dir(path(&state)).expect("an empty folder");
+        assert!(exporter.step().await, "there are more chunks");
+        assert_eq!(count("acme"), (1, 1));
+        assert!(!exporter.step().await);
+        assert_eq!(count("acme"), (2, 1));
         write(&state.db, |t| Ok(t.execute_batch("DROP TRIGGER full")?))
             .await
             .expect("valid SQL");
-        while state.db.read(|conn| Stream::Audit.exported(conn)).await != Ok(5000) {
-            assert!(RealInstant::now() < deadline, "the export does not recover");
-            sleep(INTERVAL).await;
-        }
-        stop.cancel();
-        task.await.expect("ends");
+        pass(RETRY).await;
+        while exporter.step().await {}
         assert_eq!(exported(path(&state), "audit"), Vec::from_iter(1..=5000));
-        assert_eq!((count("ERROR"), count("works again")), (2, 2));
+        assert_eq!((count("service"), count("acme")), ((1, 0), (2, 2)));
     }
 
     #[tokio::test]
     async fn the_shutdown_exports_what_is_still_queued() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = server::testing::state(&dir);
+        let tenants = server::testing::tenants(&dir);
+        let state = acme(&tenants);
         let (_hold, held) = mpsc::channel::<()>();
         state.db.write_detached("test", move |_| {
             // Nothing is ever sent: the writer is busy for the whole time.
@@ -477,8 +593,84 @@ mod tests {
             target: None,
             detail: Map::new(),
         });
-        finish(&state).await;
+        finish(&tenants).await;
         assert_eq!(exported(path(&state), "audit"), [1]);
+    }
+
+    #[tokio::test]
+    async fn a_realm_that_fails_or_has_nothing_new_holds_up_no_other_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = server::testing::tenants(&dir);
+        let (acme, service) = (acme(&tenants), &tenants.service.state);
+        let mut exporter = exporter(&tenants);
+        let damaged = "ALTER TABLE export_cursor RENAME TO gone";
+        write(&service.db, |t| Ok(t.execute_batch(damaged)?))
+            .await
+            .expect("valid SQL");
+        add_entries(&acme.db, 0..1).await;
+        exporter.step().await;
+        assert!(is_failing(&exporter, Realm::Service));
+        assert_eq!(exported(path(&acme), "audit"), [1]);
+        add_entries(&acme.db, 0..1).await;
+        exporter.step().await;
+        assert_eq!(exported(path(&acme), "audit"), [1, 2]);
+        let repaired = "ALTER TABLE gone RENAME TO export_cursor";
+        write(&service.db, |t| Ok(t.execute_batch(repaired)?))
+            .await
+            .expect("valid SQL");
+        exporter.step().await;
+        let is_waiting = is_failing(&exporter, Realm::Service);
+        assert!(is_waiting, "it is not the service's turn yet");
+        pass(RETRY).await;
+        exporter.step().await;
+        assert!(!is_failing(&exporter, Realm::Service));
+
+        // As the command line does it. This process has written nothing meanwhile.
+        exporter.step().await;
+        let other = files::database(&acme.shared.config, acme.realm).expect("opens beside it");
+        add_entries(&other, 0..1).await;
+        exporter.step().await;
+        assert_eq!(exported(path(&acme), "audit"), [1, 2], "it was not read");
+        pass(FULL_LOOK).await;
+        exporter.step().await;
+        assert_eq!(exported(path(&acme), "audit"), [1, 2, 3]);
+        let lines = fs::read_to_string(path(&acme)).expect("the export file");
+        let created = lines
+            .lines()
+            .filter(|line| line.contains(r#""tenant":null"#));
+        assert_eq!(created.count(), 1, "the service's one entry: {lines}");
+    }
+
+    #[tokio::test]
+    async fn a_realm_whose_database_is_busy_holds_up_no_other_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenants = server::testing::tenants(&dir);
+        let (acme, service) = (acme(&tenants), &tenants.service.state);
+        add_entries(&acme.db, 0..1).await;
+        let mut exporter = exporter(&tenants);
+        let held = service.db.hold_reads();
+        // The service has the first turn.
+        let step = timeout(FINISH_WITHIN * 2, exporter.step());
+        let (step, ()) = tokio::join!(step, pass(DATABASE_WITHIN));
+        step.expect("it does not wait for the service");
+        assert!(is_failing(&exporter, Realm::Service), "it is busy");
+        assert_eq!(exported(path(&acme), "audit"), [1]);
+        drop(held);
+        pass(RETRY).await;
+        exporter.step().await;
+        assert!(!is_failing(&exporter, Realm::Service));
+
+        // At the shutdown the service is busy and its cursor broken. More than one chunk is left.
+        add_entries(&acme.db, 0..5000).await;
+        let damaged = "ALTER TABLE export_cursor RENAME TO gone";
+        write(&service.db, |t| Ok(t.execute_batch(damaged)?))
+            .await
+            .expect("valid SQL");
+        let _hold = service.db.hold_writes(); // until the end of the test
+        let finish = timeout(DATABASE_WITHIN + FINISH_WITHIN, finish(&tenants));
+        let (finished, ()) = tokio::join!(finish, pass(DATABASE_WITHIN));
+        finished.expect("it does not wait for the service");
+        assert_eq!(exported(path(&acme), "audit"), Vec::from_iter(1..=5001));
     }
 
     #[test]

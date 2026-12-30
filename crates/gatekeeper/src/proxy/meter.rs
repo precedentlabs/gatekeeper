@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    io,
+    io, mem,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -12,6 +12,7 @@ use std::{
 use axum::response::Response;
 use bytes::Bytes;
 use gk_policy::{Permit, Qos};
+use gk_proto::sse::{Edit, Framer};
 use http::{
     HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
@@ -21,7 +22,12 @@ use jiff::Timestamp;
 use tokio::time::Instant;
 
 use super::{
-    Operation, balance::Lease, headers, records::Place, responses, sse::Framer, upstream,
+    Operation,
+    balance::Lease,
+    headers,
+    records::Place,
+    responses::{self, EndpointKey},
+    upstream, upstream_error,
     usage::UsageReader,
 };
 use crate::{
@@ -30,7 +36,7 @@ use crate::{
     prices::Usage,
     ssh::Identity,
     state::AppState,
-    store::usage::Completion,
+    store::{monthly_use::Charged, usage::Completion},
 };
 
 /// How much of a JSON answer is kept to read its usage.
@@ -55,8 +61,8 @@ pub(super) struct Admitted {
     pub(super) user_agent: Option<HeaderValue>,
 }
 
-/// Holds what the request occupies. Dropping it, wherever the request is by then, frees that and
-/// queues the usage record.
+/// Holds what the request occupies. Dropping it, wherever the request is by then, frees that,
+/// adds the use of a global model to the ledger and queues the usage record.
 pub(super) struct Meter {
     state: Arc<AppState>,
     /// Until the record takes it.
@@ -155,21 +161,28 @@ impl Meter {
     }
 
     /// The answer for the client. With `hides_usage`, a stream loses the usage event that only
-    /// `GateKeeper` asked for.
+    /// `GateKeeper` asked for. The errors in a stream or a response of a global model lose their text.
     pub(super) fn relay(mut self, answer: reqwest::Response, hides_usage: bool) -> Response {
         let (head, upstream) = http::Response::<reqwest::Body>::from(answer).into_parts();
-        let mut headers = headers::to_client(&head.headers);
+        let is_global = self.request.model.global.is_some();
+        let mut headers = headers::to_client(&head.headers, is_global);
         let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
         let is_stream = kind
             .and_then(|kind| kind.get(..EVENT_STREAM.len()))
             .is_some_and(|kind| kind.eq_ignore_ascii_case(EVENT_STREAM));
         let format = if !head.status.is_success() || !self.request.operation.is_limited {
             Format::Unread
+        } else if !is_stream && is_global && self.request.operation.api == Api::Responses {
+            headers.remove(CONTENT_LENGTH);
+            Format::Held(Vec::new())
         } else if !is_stream {
             Format::Json(JsonAnswer::default())
-        } else if hides_usage {
+        } else if hides_usage || is_global {
             headers.remove(CONTENT_LENGTH);
-            Format::Filtered(Framer::default())
+            Format::Edited {
+                framer: Framer::default(),
+                hides_usage,
+            }
         } else {
             Format::Events(Framer::default())
         };
@@ -190,7 +203,7 @@ impl Meter {
     fn read(&mut self, data: &[u8]) -> bool {
         if self.is_unnamed
             && let Some(id) = responses::id(data)
-            && let Some(endpoint) = self.endpoint_id()
+            && let Some(endpoint) = self.endpoint()
         {
             // Before the client sees the id, so that it can go on at once.
             let user = self.request.identity.user_id;
@@ -200,9 +213,25 @@ impl Meter {
         self.usage.read(data)
     }
 
-    fn endpoint_id(&self) -> Option<i64> {
-        let route = self.request.model.routes.get(self.route?)?;
-        Some(route.endpoint.id)
+    /// Reads an event or a whole answer that may not be passed on as it is.
+    fn edit(&mut self, data: &[u8], hides_usage: bool) -> Edit {
+        if self.read(data) && hides_usage {
+            return Edit::Hide;
+        }
+        if self.request.model.global.is_some()
+            && let Some((names, data)) = upstream_error::retell(data)
+        {
+            names.log(self.endpoint().map(|key| key.id), self.status);
+            return Edit::Replace(data);
+        }
+        Edit::Keep
+    }
+
+    /// The one that was asked last.
+    pub(super) fn endpoint(&self) -> Option<EndpointKey> {
+        let model = &self.request.model;
+        let route = model.routes.get(self.route?)?;
+        Some(EndpointKey::new(model, route))
     }
 
     fn completion(&mut self) -> Completion {
@@ -230,6 +259,22 @@ impl Meter {
             }
             _ => (CLIENT_CLOSED, Some("client_closed")),
         };
+        let cost_nusd = request.model.prices.cost_nusd(&usage);
+        // Now, while the request still holds its slot: whoever takes it sees what this one used.
+        let permit = request.permit.as_ref();
+        let charged = permit.map_or_else(Charged::default, |permit| {
+            let spent = usage.spent(cost_nusd);
+            let warn_percent = self.state.live.load().warn_percent;
+            let crossed = permit.charge(spent, warn_percent);
+            if !crossed.is_empty() {
+                self.state.limits_changed.send_replace(());
+            }
+            Charged {
+                spent,
+                of: permit.charges(),
+                crossed,
+            }
+        });
         Completion {
             ts: request.now,
             identity: request.identity.clone(),
@@ -242,11 +287,12 @@ impl Meter {
             duration: request.arrived.elapsed(),
             ttfb: self.ttfb,
             usage,
-            cost_nusd: route.map_or(0, |route| route.prices.cost_nusd(&usage)),
+            cost_nusd,
             estimated,
             user_agent: request.user_agent.clone(),
             bytes_in: request.request_bytes,
             bytes_out: self.bytes_out,
+            charged,
         }
     }
 }
@@ -254,6 +300,7 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         let completion = self.completion();
+        self.state.shared.ledger.add(&completion);
         if let Some(place) = self.place.take() {
             place.send(completion);
         }
@@ -272,9 +319,14 @@ struct MeteredBody {
 
 enum Format {
     Json(JsonAnswer),
+    /// An answer that is changed if it tells of an error. One over [`MAX_KEPT`] passes as it is.
+    Held(Vec<u8>),
     Events(Framer),
-    /// Events of which one may be hidden.
-    Filtered(Framer),
+    /// Events of which some may be hidden or changed.
+    Edited {
+        framer: Framer,
+        hides_usage: bool,
+    },
     Unread,
 }
 
@@ -283,12 +335,26 @@ impl MeteredBody {
         let meter = &mut self.meter;
         match &mut self.format {
             Format::Json(answer) => answer.read(&chunk),
+            Format::Held(held) if held.len() + chunk.len() <= MAX_KEPT => {
+                held.extend_from_slice(&chunk);
+                return;
+            }
+            Format::Held(held) => {
+                let mut answer = JsonAnswer::default();
+                answer.read(held);
+                answer.read(&chunk);
+                self.ready.push_back(mem::take(held).into());
+                self.format = Format::Json(answer);
+            }
             Format::Events(framer) => framer.read(&chunk, |data| _ = meter.read(data)),
-            Format::Filtered(framer) => {
+            Format::Edited {
+                framer,
+                hides_usage,
+            } => {
                 let ready = &mut self.ready;
                 framer.filter(
                     &chunk,
-                    |data| meter.read(data),
+                    |data| meter.edit(data, *hides_usage),
                     |piece| ready.push_back(piece),
                 );
                 return;
@@ -304,9 +370,10 @@ impl MeteredBody {
         let frame = match next.transpose() {
             Ok(frame) => frame,
             Err(error) => {
-                let endpoint = self.meter.endpoint_id();
+                let endpoint = self.meter.endpoint();
+                let (endpoint, global) = endpoint.map(|key| (key.id, key.global)).unzip();
                 let cause = upstream::cause(error);
-                tracing::warn!(endpoint, cause, "an answer broke off");
+                tracing::warn!(endpoint, global, cause, "an answer broke off");
                 self.meter.is_ended = true;
                 self.meter.error_code = Some("upstream_disconnected");
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -328,9 +395,25 @@ impl MeteredBody {
         meter.is_ended = true;
         match &mut self.format {
             Format::Json(answer) => _ = meter.read(&answer.kept),
-            Format::Events(framer) => _ = framer.finish(|data| meter.read(data)),
-            Format::Filtered(framer) => {
-                self.ready.extend(framer.finish(|data| meter.read(data)));
+            Format::Held(held) => {
+                let answer = match meter.edit(held, false) {
+                    Edit::Replace(data) => data,
+                    Edit::Keep | Edit::Hide => mem::take(held),
+                };
+                self.ready.push_back(answer.into());
+            }
+            Format::Events(framer) => {
+                framer.finish(|data| {
+                    meter.read(data);
+                    Edit::Keep
+                });
+            }
+            Format::Edited {
+                framer,
+                hides_usage,
+            } => {
+                let rest = framer.finish(|data| meter.edit(data, *hides_usage));
+                self.ready.extend(rest);
             }
             Format::Unread => {}
         }
@@ -396,7 +479,7 @@ impl JsonAnswer {
 
     fn step(&mut self, byte: u8) {
         if self.in_string {
-            let is_escaped = std::mem::take(&mut self.is_escaped);
+            let is_escaped = mem::take(&mut self.is_escaped);
             self.is_escaped = byte == b'\\' && !is_escaped;
             self.in_string = byte != b'"' || is_escaped;
         } else {

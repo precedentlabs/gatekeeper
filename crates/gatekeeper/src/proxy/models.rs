@@ -74,5 +74,5 @@ pub(super) async fn get(
     let Path(name) = name.map_err(|_| ApiError::ModelNotFound)?; // it is not UTF-8
     let live = state.live.load();
     let (model, _) = find_model(&state, &live, &identity, &name)?;
-    Ok(Json(Listed::new(model)).into_response())
+    Ok(Json(Listed::new(&model)).into_response())
 }

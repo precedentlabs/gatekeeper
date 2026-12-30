@@ -1,15 +1,21 @@
 // @vitest-environment jsdom
-import type { ApiErrorBody, Block, Policy, PolicyCreate } from "@gatekeeper/shared/api";
+import type {
+  ApiErrorBody,
+  AssignedProvider,
+  Block,
+  Policy,
+  PolicyCreate,
+} from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { createMemoryRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
 import { queryClient } from "../../api/query";
+import { inScope } from "../../test-queries";
 import { Policies } from "./Policies";
 
 const [engineering, night] = golden.policies as [Policy, Policy];
@@ -27,6 +33,7 @@ let refuse: (() => ApiErrorBody["error"]) | undefined;
 let hold: Promise<void> | undefined;
 /** The list that cannot be read. */
 let failing: string | undefined;
+let assigned: AssignedProvider[];
 
 const invalid = (message: string, block_id: string): ApiErrorBody["error"] => ({
   message,
@@ -44,6 +51,7 @@ beforeEach(() => {
   refuse = undefined;
   hold = undefined;
   failing = undefined;
+  assigned = [];
   // As on plain HTTP under a name that is not a loopback one: without `randomUUID`.
   const { crypto } = globalThis;
   vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
@@ -81,15 +89,13 @@ beforeEach(() => {
       return Response.json(answer);
     }
     if (path === failing) return new Response("down", { status: 503 });
-    const lists: Record<string, unknown> = { ...golden, policies: stored };
+    const lists: Record<string, unknown> = {
+      ...golden,
+      policies: stored,
+      "assigned-providers": assigned,
+    };
     return Response.json(lists[path]);
   });
-});
-
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
 });
 
 function open(path = `/admin/policies/${engineering.id}`) {
@@ -100,11 +106,7 @@ function open(path = `/admin/policies/${engineering.id}`) {
     ],
     { initialEntries: [path] },
   );
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
+  render(<RouterProvider router={router} />, { wrapper: inScope() });
   return { router, user: userEvent.setup({ pointerEventsCheck: 0 }) };
 }
 
@@ -187,7 +189,7 @@ test("the timezone and the settings of groups and providers are saved", async ()
   await openBlock(user, GROUP);
   const group = panel("engineering");
   await choose(user, group.getByRole("combobox", { name: "Count limits" }), "Shared by the group");
-  await choose(user, group.getByRole("combobox", { name: "QoS class" }), "Low");
+  await choose(user, group.getByRole("combobox", { name: "Priority class" }), "Low");
   await openBlock(user, ANTHROPIC);
   await user.click(panel("anthropic").getByRole("switch", { name: /^All models/ }));
   await choose(user, screen.getByRole("combobox", { name: /^Timezone/ }), "Asia/Tokyo");
@@ -203,6 +205,65 @@ test("the timezone and the settings of groups and providers are saved", async ()
       ...others,
     ],
   });
+});
+
+test("the monthly limits are entered, shown in the block, cleared and saved", async () => {
+  const { user } = open();
+  await openBlock(user, GROUP);
+  const settings = panel("engineering");
+  const limits = [
+    ["Budget per month (USD)", "textbox", "500"],
+    ["Input tokens per month", "spinbutton", "10000000"],
+    ["Output tokens per month", "spinbutton", "2000000"],
+  ] as const;
+  for (const [name, role, text] of limits) {
+    await choose(user, settings.getByRole("combobox", { name }), "Value");
+    const value = settings.getByRole(role, { name: `${name}, value` });
+    await user.clear(value);
+    await user.type(value, text);
+  }
+  expect(block(GROUP).textContent).toContain("Per month$500, 10M in, 2M out");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  expect(puts[0]!.blocks[0]!.settings).toMatchObject({
+    budget: 500_000_000,
+    tokens_in: 10_000_000,
+    tokens_out: 2_000_000,
+  });
+  await waitFor(() => expect(screen.queryByText("unsaved changes")).toBeNull());
+
+  for (const [name] of limits) {
+    await choose(user, settings.getByRole("combobox", { name }), "Inherit");
+  }
+  expect(block(GROUP).textContent).toContain("Per monthinherits");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(2));
+  expect(puts[1]!.blocks).toEqual(engineering.blocks);
+});
+
+test("a budget that limits nothing names the model and opens the token limits", async () => {
+  const { user } = open();
+  // The group may use every model of `local`, whose only one has no price.
+  await openBlock(user, GROUP);
+  const budget = panel("engineering").getByRole("combobox", { name: "Budget per month (USD)" });
+  const hint = "The budget does not limit qwen3-coder. Set token limits.";
+  expect(within(block(GROUP)).queryByLabelText(hint)).toBeNull();
+  await choose(user, budget, "Value");
+  expect(within(block(GROUP)).getByLabelText(hint).title).toBe(hint);
+
+  // Also from the settings of another block, and with none open.
+  for (const close of [false, true]) {
+    await openBlock(user, ANTHROPIC);
+    if (close) await user.click(button("Close settings"));
+    // By label: jsdom measures no block, so React Flow keeps them hidden, without roles.
+    await user.click(within(block(GROUP)).getByLabelText(hint));
+    const input = panel("engineering").getByRole("combobox", { name: "Input tokens per month" });
+    expect(document.activeElement, `closed: ${close}`).toBe(input);
+  }
+
+  const input = panel("engineering").getByRole("combobox", { name: "Input tokens per month" });
+  await choose(user, input, "Value");
+  expect(block(GROUP).textContent).not.toContain("does not limit");
 });
 
 test.each(["2.5", "5000000000"])("the refused limit %s leaves the one before it", async (text) => {
@@ -225,7 +286,7 @@ test("Delete removes the selected block, but not from its settings, a list or a 
   const { user } = open();
   await rename(user, "Mine");
   await openBlock(user, ANTHROPIC);
-  panel("anthropic").getByRole("combobox", { name: "QoS class" }).focus();
+  panel("anthropic").getByRole("combobox", { name: "Priority class" }).focus();
   await user.keyboard("{Delete}");
   expect(block(ANTHROPIC)).toBeTruthy();
 
@@ -395,6 +456,21 @@ test("a new policy comes last and opens; a refused one keeps the form", async ()
   });
 });
 
+test("a policy that is created after its page was left does not lead back to it", async () => {
+  const { router, user } = open("/admin/policies");
+  await user.click(await screen.findByRole("button", { name: "New policy" }));
+  await user.type(screen.getByLabelText("Name"), "Late");
+  const { promise, resolve } = Promise.withResolvers<void>();
+  hold = promise;
+  await user.click(button("Create policy"));
+  await act(() => router.navigate("/"));
+  resolve();
+  await waitFor(() => expect(stored.map(({ name }) => name)).toContain("Late"));
+  await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+  await act(async () => {});
+  expect(router.state.location.pathname).toBe("/");
+});
+
 test("a policy is deleted only after a confirmation", async () => {
   const { user } = open("/admin/policies");
   await user.click(await screen.findByRole("button", { name: "Delete Night batch" }));
@@ -421,4 +497,72 @@ test("moving a policy numbers all of them, enabling changes one", async () => {
   await user.click(screen.getByRole("switch", { name: "Night batch enabled" }));
   await waitFor(() => expect(puts).toHaveLength(2));
   expect(puts[1]).toMatchObject({ id: night.id, enabled: false, sort: 2, edges: night.edges });
+});
+
+test("what the service assigns is offered and marked; only the withdrawn grants nothing", async () => {
+  assigned = golden.assigned_providers;
+  const [group, provider, claude] = engineering.blocks as [Block, Block, Block];
+  const global = (name: string) => assigned.find((p) => p.name === name)!.id;
+  const offer = (id: string, provider_id: number, all_models = true): Block => ({
+    ...provider,
+    id,
+    kind: "provider",
+    provider_id,
+    settings: { ...provider.settings, all_models },
+  });
+  const local = golden.providers.find(({ name }) => name === "local")!.id;
+  const opus: Block = { ...claude, id: "opus", kind: "model", model_id: 8 };
+  const blocks = [
+    group,
+    offer("kept", global("anthropic")),
+    opus,
+    offer("gone", global("mistral")),
+    offer("own", local),
+    offer("free", global("openai")),
+  ];
+  const edges = [
+    { from: group.id, to: "kept" },
+    { from: "kept", to: "opus" },
+    { from: group.id, to: "gone" },
+  ];
+  stored = [{ ...engineering, blocks, edges }];
+  const { user } = open();
+
+  await openBlock(user, "gone");
+  const warning = panel("mistral").getByText("Grants nothing.").parentElement!;
+  expect(warning.textContent).toBe("Grants nothing. No longer assigned to your organization.");
+  expect(block("kept").textContent).not.toContain("grants nothing");
+
+  const offered = screen.getAllByRole("option").map((option) => option.textContent!);
+  expect(offered).toEqual(
+    expect.arrayContaining([
+      "openaifrom your service",
+      "gpt-5-minifrom your service",
+      "claude-opus-4-5from your service",
+      "local",
+    ]),
+  );
+  // The global one of this name is hidden by the organization's own.
+  expect(offered.filter((name) => name.startsWith("qwen3-coder"))).toEqual(["qwen3-coder"]);
+  expect(offered.filter((name) => name.startsWith("mistral"))).toEqual([]);
+
+  for (const [id, marked] of [["kept", true], ["opus", true], ["own", false]] as const) {
+    expect(block(id).textContent!.includes("from your service"), id).toBe(marked);
+  }
+
+  await openBlock(user, group.id);
+  const settings = panel("engineering");
+  expect(settings.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    "anthropicfrom your service",
+    "mistralfrom your service",
+  ]);
+  const removers = settings.getAllByRole("button", { name: /^Remove link to/ });
+  expect(removers.map((button) => button.getAttribute("aria-label"))).toEqual([
+    "Remove link to anthropic from your service",
+    "Remove link to mistral from your service",
+  ]);
+  settings.getByRole("button", { name: "Add link" }).focus();
+  await user.keyboard("{Enter}");
+  const items = await screen.findAllByRole("menuitem");
+  expect(items.map((item) => item.textContent)).toEqual(["local", "openaifrom your service"]);
 });

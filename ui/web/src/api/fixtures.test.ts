@@ -1,5 +1,5 @@
-import type { Group, Model, PriceListing, ProviderToken, User } from "@gatekeeper/shared/api";
-import { expect, test } from "vitest";
+import type { Group, Me, Model, ProviderToken, SeatInvite, User } from "@gatekeeper/shared/api";
+import { expect, test, vi } from "vitest";
 
 import { respond } from "./fixtures";
 
@@ -11,24 +11,16 @@ const send = async <T>(method: string, path: string, body?: unknown): Promise<T>
 test("prices and `unpriced` follow the models", async () => {
   const input = { public_name: "m", display_name: "", description: "", published: false };
   const endpoints = [{ endpoint_id: 1, upstream_name: "gpt-5" }];
-  const priceOf = async (model: Model) =>
-    (await send<PriceListing[]>("GET", "admin/prices")).find((row) => row.model_id === model.id);
 
   const edited = await send<Model>("PUT", "admin/models/1", { ...input, endpoints });
-  expect(edited.endpoints[0]?.unpriced).toBe(false);
-  expect(await priceOf(edited)).toMatchObject({ public_name: "m", price_in: 1_250_000 });
+  expect(edited).toMatchObject({ public_name: "m", price_in: 1_250_000, unpriced: false });
 
   const created = await send<Model>("POST", "admin/models", { ...input, provider_id: 1, endpoints });
-  expect(created.endpoints[0]?.unpriced).toBe(true);
-  expect(await priceOf(created)).toMatchObject({ price_in: null, unpriced: true });
+  expect(created).toMatchObject({ price_in: null, unpriced: true });
 
   const prices = { price_in: 1, price_cache_read: null, price_cache_write: null, price_out: 0 };
-  await send("PUT", "admin/prices", [{ model_id: created.id, endpoint_id: 1, ...prices }]);
-  const models = await send<Model[]>("GET", "admin/models");
-  expect(models.find((m) => m.id === created.id)?.endpoints[0]?.unpriced).toBe(false);
-
-  await send("DELETE", `admin/models/${created.id}`);
-  expect(await priceOf(created)).toBeUndefined();
+  const saved = await send<Model[]>("PUT", "admin/prices", [{ model_id: created.id, ...prices }]);
+  expect(saved.find((m) => m.id === created.id)).toMatchObject({ ...prices, unpriced: false });
 });
 
 test("membership is the same seen from users and from groups", async () => {
@@ -60,4 +52,28 @@ test("a token is kept until it is removed", async () => {
 
   await send("DELETE", "admin/users/1/tokens/1");
   expect(await tokens()).toEqual([missing]);
+});
+
+test("the service's users are in no group", async () => {
+  const users = await send<User[]>("GET", "service/users");
+  expect(users).not.toEqual([]);
+  expect(users.flatMap((user) => user.group_ids)).toEqual([]);
+});
+
+test("a closed seat code is closed in the list", async () => {
+  const codes = () => send<SeatInvite[]>("GET", "admin/seat-invites");
+  const open = (await codes()).find((code) => code.closed_at === null)!;
+
+  await send("POST", `admin/seat-invites/${open.id}/close`);
+  expect((await codes()).find((code) => code.id === open.id)?.closed_at).toEqual(expect.any(Number));
+});
+
+test.each([
+  ["/gatekeeper/", "", "admin"],
+  ["/gatekeeper/", "?role=service", "service"],
+  ["/gatekeeper/service/settings", "", "service"],
+])("`me` of %s%s has the role %s", async (pathname, search, role) => {
+  vi.stubGlobal("location", { pathname, search });
+  expect((await send<Me>("GET", "me")).role).toBe(role);
+  vi.unstubAllGlobals();
 });

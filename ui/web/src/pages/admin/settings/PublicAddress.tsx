@@ -1,4 +1,4 @@
-import type { Settings } from "@gatekeeper/shared/api";
+import type { ServiceSettings } from "@gatekeeper/shared/api";
 import { Badge } from "@gatekeeper/shared/components/badge";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Card, CardHeader } from "@gatekeeper/shared/components/card";
@@ -9,9 +9,10 @@ import { useState } from "react";
 
 import type { ApiError } from "../../../api/client";
 import { Loaded } from "../../../api/Loaded";
-import { useSaveSettings, useSettings } from "../../../api/settings";
+import { useSaveSettings, useServiceSettings } from "../../../api/settings";
+import { SaveRow } from "./SaveRow";
 
-function AddressForm({ stored }: { stored: Settings }) {
+function AddressForm({ stored }: { stored: ServiceSettings }) {
   const effective = stored.public_address ?? stored.config_public_address;
   const fromConfig = stored.public_address === null;
   const [input, setInput] = useState(effective);
@@ -78,21 +79,17 @@ function AddressForm({ stored }: { stored: Settings }) {
         Invites created from now on carry this address. Existing invites and connections already set
         up keep the old address; users change it in their client.
       </p>
-      <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" variant="primary" disabled={address === effective || save.isPending}>
-          Save
-        </Button>
+      <SaveRow disabled={address === effective || save.isPending}>
         <Button disabled={fromConfig || save.isPending} onClick={() => void apply(null)}>
           Use the config file's value
         </Button>
-        <span className="text-label text-muted">Changes are written to the audit log.</span>
-      </div>
+      </SaveRow>
     </form>
   );
 }
 
 export function PublicAddress() {
-  const settings = useSettings();
+  const settings = useServiceSettings();
   return (
     <Card>
       <CardHeader title="Public address" />

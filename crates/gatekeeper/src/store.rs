@@ -3,18 +3,24 @@
 //! A function that changes something takes the acting [`Actor`] and appends its audit entry itself.
 //! After an error the caller must roll the transaction back, as `Db::write` does.
 
+pub mod assignments;
 pub mod audit;
 mod column;
 pub mod groups;
 pub mod invites;
 pub mod keys;
+pub mod ledger;
+pub mod mirror;
 pub mod models;
+pub mod monthly_use;
 mod name;
 pub mod policies;
 pub mod prices;
 pub mod providers;
+pub mod seats;
 mod secret;
 pub mod settings;
+pub mod tenants;
 pub mod usage;
 pub mod usage_report;
 pub mod user_tokens;
@@ -116,6 +122,20 @@ const fn name_is_free(changed: usize) -> Result<(), ApiError> {
     }
 }
 
+/// The id of the row just inserted, unless there are more than `max` now. `what` names the quota.
+fn new_id(
+    transaction: &Transaction<'_>,
+    count: fn(&Connection) -> rusqlite::Result<u32>,
+    max: Option<u32>,
+    what: &'static str,
+) -> Result<i64, ApiError> {
+    let id = transaction.last_insert_rowid();
+    match max {
+        Some(max) if count(transaction)? > max => Err(ApiError::QuotaReached(what)),
+        _ => Ok(id),
+    }
+}
+
 /// `NotFound` unless `query`, a `SELECT EXISTS` over one id, says the row is there.
 fn must_exist(conn: &Connection, query: &'static str, id: i64) -> Result<(), ApiError> {
     let exists: bool = conn
@@ -128,7 +148,8 @@ fn must_exist(conn: &Connection, query: &'static str, id: i64) -> Result<(), Api
     }
 }
 
-/// Runs `change` and refuses it when it takes the last admin key that can log in.
+/// Runs `change` and refuses it when it takes the last admin key that can log in and whose user has
+/// no end date.
 fn keep_an_admin(
     transaction: &Transaction<'_>,
     change: &str,
@@ -138,7 +159,7 @@ fn keep_an_admin(
         transaction
             .prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM user_key JOIN user ON user.id = user_id \
-                 WHERE is_admin AND enabled)",
+                 WHERE is_admin AND enabled AND ends_at IS NULL)",
             )?
             .query_row([], |row| row.get::<_, bool>(0))
     };
@@ -153,7 +174,7 @@ fn keep_an_admin(
 /// What tests that need stored data share.
 #[cfg(test)]
 pub mod testing {
-    use std::{num::NonZeroU32, sync::Arc};
+    use std::num::NonZeroU32;
 
     use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
     use gk_proto::crypto;
@@ -163,7 +184,7 @@ pub mod testing {
 
     use super::{
         Actor, ApiError, Event, Map, Severity, Timestamp, Transaction, append,
-        invites::{self, Created, NewInvite},
+        invites::{self, Created, NewInvite, Origin},
         keys::{self, NewKey},
         models::{self, ModelUpdate, ServedBy},
         policies,
@@ -173,8 +194,7 @@ pub mod testing {
     };
     use crate::{
         catalog::{Api, AuthStyle, Kind},
-        config::Config,
-        db::Db,
+        db::{Db, Schema},
         seal::Cipher,
     };
 
@@ -188,8 +208,16 @@ pub mod testing {
         ip: None,
     };
 
+    /// A new database of a tenant.
     pub fn open(dir: &tempfile::TempDir) -> Db {
-        Db::open(&dir.path().join("db")).expect("opens")
+        open_as(dir, Schema::Tenant)
+    }
+
+    /// A new database.
+    pub fn open_as(dir: &tempfile::TempDir, schema: Schema) -> Db {
+        let path = dir.path().join("db");
+        Db::create(&path, schema, |_| Ok(())).expect("a new file");
+        Db::open(&path).expect("opens")
     }
 
     /// A new public key.
@@ -199,9 +227,11 @@ pub mod testing {
     }
 
     pub async fn add_user(db: &Db, username: &'static str) -> i64 {
-        write(db, move |t| users::create(t, NOW, ADMIN, username, ""))
-            .await
-            .expect("a new user")
+        write(db, move |t| {
+            users::create(t, NOW, ADMIN, (username, "", None), None)
+        })
+        .await
+        .expect("a new user")
     }
 
     pub async fn add_key(
@@ -222,10 +252,15 @@ pub mod testing {
         .await
     }
 
-    pub async fn set_enabled(db: &Db, user_id: i64, enabled: bool) -> Result<(), ApiError> {
+    pub async fn set_access(
+        db: &Db,
+        user_id: i64,
+        (enabled, ends_at): (bool, Option<i64>),
+    ) -> Result<(), ApiError> {
         let update = UserUpdate {
             display_name: String::new(),
             enabled,
+            ends_at,
         };
         write(db, move |t| users::update(t, NOW, ADMIN, user_id, &update)).await
     }
@@ -235,22 +270,24 @@ pub mod testing {
         write(db, move |t| {
             let user_id = match users::by_username(t, "bob") {
                 Ok(user) => user.id,
-                Err(_) => users::create(t, now, ADMIN, "bob", "")?,
+                Err(_) => users::create(t, now, ADMIN, ("bob", "", None), None)?,
             };
-            let config = Config::new("config.example:2222".parse().expect("valid"));
             let new = NewInvite {
                 user_id,
                 is_admin,
-                config: &config,
-                host_fingerprint: crypto::fingerprint(&key()),
+                origin: Origin {
+                    tenant: "acme".to_owned(),
+                    address: "gate.example:2222".parse().expect("valid"),
+                    host_fingerprint: crypto::fingerprint(&key()),
+                },
             };
-            invites::create(t, now, ADMIN, &new)
+            invites::create(t, now, ADMIN, new)
         })
         .await
     }
 
     pub async fn add_provider(db: &Db, name: &'static str) -> i64 {
-        write(db, move |t| providers::create(t, NOW, ADMIN, name))
+        write(db, move |t| providers::create(t, NOW, ADMIN, name, None))
             .await
             .expect("a new provider")
     }
@@ -293,12 +330,12 @@ pub mod testing {
 
     pub async fn set_token(
         db: &Db,
-        cipher: &Arc<Cipher>,
+        cipher: &Cipher,
         actor: Actor<'static>,
         (user_id, provider_id): (i64, i64),
         token: &'static str,
     ) -> Result<(), ApiError> {
-        let cipher = Arc::clone(cipher);
+        let cipher = cipher.clone();
         write(db, move |t| {
             let new = NewToken {
                 user_id,
@@ -428,8 +465,8 @@ pub mod testing {
                     "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
                      provider_name, api, status, duration_ms, queued_ms, tok_in, tok_cache_read, \
                      tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, user_agent, \
-                     bytes_in, bytes_out) VALUES (?1, 1, 'bob', 2, 3, 'gpt', 'openai', 'chat', 200, \
-                     5, 0, 10, 0, 0, 20, 30, 1, 7, '192.0.2.1', 'a\"b', 100, 200)",
+                     bytes_in, bytes_out, global) VALUES (?1, 1, 'bob', 2, 3, 'gpt', 'openai', \
+                     'chat', 200, 5, 0, 10, 0, 0, 20, 30, 1, 7, '192.0.2.1', 'a\"b', 100, 200, 0)",
                     [ts],
                 )?;
             }

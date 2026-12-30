@@ -2,13 +2,14 @@
 
 use std::{io, time::Duration};
 
+use gk_policy::Qos;
 use http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use reqwest::Response;
 use tokio::time::{Instant, sleep};
 
 use super::{
     Operation,
-    balance::{NoSlot, Want},
+    balance::{Balancer, NoSlot, Want},
     body::Body,
     headers,
     meter::Meter,
@@ -51,12 +52,20 @@ pub(super) async fn send(
     meter: &mut Meter,
 ) -> Result<Response, ApiError> {
     let deadline = request.arrived + MAX_WAIT;
+    let balancer = state.balancer_of(request.model);
+    let global = request.model.global.as_ref();
+    // The tenant's own balancer has nobody to tell it from.
+    let (tenant, class) = global.map_or((0, Qos::Normal), |global| {
+        (global.assignment.tenant_id, global.assignment.terms.class)
+    });
     let mut tried = Vec::new();
     // The last 429 or 529, for when nobody else can serve the request.
     let mut overloaded = None;
     let mut error = ApiError::NoEndpoint;
     while tried.len() < MAX_ENDPOINTS {
         let want = Want {
+            tenant,
+            class,
             user: request.user,
             model: request.model,
             api: request.operation.api,
@@ -67,10 +76,10 @@ pub(super) async fn send(
         };
         let pick = match meter.qos() {
             Some(qos) if overloaded.is_none() => {
-                let slot = state.balancer.acquire(&want, qos, deadline);
+                let slot = balancer.acquire(&want, qos, deadline);
                 meter.wait_for(slot).await
             }
-            qos => state.balancer.try_pick(&want, qos.is_some()),
+            qos => balancer.try_pick(&want, qos.is_some()),
         };
         let pick = match pick {
             Ok(pick) => pick,
@@ -85,7 +94,7 @@ pub(super) async fn send(
             break; // it is an index into these routes
         };
         meter.start(index, pick.lease);
-        match reach(state, request, route, meter).await {
+        match reach(state, balancer, request, route, meter).await {
             // Moving a session would lose its prompt cache.
             Ok(Some(answer)) if is_overloaded(answer.status()) && !was_pinned => {
                 overloaded = Some((index, answer));
@@ -109,11 +118,24 @@ pub(super) async fn send(
 /// Asks an endpoint, and once more if it is down. `None`: it still is. An error ends the request.
 async fn reach(
     state: &AppState,
+    balancer: &Balancer,
     request: &Outgoing<'_>,
     route: &Route,
     meter: &mut Meter,
 ) -> Result<Option<Response>, ApiError> {
     let endpoint = &*route.endpoint;
+    let global = request.model.global.as_ref();
+    let is_global = global.is_some();
+    // The tenant that asks, if it shares the endpoint with others.
+    let sharer = global.map(|global| global.assignment.tenant_id);
+    let client = match state.client(endpoint, is_global) {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(endpoint = endpoint.id, cause = %error, "a request failed");
+            balancer.report(endpoint.id, false, Instant::now());
+            return Ok(None);
+        }
+    };
     let render = || request.body.render(&route.upstream_name);
     let body = off_runtime(request.body_bytes, render)?;
     let mut url = endpoint.url(request.operation.path);
@@ -122,8 +144,7 @@ async fn reach(
         if is_retry {
             sleep(RETRY_PAUSE).await;
         }
-        let outgoing = state
-            .upstream
+        let outgoing = client
             .post(url.clone())
             .headers(headers::to_upstream(
                 request.headers,
@@ -134,10 +155,14 @@ async fn reach(
             .body(body.clone());
         meter.set_sent(true);
         let (status, error) = match outgoing.send().await {
-            Ok(answer) if is_down(answer.status()) => (Some(answer.status().as_u16()), None),
             Ok(answer) => {
-                state.balancer.report(endpoint.id, true, Instant::now());
-                return Ok(Some(answer));
+                let status = answer.status();
+                let up = !is_down(status);
+                balancer.report_answer(endpoint.id, sharer, up, Instant::now());
+                if up {
+                    return Ok(Some(answer));
+                }
+                (Some(status.as_u16()), None)
             }
             Err(error) => (None, Some(error)),
         };
@@ -149,14 +174,20 @@ async fn reach(
         let is_over = error.as_ref().is_some_and(is_too_slow);
         // A connection that breaks later says little about the endpoint: some hang up on a body that
         // is too large.
-        let is_failure = error.as_ref().is_none_or(reqwest::Error::is_connect);
+        let is_unreachable = error.as_ref().is_some_and(reqwest::Error::is_connect);
         let cause = error.map(cause);
-        tracing::warn!(endpoint = endpoint.id, status, cause, "a request failed");
+        tracing::warn!(
+            endpoint = endpoint.id,
+            global = is_global,
+            status,
+            cause,
+            "a request failed"
+        );
         if is_over {
             return Err(ApiError::NoEndpoint);
         }
-        if is_failure {
-            state.balancer.report(endpoint.id, false, Instant::now());
+        if is_unreachable {
+            balancer.report(endpoint.id, false, Instant::now());
         }
     }
     Ok(None)
@@ -199,16 +230,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::server::testing::state;
+
+    fn client() -> reqwest::Client {
+        let client = reqwest::Client::builder().no_proxy().build();
+        client.expect("a client")
+    }
 
     #[tokio::test]
     async fn the_log_does_not_quote_the_query_of_the_client() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = state(&dir);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("a free port");
         let address = listener.local_addr().expect("bound");
-        let request = state.upstream.get(format!("http://{address}/?q=SECRET"));
+        let request = client().get(format!("http://{address}/?q=SECRET"));
         let hang_up = async { drop(listener.accept().await.expect("accepts")) };
         let (answer, ()) = tokio::join!(request.send(), hang_up);
         let error = answer.expect_err("no answer");
@@ -219,15 +252,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_that_died_is_not_taken_for_a_slow_endpoint() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = state(&dir);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
         let listener = listener.expect("a free port");
         let address = listener.local_addr().expect("bound");
         // What the system reports when a host stops answering, here from the body.
         let died = io::Error::from(io::ErrorKind::TimedOut);
         let body = reqwest::Body::wrap_stream(stream::iter([Err::<Bytes, _>(died)]));
-        let request = state.upstream.post(format!("http://{address}/")).body(body);
+        let request = client().post(format!("http://{address}/")).body(body);
         let error = request.send().await.expect_err("no answer");
         assert!(error.is_timeout() && !error.is_connect(), "{error:?}");
         assert!(!is_too_slow(&error), "{error:?}");

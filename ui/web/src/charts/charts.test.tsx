@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { UsageBucket } from "@gatekeeper/shared/api";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { cloneElement, type ReactElement } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -23,7 +23,6 @@ beforeEach(() => {
   vi.setSystemTime(new Date(2026, 11, 28, 15));
 });
 afterEach(() => {
-  cleanup();
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });

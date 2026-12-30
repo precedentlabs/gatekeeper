@@ -1,80 +1,137 @@
-//! The SQLite database: one writer thread, pooled readers, migrations.
+//! The SQLite database: one writer thread, pooled readers, the schema.
 
 use std::{
-    io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc,
+    },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
 use gk_proto::private_file;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, ffi};
-use tokio::{sync::oneshot, task::spawn_blocking};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    task::spawn_blocking,
+    time::timeout,
+};
+use tracing::Span;
 
-/// Entry `n` takes a database from `user_version` n to n + 1. `schema.sql` is the schema of v0.1.0
-/// and never changes.
-const MIGRATIONS: [&str; 2] = [include_str!("schema.sql"), include_str!("migration_2.sql")];
+/// What every database starts with.
+const BASE_SCHEMA: &str = include_str!("schema/base.sql");
+/// What the service's has besides.
+const SERVICE_SCHEMA: &str = include_str!("schema/service.sql");
+/// The `user_version` of a database with these schemas. No release used it before tenants.
+const SCHEMA_VERSION: u32 = 3;
 
 /// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long to wait for one read or write of a realm. They take milliseconds unless the realm keeps
+/// its database busy, and the others wait meanwhile.
+pub(crate) const DATABASE_WITHIN: Duration = Duration::from_secs(2);
+
+/// Reads at once. With one database per tenant, no tenant can take all threads of the blocking pool,
+/// which logins need too.
+const MAX_READS: usize = 16;
 const MAX_IDLE_READERS: usize = 8;
+/// How long a reader stays open unused.
+pub const READER_IDLE: Duration = Duration::from_mins(1);
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// Which database a file holds.
+#[derive(Clone, Copy)]
+pub enum Schema {
+    /// The one of the whole installation: tenants and what is assigned to them.
+    Service,
+    Tenant,
+}
 
 /// Dropping it, like [`Db::close`], runs every queued write and then ends the writer thread.
 pub struct Db {
     /// `None` once closed. The thread ends when the sender is gone and its queue is empty.
     writer: Mutex<Option<(mpsc::Sender<Job>, JoinHandle<()>)>>,
+    writes: Arc<AtomicU64>,
     readers: Arc<Readers>,
+    reads: Arc<Semaphore>,
 }
 
 struct Readers {
     path: PathBuf,
-    /// `None` once closed: a read that still runs then drops its connection.
-    idle: Mutex<Option<Vec<Connection>>>,
+    /// Each with the end of its last read, the latest last. `None` once closed: a read that still
+    /// runs then drops its connection.
+    idle: Mutex<Option<Vec<(Connection, Instant)>>>,
 }
 
 impl Db {
-    /// Opens the database at `path`, creating and migrating it as needed.
+    /// Opens the database that [`Db::create`] made at `path`. Refuses one of another version of
+    /// `GateKeeper` and one without tables.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        match private_file::create(path, &[]) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            created => created.with_context(|| format!("creating {}", path.display()))?,
-        }
-        let mut conn = connect(path)
-            .and_then(|conn| {
-                conn.pragma_update(None, "journal_mode", "WAL")?;
-                conn.pragma_update(None, "foreign_keys", true)?;
-                Ok(conn)
-            })
-            .with_context(|| format!("opening the database {}", path.display()))?;
-        migrate(&mut conn)?;
+        let open = || {
+            let conn = connect(path)?;
+            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            anyhow::ensure!(
+                version == SCHEMA_VERSION,
+                "this database is from another version of GateKeeper; set up a new data folder \
+                 with `gatekeeper init`"
+            );
+            for_writing(conn).map_err(anyhow::Error::from)
+        };
+        let context = || format!("opening the database {}", path.display());
+        let mut conn = open().with_context(context)?;
 
+        let writes = Arc::<AtomicU64>::default();
+        let counted = Arc::clone(&writes);
         let (jobs, queue) = mpsc::channel::<Job>();
         let writer = thread::Builder::new()
             .name("db-writer".to_owned())
             .spawn(move || {
                 for job in queue {
+                    let before = conn.total_changes();
                     job(&mut conn);
+                    let is_changed = conn.total_changes() != before;
+                    counted.fetch_add(is_changed.into(), Relaxed);
                 }
             })
             .context("starting the database writer")?;
         Ok(Self {
             writer: Mutex::new(Some((jobs, writer))),
+            writes,
             readers: Arc::new(Readers {
                 path: path.to_owned(),
                 idle: Mutex::new(Some(Vec::new())),
             }),
+            reads: Arc::new(Semaphore::new(MAX_READS)),
         })
     }
 
-    /// Runs `f` on the blocking pool. All its queries see the same state of the database, and
-    /// SQLite refuses to change anything.
+    /// Creates the database at `path` with the tables of `schema` and what `fill` writes, all or
+    /// nothing but an empty file. Never replaces one.
+    pub fn create(
+        path: &Path,
+        schema: Schema,
+        fill: impl FnOnce(&Transaction<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let context = || format!("creating the database {}", path.display());
+        private_file::create(path, &[]).with_context(context)?;
+        let create = || {
+            transact(&mut for_writing(connect(path)?)?, |transaction| {
+                set_up(transaction, schema)?;
+                fill(transaction)
+            })
+        };
+        create().with_context(context)
+    }
+
+    /// Runs `f` on the blocking pool, at most [`MAX_READS`] at once. All its queries see the same
+    /// state of the database, and SQLite refuses to change anything.
     pub async fn read<T, E>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, E> + Send + 'static,
@@ -83,12 +140,45 @@ impl Db {
         T: Send + 'static,
         E: From<rusqlite::Error> + Send + 'static,
     {
-        let readers = Arc::clone(&self.readers);
-        match spawn_blocking(move || readers.run(f)).await {
+        // It is never closed. The read keeps it: it runs on when its caller stops waiting.
+        let permit = Arc::clone(&self.reads).acquire_owned().await;
+        let (readers, span) = (Arc::clone(&self.readers), Span::current());
+        let run = move || {
+            let _permit = permit;
+            span.in_scope(|| readers.run(f))
+        };
+        match spawn_blocking(run).await {
             Ok(result) => result,
             Err(error) if error.is_panic() => resume_unwind(error.into_panic()),
             Err(_) => Err(interrupted().into()),
         }
+    }
+
+    /// [`Db::read`] on this thread, which it blocks: for the start, the command line and the writer
+    /// thread of another database.
+    pub fn read_blocking<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.readers.run(f)
+    }
+
+    /// Counts the writes through this `Db` that changed a row: while it stands still, only another
+    /// process can have changed anything.
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Relaxed)
+    }
+
+    /// Closes the readers whose last read ended at `time` or before. Blocks.
+    pub fn close_readers_unused_since(&self, time: Instant) {
+        let unused: Vec<_> = match self.readers.idle.lock().as_mut() {
+            Some(idle) => {
+                let count = idle.partition_point(|(_, used)| *used <= time);
+                idle.drain(..count).collect()
+            }
+            None => return,
+        };
+        drop(unused); // not under the lock
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction, committed only when `f` succeeds. It runs
@@ -138,17 +228,40 @@ impl Db {
     pub fn close(&self) {
         let writer = self.writer.lock().take();
         let Some((jobs, writer)) = writer else { return };
-        drop(jobs);
+        // Before the writer's: of two that close at once, neither would remove the write-ahead log.
         self.readers.idle.lock().take();
+        drop(jobs);
         if writer.join().is_err() {
             tracing::error!("the database writer panicked");
         }
     }
 
-    /// Whether `job` will run; if not, it is dropped.
+    /// Whether `job` will run; if not, it is dropped. What it logs is in the caller's span.
     fn queue(&self, job: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+        let span = Span::current();
+        let job = move |conn: &mut Connection| span.in_scope(|| job(conn));
         let jobs = self.writer.lock().as_ref().map(|(jobs, _)| jobs.clone());
         jobs.is_some_and(|jobs| jobs.send(Box::new(job)).is_ok())
+    }
+
+    /// Takes the places of all reads: the next ones wait until it is dropped.
+    #[cfg(test)]
+    pub fn hold_reads(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let reads = u32::try_from(MAX_READS).expect("small");
+        let held = Arc::clone(&self.reads).try_acquire_many_owned(reads);
+        held.expect("no read runs")
+    }
+
+    /// Queues a write that ends when the returned sender is dropped: later ones wait for it.
+    #[cfg(test)]
+    pub fn hold_writes(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        self.write_detached("a test", move |_| {
+            // Fails when the sender is dropped.
+            let _ = held.recv();
+            Ok(())
+        });
+        release
     }
 }
 
@@ -164,7 +277,7 @@ impl Readers {
         f: impl FnOnce(&Connection) -> Result<T, E>,
     ) -> Result<T, E> {
         let idle = self.idle.lock().as_mut().and_then(Vec::pop);
-        let mut conn = if let Some(conn) = idle {
+        let mut conn = if let Some((conn, _)) = idle {
             conn
         } else {
             let conn = connect(&self.path)?;
@@ -175,14 +288,29 @@ impl Readers {
         if let Some(idle) = self.idle.lock().as_mut()
             && idle.len() < MAX_IDLE_READERS
         {
-            idle.push(conn);
+            idle.push((conn, Instant::now()));
         }
         result
     }
 }
 
+/// Waits for a read or write of a realm, or for work of a few of them, but not longer than
+/// [`DATABASE_WITHIN`]. A write still runs when its turn comes.
+pub(crate) async fn in_time<T, E: Into<anyhow::Error>>(
+    work: impl Future<Output = Result<T, E>>,
+) -> anyhow::Result<T> {
+    let done = timeout(DATABASE_WITHIN, work).await;
+    done.context("the database is busy")?.map_err(Into::into)
+}
+
+fn for_writing(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
-    // Without SQLITE_OPEN_CREATE: only `Db::open` creates the file, with private permissions.
+    // Without SQLITE_OPEN_CREATE: only `Db::create` creates the file, with private permissions.
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -201,21 +329,13 @@ fn transact<T, E: From<rusqlite::Error>>(
     Ok(value)
 }
 
-fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
-    transact(conn, |transaction| -> anyhow::Result<()> {
-        let version: u32 =
-            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let pending = usize::try_from(version)
-            .ok()
-            .and_then(|done| MIGRATIONS.get(done..))
-            .context("it was written by a newer version of GateKeeper")?;
-        for (migration, version) in pending.iter().zip(version + 1..) {
-            transaction.execute_batch(migration)?;
-            transaction.pragma_update(None, "user_version", version)?;
-        }
-        Ok(())
-    })
-    .context("migrating the database")
+/// Writes the tables of `schema` into a new database.
+fn set_up(transaction: &Transaction<'_>, schema: Schema) -> rusqlite::Result<()> {
+    transaction.execute_batch(BASE_SCHEMA)?;
+    if matches!(schema, Schema::Service) {
+        transaction.execute_batch(SERVICE_SCHEMA)?;
+    }
+    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)
 }
 
 /// The runtime is shutting down and dropped the work.
@@ -232,10 +352,14 @@ fn interrupted() -> rusqlite::Error {
 mod tests {
     use std::{
         fs::{self, File},
-        time::Instant,
+        pin::pin,
     };
 
+    use futures_util::FutureExt as _;
+    use tracing::{Dispatch, Instrument as _, dispatcher};
+
     use super::*;
+    use crate::{server::testing::Log, store::testing};
 
     const ADD_GROUP: &str = "INSERT INTO grp (name) VALUES (?1)";
     const ADD_USER: &str =
@@ -258,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_leaves_nothing_behind() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = testing::open(&dir);
         let failed: anyhow::Result<()> = db
             .write(|transaction| {
                 transaction.execute(ADD_GROUP, ["a"])?;
@@ -292,7 +416,7 @@ mod tests {
     #[tokio::test]
     async fn foreign_keys_are_enforced_and_ids_are_never_reused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = testing::open(&dir);
         db.write(|transaction| transaction.execute("INSERT INTO grp_member VALUES (1, 1)", []))
             .await
             .expect_err("neither the group nor the user exists");
@@ -320,7 +444,7 @@ mod tests {
     async fn close_runs_queued_writes_and_the_data_survives_reopening() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("db");
-        let db = Arc::new(Db::open(&path).expect("opens"));
+        let db = Arc::new(testing::open(&dir));
         assert_eq!(groups(&db).await.len(), 0); // leaves an unused connection
         let (end_read, is_read_ended) = mpsc::channel::<()>();
         let (started, is_started) = mpsc::channel::<()>();
@@ -339,11 +463,7 @@ mod tests {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(File::create(&log).expect("new file"))
             .finish();
-        let (release, is_released) = mpsc::channel::<()>();
-        db.write_detached("test", move |_| {
-            let _ = is_released.recv();
-            Ok(())
-        });
+        let release = db.hold_writes();
         let closing = thread::spawn({
             let db = Arc::clone(&db);
             move || db.close()
@@ -373,10 +493,39 @@ mod tests {
         fs::remove_file(&path).expect("no connection is open"); // Windows refuses otherwise
     }
 
+    /// Logs `what` where this thread does: in a server all threads have the same log.
+    fn log(what: &'static str) -> impl FnOnce(&Connection) -> rusqlite::Result<()> {
+        let here = dispatcher::get_default(Dispatch::clone);
+        move |_| {
+            dispatcher::with_default(&here, || tracing::error!("{what}"));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_a_read_or_write_logs_is_in_the_span_of_its_caller() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = testing::open(&dir);
+        let (logged, _logging) = Log::capture();
+        let (read, write) = (log("a read"), log("a write"));
+        let jobs = async {
+            db.read(read).await.expect("no query");
+            db.write(move |t| write(t)).await.expect("no query");
+        };
+        jobs.instrument(tracing::error_span!("realm", name = 1))
+            .await;
+        let log = logged.text();
+        for what in ["a read", "a write"] {
+            let line = log.lines().find(|line| line.contains(what));
+            let line = line.expect("logged");
+            assert!(line.contains("realm{name=1}"), "{line}");
+        }
+    }
+
     #[tokio::test]
     async fn a_read_sees_one_state_and_changes_nothing() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let db = Db::open(&dir.path().join("db")).expect("opens");
+        let db = testing::open(&dir);
         let (reading, is_reading) = oneshot::channel();
         let (written, is_written) = mpsc::channel();
         let read = db.read(move |conn| {
@@ -400,10 +549,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reads_beyond_sixteen_wait_and_unused_readers_are_closed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = testing::open(&dir);
+        let (ends, held): (Vec<_>, Vec<_>) = (0..16).map(|_| mpsc::channel::<()>()).unzip();
+        let mut reads = Vec::new();
+        for held in held {
+            // Until its end is dropped.
+            let read = move |_: &Connection| Ok::<_, rusqlite::Error>(held.recv().is_err());
+            reads.push(Box::pin(db.read(read)));
+        }
+        for read in &mut reads {
+            assert!(read.as_mut().now_or_never().is_none());
+        }
+        let mut next = pin!(groups(&db));
+        assert!(next.as_mut().now_or_never().is_none());
+        assert_eq!(db.reads.available_permits(), 0);
+        drop(ends);
+        next.await;
+        for read in reads {
+            assert_eq!(read.await, Ok(true));
+        }
+
+        let idle = || db.readers.idle.lock().as_ref().map_or(0, Vec::len);
+        assert_eq!(idle(), MAX_IDLE_READERS);
+        let before = Instant::now();
+        groups(&db).await;
+        db.close_readers_unused_since(before);
+        assert_eq!(idle(), 1, "the one used since");
+        db.close_readers_unused_since(Instant::now());
+        assert_eq!(idle(), 0);
+        groups(&db).await; // opens a new one
+    }
+
+    #[tokio::test]
     async fn a_second_connection_waits_for_the_first_to_finish_writing() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("db");
-        let first = Db::open(&path).expect("opens");
+        let first = testing::open(&dir);
         let second = Db::open(&path).expect("opens beside the first");
         let (locked, is_locked) = oneshot::channel();
         let (_hold, held) = mpsc::channel::<()>();
@@ -429,39 +612,112 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_database_is_refused() {
+    fn a_database_of_another_version_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("db");
-        Db::open(&path).expect("opens").close();
-        connect(&path)
-            .and_then(|conn| conn.pragma_update(None, "user_version", 1000))
-            .expect("raises the version");
-        assert!(Db::open(&path).is_err());
+        // 0: also a file that was cut to nothing.
+        for version in [0, 1, 2, 4] {
+            let path = dir.path().join(version.to_string());
+            Connection::open(&path)
+                .and_then(|conn| conn.pragma_update(None, "user_version", version))
+                .expect("a database of that version");
+            let before = fs::read(&path).expect("readable");
+            let Err(error) = Db::open(&path) else {
+                panic!("version {version} was opened");
+            };
+            assert_eq!(
+                error.root_cause().to_string(),
+                "this database is from another version of GateKeeper; set up a new data folder \
+                 with `gatekeeper init`",
+                "version {version}"
+            );
+            assert_eq!(fs::read(&path).expect("readable"), before, "left as it is");
+        }
+        let missing = dir.path().join("missing");
+        assert!(Db::open(&missing).is_err());
+        assert!(!missing.exists(), "it creates nothing");
+    }
+
+    async fn tables(db: &Db) -> Vec<String> {
+        db.read(|conn| {
+            conn.prepare(
+                "SELECT name FROM sqlite_schema \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+        })
+        .await
+        .expect("a valid query")
     }
 
     #[tokio::test]
-    async fn a_database_of_version_1_is_migrated_with_its_data() {
+    async fn each_schema_has_exactly_its_tables() {
+        const BASE: &[&str] = &[
+            "audit_anchor",
+            "audit_event",
+            "discovered_model",
+            "endpoint",
+            "export_cursor",
+            "grp",
+            "grp_member",
+            "invite",
+            "model",
+            "model_endpoint",
+            "monthly_use",
+            "policy",
+            "policy_block",
+            "policy_edge",
+            "provider",
+            "seat",
+            "seat_invite",
+            "seat_invite_group",
+            "setting",
+            "usage",
+            "user",
+            "user_key",
+            "user_token",
+        ];
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("db");
-        let old = Connection::open(&path).expect("creates the file");
-        old.execute_batch(MIGRATIONS[0]).expect("the v0.1.0 schema");
-        old.pragma_update(None, "user_version", 1)
-            .expect("sets the version");
-        old.execute("INSERT INTO provider (name) VALUES ('local')", [])
-            .expect("a provider");
-        drop(old);
+        for (schema, name, besides) in [
+            (Schema::Tenant, "tenant", &[][..]),
+            (
+                Schema::Service,
+                "service",
+                &["assignment", "assignment_model", "ledger", "tenant"],
+            ),
+        ] {
+            let path = dir.path().join(name);
+            Db::create(&path, schema, |_| Ok(())).expect("a new file");
+            let db = Db::open(&path).expect("opens what it created");
+            let mut expected = [BASE, besides].concat();
+            expected.sort_unstable();
+            assert_eq!(tables(&db).await, expected, "{name}");
+        }
+    }
 
-        let db = Db::open(&path).expect("migrates");
-        let migrated = db.read(|conn| {
-            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let provider = conn.query_row(
-                "SELECT name, per_user_token, tokens_on_new_host FROM provider",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            Ok::<(u32, (String, bool, Option<String>)), rusqlite::Error>((version, provider))
-        });
-        let expected = (2, ("local".to_owned(), false, None));
-        assert_eq!(migrated.await.expect("valid queries"), expected);
+    /// `add` inserts a row named `a` with the `service_id` it is given.
+    async fn only_own_rows_need_a_free_name(db: &Db, add: &'static str) {
+        for (service_id, is_accepted) in [
+            (None, true),
+            (Some(1), true),
+            (Some(2), true),
+            (None, false),
+            (Some(1), false),
+        ] {
+            let added = db.write(move |transaction| transaction.execute(add, [service_id]));
+            assert_eq!(added.await.is_ok(), is_accepted, "{add}: {service_id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_own_providers_and_models_need_a_free_name() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = testing::open(&dir);
+        let provider = "INSERT INTO provider (name, service_id) VALUES ('a', ?1)";
+        only_own_rows_need_a_free_name(&db, provider).await;
+        let model = "INSERT INTO model \
+                       (provider_id, public_name, display_name, description, published, service_id) \
+                     VALUES (1, 'a', '', '', 0, ?1)";
+        only_own_rows_need_a_free_name(&db, model).await;
     }
 }

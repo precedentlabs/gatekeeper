@@ -28,3 +28,6 @@ export function formatMicroUsd(micro: number | null): string {
   const whole = digits.slice(0, -MICRO_DIGITS);
   return fraction === "" ? whole : `${whole}.${fraction}`;
 }
+
+/** The exact amount with its sign, such as `$2.5`. */
+export const formatUsd = (micro: number): string => `$${formatMicroUsd(micro)}`;

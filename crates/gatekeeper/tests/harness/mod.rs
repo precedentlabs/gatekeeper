@@ -4,6 +4,7 @@
 //! ```ignore
 //! let server = Server::start().await;
 //! let bob = server.connect("bob", false).await; // an everyday key; `true` for an admin key
+//! // The same as "a/bob": the server starts with the tenant `a`. `server.tenant("b")` adds another.
 //! let missing = bob.request(Method::GET, "/missing");
 //! assert_eq!(refusal(missing).await, (404, "not_found".to_owned()));
 //! assert_eq!(server.audited(Kind::LoginAccepted, 1).await[0].username.as_deref(), Some("bob"));
@@ -11,28 +12,33 @@
 //! ```
 
 pub mod gateway;
+pub mod globals;
+pub mod management;
 pub mod upstream;
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 use gatekeeper::{
     audit::{Actor, Kind, Record},
     config::Config,
     error::ApiError,
-    server::{self, Running},
+    server::{self, FirstTenant, Running},
     ssh::Timing,
     state::AppState,
     store::{
-        invites::{self, NewInvite},
+        invites::{self, NewInvite, Origin},
         keys::{self, NewKey},
+        tenants::{self, TenantUpdate},
         users,
     },
+    tenants::Served,
 };
 use gk_client::{
+    join::NewProfile,
     profile::Profile,
     tunnel::{Tunnel, TunnelState},
 };
-use gk_proto::{crypto, invite::Invite};
+use gk_proto::{crypto, invite::Invite, login};
 use http::Method;
 use jiff::Timestamp;
 use reqwest::RequestBuilder;
@@ -40,12 +46,20 @@ use rusqlite::Transaction;
 use russh::keys::PrivateKey;
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::time::{sleep, timeout};
+use tokio::time::{advance, pause, resume, sleep, timeout};
+
+/// The slug of the tenant that every server has.
+pub const TENANT: &str = "a";
 
 /// A server on a free port of this computer, with a data folder of its own.
 pub struct Server {
     running: Running,
-    _dir: TempDir,
+    /// The tenant [`TENANT`].
+    first: Arc<Served>,
+    /// Boxed, or every test's future would hold all of it.
+    config: Box<Config>,
+    timing: Timing,
+    dir: TempDir,
 }
 
 impl Server {
@@ -60,9 +74,43 @@ impl Server {
         config.listen = (Ipv4Addr::LOCALHOST, 0).into();
         change(&mut config);
         let config = config.resolved(&dir.path().join("gatekeeper.toml"));
-        server::create(&config).expect("an empty folder");
-        let running = server::start_with(config, timing).await.expect("starts");
-        Self { running, _dir: dir }
+        let first = FirstTenant {
+            slug: TENANT,
+            name: "Tenant a",
+        };
+        server::create(&config, &first).expect("an empty folder");
+        Self::run(dir, Box::new(config), timing).await
+    }
+
+    /// Serves the data folder that `dir` holds.
+    async fn run(dir: TempDir, config: Box<Config>, timing: Timing) -> Self {
+        let running = server::start_with(Config::clone(&config), timing).await;
+        let running = running.expect("starts");
+        let first = running.tenants().get(TENANT).expect("the first tenant");
+        Self {
+            running,
+            first,
+            config,
+            timing,
+            dir,
+        }
+    }
+
+    /// Stops the server and starts it again after `meanwhile` has changed its folder.
+    pub async fn restart(self, meanwhile: impl FnOnce(&Config)) -> Self {
+        let Self {
+            running,
+            first,
+            config,
+            timing,
+            dir,
+        } = self;
+        drop(first);
+        in_time("the shutdown", running.shutdown())
+            .await
+            .expect("stops");
+        meanwhile(&config);
+        Self::run(dir, config, timing).await
     }
 
     /// Ends the server, so that its folder can be deleted.
@@ -76,23 +124,66 @@ impl Server {
         &self.running
     }
 
-    pub const fn state(&self) -> &Arc<AppState> {
-        self.running.state()
+    /// The state of the first tenant.
+    pub fn state(&self) -> &Arc<AppState> {
+        &self.first.state
+    }
+
+    /// The state of a tenant or of `service`.
+    pub fn realm(&self, name: &str) -> Arc<AppState> {
+        let realm = self.running.tenants().realm(name);
+        Arc::clone(&realm.expect("a realm").state)
+    }
+
+    /// Adds a tenant while the server runs.
+    pub async fn tenant(&self, slug: &'static str) -> Arc<AppState> {
+        let service = self.realm(login::SERVICE);
+        let shared = Arc::clone(&service.shared);
+        let created = service.db.write(move |t| {
+            let by = (Timestamp::now(), Actor::default());
+            let terms = TenantUpdate::new(slug, false);
+            let id = server::create_tenant(&shared.config, t, by, slug, &terms)?;
+            tenants::get(t, id)
+        });
+        let created = created.await.expect("a free slug");
+        let opened = self.running.tenants().open(&created).await;
+        opened.expect("the new tenant starts");
+        self.realm(slug)
+    }
+
+    /// The realm and the username of a login. Without a realm it is that of the first tenant.
+    fn whose<'a>(&self, login: &'a str) -> (Arc<AppState>, &'a str) {
+        let (realm, username) = login.split_once('/').unwrap_or((TENANT, login));
+        (self.realm(realm), username)
+    }
+
+    /// Changes the row of a tenant and puts it into force.
+    pub async fn change_tenant(&self, slug: &'static str, change: &str) {
+        let sql = format!("UPDATE tenant SET {change} WHERE slug = ?1");
+        let service = self.realm(login::SERVICE);
+        let tenant = write(&service, move |t| {
+            t.execute(&sql, [slug])?;
+            tenants::get(t, tenants::by_slug(t, slug)?)
+        });
+        let standing = Arc::new((&tenant.await).into());
+        self.realm(slug).standing.store(standing);
     }
 
     pub async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, ApiError> + Send + 'static,
     ) -> T {
-        self.state().db.write(f).await.expect("a valid change")
+        write(self.state(), f).await
     }
 
     /// The id of the user, who is created when there is none.
-    pub async fn user(&self, username: &str) -> i64 {
+    pub async fn user(&self, login: &str) -> i64 {
+        let (state, username) = self.whose(login);
         let username = username.to_owned();
-        self.write(move |t| match users::by_username(t, &username) {
+        write(&state, move |t| match users::by_username(t, &username) {
             Err(ApiError::NotFound) => {
-                users::create(t, Timestamp::now(), Actor::default(), &username, "")
+                let new = (&*username, "", None);
+                users::create(t, Timestamp::now(), Actor::default(), new, None)
             }
             user => user.map(|user| user.id),
         })
@@ -100,29 +191,28 @@ impl Server {
     }
 
     /// An invite that leads to this server.
-    pub async fn invite(&self, username: &str, is_admin: bool) -> Invite {
-        let user_id = self.user(username).await;
-        let state = self.state();
-        let host_fingerprint = state.host_fingerprint;
-        let mut config = state.config.clone();
-        config.public_address = self.running.address().to_string().parse().expect("valid");
-        let created = self.write(move |t| {
-            let new = NewInvite {
-                user_id,
-                is_admin,
-                config: &config,
-                host_fingerprint,
-            };
-            invites::create(t, Timestamp::now(), Actor::default(), &new)
+    pub async fn invite(&self, login: &str, is_admin: bool) -> Invite {
+        let user_id = self.user(login).await;
+        let (state, _) = self.whose(login);
+        let new = NewInvite {
+            user_id,
+            is_admin,
+            origin: Origin {
+                address: self.running.address().to_string().parse().expect("valid"),
+                ..state.invite_origin()
+            },
+        };
+        let created = write(&state, |t| {
+            invites::create(t, Timestamp::now(), Actor::default(), new)
         });
         created.await.invite
     }
 
     /// Registers the key and returns its id.
-    pub async fn add_key(&self, username: &str, key: &PrivateKey, is_admin: bool) -> i64 {
-        let user_id = self.user(username).await;
+    pub async fn add_key(&self, login: &str, key: &PrivateKey, is_admin: bool) -> i64 {
+        let user_id = self.user(login).await;
         let public_key = key.public_key().clone();
-        self.write(move |t| {
+        write(&self.whose(login).0, move |t| {
             let key = NewKey {
                 name: "laptop",
                 public_key: &public_key,
@@ -134,24 +224,28 @@ impl Server {
     }
 
     /// The tunnel of a user with a new key, once it is up.
-    pub async fn connect(&self, username: &str, is_admin: bool) -> Client {
+    pub async fn connect(&self, login: &str, is_admin: bool) -> Client {
         let key = new_key();
-        self.add_key(username, &key, is_admin).await;
-        let client = self.client(username, key);
+        self.add_key(login, &key, is_admin).await;
+        let client = self.client(login, key);
         client.connected().await;
         client
     }
 
     /// A tunnel that starts to log in with `key`, whoever owns it.
-    pub fn client(&self, username: &str, key: Arc<PrivateKey>) -> Client {
+    pub fn client(&self, login: &str, key: Arc<PrivateKey>) -> Client {
         let address = self.running.address();
         let profile = Profile {
             id: "test".to_owned(),
             name: "Test".to_owned(),
             server_host: address.ip().to_string(),
             server_port: address.port(),
-            host_fingerprint: self.state().host_fingerprint,
-            username: username.to_owned(),
+            host_fingerprint: self.state().shared.host_fingerprint,
+            username: if login.contains('/') {
+                login.to_owned()
+            } else {
+                login::format(TENANT, login)
+            },
             key_path: "unused".into(),
             bind_addr: Ipv4Addr::LOCALHOST.into(),
             bind_port: 0,
@@ -163,17 +257,7 @@ impl Server {
 
     /// The audit entries of this kind so far, oldest first.
     pub async fn audit(&self, kind: Kind) -> Vec<Record> {
-        // A write runs behind the entries that are still queued.
-        self.write(move |t| {
-            let query = format!(
-                "SELECT {} FROM audit_event WHERE kind = ?1 ORDER BY id",
-                Record::COLUMNS
-            );
-            let mut query = t.prepare(&query)?;
-            let records = query.query_map([kind.as_str()], Record::from_row)?;
-            Ok(records.collect::<rusqlite::Result<_>>()?)
-        })
-        .await
+        audit(self.state(), kind).await
     }
 
     /// Waits until there are `count` audit entries of this kind or more.
@@ -184,6 +268,40 @@ impl Server {
         })
         .await
     }
+}
+
+/// Changes the database of a realm.
+pub async fn write<T: Send + 'static>(
+    state: &AppState,
+    f: impl FnOnce(&Transaction<'_>) -> Result<T, ApiError> + Send + 'static,
+) -> T {
+    state.db.write(f).await.expect("a valid change")
+}
+
+/// Holds the writer of the database of a realm until the returned sender is dropped.
+pub fn holding(state: &AppState) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    state.db.write_detached("a test", move |_| {
+        // Fails when the sender is dropped.
+        let _ = held.recv();
+        Ok(())
+    });
+    release
+}
+
+/// The audit entries of this kind in the log of a realm so far, oldest first.
+pub async fn audit(state: &AppState, kind: Kind) -> Vec<Record> {
+    // A write runs behind the entries that are still queued.
+    write(state, move |t| {
+        let query = format!(
+            "SELECT {} FROM audit_event WHERE kind = ?1 ORDER BY id",
+            Record::COLUMNS
+        );
+        let mut query = t.prepare(&query)?;
+        let records = query.query_map([kind.as_str()], Record::from_row)?;
+        Ok(records.collect::<rusqlite::Result<_>>()?)
+    })
+    .await
 }
 
 /// The client's end of a tunnel.
@@ -211,6 +329,11 @@ impl Client {
         self.reached("connected", is_connected).await;
     }
 
+    /// Waits until the tunnel has given up.
+    pub async fn failed(&self) -> TunnelState {
+        self.reached("failed", is_failed).await
+    }
+
     /// Waits until the tunnel is in a state that `is_expected`.
     pub async fn reached(
         &self,
@@ -224,6 +347,10 @@ impl Client {
     }
 }
 
+pub const fn is_failed(state: &TunnelState) -> bool {
+    matches!(state, TunnelState::Failed { .. })
+}
+
 /// Sends a request that is refused. Returns the status and the error code.
 pub async fn refusal(request: RequestBuilder) -> (u16, String) {
     let response = request.send().await.expect("an answer");
@@ -232,6 +359,17 @@ pub async fn refusal(request: RequestBuilder) -> (u16, String) {
     let body: Value = serde_json::from_slice(&body).expect("JSON");
     let code = body["error"]["code"].as_str().expect("an error");
     (status, code.to_owned())
+}
+
+/// The choices of a user who joins, whose key goes to `dir`.
+pub fn new_profile(dir: &Path) -> NewProfile<'_> {
+    NewProfile {
+        dir,
+        name: "Work",
+        key_name: "laptop",
+        bind_addr: Ipv4Addr::LOCALHOST.into(),
+        bind_port: 0,
+    }
 }
 
 pub fn new_key() -> Arc<PrivateKey> {
@@ -265,4 +403,11 @@ pub async fn until<T>(what: &str, mut ask: impl AsyncFnMut() -> Option<T>) -> T 
         }
     })
     .await
+}
+
+/// Moves the clock of tokio on, which then runs as before: tasks go on by real time.
+pub async fn pass(time: Duration) {
+    pause();
+    advance(time).await;
+    resume();
 }

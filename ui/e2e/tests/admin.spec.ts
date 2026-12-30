@@ -1,12 +1,9 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-import { expect, opened, test } from "../fixtures";
+import { expect, join, opened, test } from "../fixtures";
 
 test("a new price counts for the next request", async ({ page, everyday }) => {
   await page.goto("/gatekeeper/admin/prices");
   for (const [kind, price] of [["Input", "2"], ["Cache read", "1"], ["Output", "10"]] as const) {
-    await page.getByRole("textbox", { name: `${kind} price of gpt-oss-120b on gpu-01` }).fill(price);
+    await page.getByRole("textbox", { name: `${kind} price of gpt-oss-120b` }).fill(price);
   }
   await page.getByRole("button", { name: "Save 1 changed" }).click();
   await expect(page.getByText("Prices saved")).toBeVisible();
@@ -27,22 +24,17 @@ test("a new price counts for the next request", async ({ page, everyday }) => {
 
 test("a new user joins with the invite", async ({ page }, testInfo) => {
   await page.goto("/gatekeeper/admin/users");
-  await page.getByRole("button", { name: "New user" }).click();
+  await page.getByRole("button", { name: "Invite people" }).click();
+  await page.getByRole("button", { name: "One person" }).click();
   await page.getByRole("textbox", { name: "Username" }).fill("ida.berg");
   await page.getByRole("textbox", { name: "Display name" }).fill("Ida Berg");
   await page.getByRole("checkbox", { name: "Research" }).check();
   await page.getByRole("button", { name: "Create user and invite" }).click();
   const dialog = page.getByRole("dialog", { name: "Invite for ida.berg" });
-  const invite = await dialog.getByText(/^gk1_/).innerText();
+  const invite = await dialog.getByText(/^gk2_/).innerText();
 
-  const run = promisify(execFile);
-  const metadata = await run("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
-    maxBuffer: 1 << 24,
-  });
-  const gatekeeper = `${JSON.parse(metadata.stdout).target_directory}/debug/gatekeeper`;
-  const join = run(gatekeeper, ["join", invite, "--dir", testInfo.outputPath("client")]);
-  join.child.stdin!.end("\n"); // no passphrase
-  expect((await join).stdout).toContain("Joined as ida.berg.");
+  const joined = await join(invite, testInfo.outputPath("client"));
+  expect(joined).toContain("Joined as acme/ida.berg.");
 
   await dialog.getByRole("button", { name: "Done" }).click();
   await expect(page.getByRole("row", { name: "Ida Berg" })).toContainText("Research");

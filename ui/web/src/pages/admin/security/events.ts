@@ -6,8 +6,9 @@ import type {
   BlockSettings,
 } from "@gatekeeper/shared/api";
 import { formatCount, formatDate } from "@gatekeeper/shared/format";
-import { formatMicroUsd } from "@gatekeeper/shared/money";
+import { formatUsd } from "@gatekeeper/shared/money";
 
+import { MONTHLY_KINDS, monthlyAmounts, STATES } from "../../../limits/view";
 import { describeChanges } from "../../../policy/describe";
 
 /**
@@ -17,12 +18,13 @@ import { describeChanges } from "../../../policy/describe";
 export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
   "login.burst": { label: "Bursts of refused sign-ins" },
   "login.refused": { label: "Refused sign-ins" },
-  "admin.denied": { label: "Admin routes tried with an everyday key" },
+  "admin.denied": { label: "Admin routes tried without the rights" },
   "admin.changed": {
     label: "Admin changes",
     warning: "Admin keys, API keys and settings changed",
   },
   "token.changed": { label: "User tokens changed", warning: "Tokens of other users changed" },
+  "admin.opened": { label: "Admin pages opened by service admins" },
   "invite.refused": { label: "Refused invites" },
   "invite.used": { label: "Invites used", warning: "Admin invites used" },
   "invite.created": { label: "Invites created", warning: "Admin invites created" },
@@ -30,6 +32,8 @@ export const KINDS: Record<AuditKind, { label: string; warning?: string }> = {
   "tunnel.refused": { label: "Refused tunnel targets" },
   "guard.blocked": { label: "Blocked web requests" },
   "access.refused": { label: "Refused model requests" },
+  "limit.used_up": { label: "Monthly limits used up" },
+  "limit.warning": { label: "Monthly limits at their warning level" },
   "login.preauth_dropped": { label: "Dropped before sign-in" },
   "connection.closed": { label: "Closed connections" },
   "audit.purged": { label: "Audit log purges" },
@@ -71,6 +75,12 @@ const REFUSED: Words<"login.refused", "reason"> = {
   wrong_user: "the key belongs to another user",
   user_disabled: "the user is disabled",
   too_many_connections: "the key has too many open connections",
+  unknown_tenant: "the organization does not exist",
+  tenant_suspended: "the organization is suspended",
+  tenant_ended: "the organization's end date has passed",
+  access_ended: "the user's access has ended",
+  tenant_connections: "the organization has too many open connections",
+  not_an_admin_key: "a service admin needs an admin key",
 };
 
 const DROPPED: Words<"login.preauth_dropped", "reason"> = {
@@ -85,6 +95,9 @@ const CLOSED: Words<"connection.closed", "reason"> = {
   disabled: "the user was disabled",
   key_removed: "the key was removed or changed",
   shutdown: "the server shut down",
+  tenant_suspended: "the organization was suspended",
+  tenant_ended: "the organization's end date passed",
+  access_ended: "the user's access ended",
 };
 
 const INVITE: Words<"invite.refused", "reason"> = {
@@ -93,6 +106,13 @@ const INVITE: Words<"invite.refused", "reason"> = {
   expired: "expired",
   user_disabled: REFUSED.user_disabled,
   rate_limited: "too many attempts",
+  unknown_tenant: REFUSED.unknown_tenant,
+  tenant_suspended: REFUSED.tenant_suspended,
+  tenant_ended: REFUSED.tenant_ended,
+  full: "all seats are used",
+  closed: "the code was closed",
+  name_taken: "the username is taken",
+  quota: "the organization has as many users as it may have",
 };
 
 const ACCESS: Words<"access.refused", "reason"> = {
@@ -103,6 +123,7 @@ const ACCESS: Words<"access.refused", "reason"> = {
   streams: "too many requests running",
   endpoint_busy: "all endpoints busy",
   no_token: "the user's own token is missing",
+  monthly_limit: "a monthly limit is used up",
 };
 
 const GUARD: Words<"guard.blocked", "reason"> = {
@@ -128,6 +149,11 @@ const MERGED: Partial<
   "access.refused": ["refused model request", "refused model requests", ACCESS],
 };
 
+const SOURCE: Words<"limit.warning", "source"> = {
+  policy: "policy block",
+  assignment: "provider",
+};
+
 const clock = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
@@ -144,6 +170,9 @@ const OBJECTS: Words<"admin.changed" | "token.changed", "object"> = {
   price: "prices of",
   policy: "policy",
   setting: "settings",
+  tenant: "organization",
+  assignment: "assignment",
+  seat_invite: "seat code",
   token: "token",
 };
 
@@ -211,8 +240,9 @@ const newHost = (value: unknown) => `user tokens of the provider ${word(NEW_HOST
 function field(key: string, value: unknown): string {
   if (typeof value === "string") return whole(value);
   if (key === "public_address" && value === null) return "the config file's value";
-  return key.startsWith("price_") && typeof value === "number"
-    ? `$${formatMicroUsd(value)}`
+  if (key === "ends_at" && value !== null) return number(value, formatDate);
+  return (key.startsWith("price_") || key === "budget") && typeof value === "number"
+    ? formatUsd(value)
     : show(value, Infinity);
 }
 
@@ -269,8 +299,8 @@ function difference(key: string, before: unknown, after: unknown): string {
       : `link ${whole(before)} → ${whole(after)}`;
   }
   if (type === "block") return block(before as AuditedBlock, after as AuditedBlock);
-  // Up to 1,000 characters; the details of the entry have both texts.
-  if (key === "description") return "description changed";
+  // A description is long, and contact data is not in the log.
+  if (["description", "company", "contact", "email", "note"].includes(key)) return `${key} changed`;
   if (Array.isArray(before) && Array.isArray(after)) {
     const missing = (from: unknown[], other: unknown[]) =>
       from.filter((value) => !other.some((o) => isSame(o, value))).map(item);
@@ -334,6 +364,8 @@ export function sentence(event: AuditEvent): string {
     return `Unrecognised event ${quote(kind)}${by}${on}${from}`;
   }
   const admin = detail.is_admin === true ? "admin " : "";
+  const seatCode =
+    detail.seat_invite === undefined ? null : `seat code ${quote(detail.seat_invite)}`;
   switch (kind) {
     case "login.accepted": {
       const key = admin && " with an admin key";
@@ -362,26 +394,51 @@ export function sentence(event: AuditEvent): string {
       return `Refused ${who ?? "a client"}${from} ${asked}`;
     }
     case "invite.created":
+      if (seatCode) return `${who} created ${seatCode} with ${number(detail.seats, formatCount)} seats`;
       return who === null
         ? `An ${admin}invite for ${quote(target)} was created on the server host`
         : `${who} created an ${admin}invite for ${quote(target)}`;
     case "invite.used":
-      return `An ${admin}invite for ${quote(target)} was used${from}`;
+      return seatCode
+        ? `${quote(target)} joined with ${seatCode} of ${show(detail.created_by)}${from}`
+        : `An ${admin}invite for ${quote(target)} was used${from}`;
     case "invite.refused": {
-      const invite = target === null ? "an invite" : `the ${admin}invite for ${quote(target)}`;
-      return `Refused ${invite}${from}: ${word(INVITE, detail.reason)}`;
+      const whom = target === null ? "" : ` for ${quote(target)}`;
+      const invite = seatCode ?? (target === null ? "an invite" : `the ${admin}invite`);
+      return `Refused ${invite}${whom}${from}: ${word(INVITE, detail.reason)}`;
     }
     case "guard.blocked": {
       const value = detail.value === undefined ? "" : ` ${quote(detail.value)}`;
       return `Blocked a request${by}${from}: ${word(GUARD, detail.reason)}${value}`;
     }
-    case "admin.denied":
-      return `${who}${from} tried an admin route with an everyday key: “${show(detail.method)} ${show(detail.path)}”`;
+    case "admin.denied": {
+      const isOfService = /^\/gatekeeper\/(api\/)?service(\/|$)/.test(String(detail.path));
+      const tried = isOfService
+        ? "a route of service admins without being one"
+        : "an admin route without an admin key";
+      return `${who}${from} tried ${tried}: “${show(detail.method)} ${show(detail.path)}”`;
+    }
     case "admin.changed":
     case "token.changed":
-      return changed(event, who ?? "The server host");
+      // Only a join with a seat code has a key but no user.
+      return changed(event, who ?? (event.key_fingerprint === null ? "The server host" : "A seat code"));
     case "access.refused":
       return `Refused ${who}${from} the model ${quote(target)}: ${word(ACCESS, detail.reason)}`;
+    case "admin.opened":
+      return `${who} opened the admin pages${from}`;
+    case "limit.warning":
+    case "limit.used_up": {
+      const amounts = monthlyAmounts(detail.limit);
+      const { unit } = amounts;
+      const used = number(detail.used, amounts.used);
+      const amount = number(detail.amount, amounts.format);
+      const state = STATES[kind === "limit.used_up" ? "used_up" : "warning"].alert.says;
+      const isShared = detail.shared !== false;
+      const all = detail.source === "assignment" ? "The organization's" : "The group's";
+      const owner = isShared ? all : `${who}'s`;
+      const cause = isShared && who !== null ? ` after a request${by}` : "";
+      return `${owner} monthly ${word(MONTHLY_KINDS, detail.limit)} of the ${word(SOURCE, detail.source)} ${quote(target)} ${state}${cause}: ${used} of ${amount}${unit} used in ${show(detail.month)}`;
+    }
     case "audit.purged":
       return `Retention removed ${number(detail.entries, formatCount)} audit entries, up to #${number(detail.anchor, String)}, dated ${number(detail.from, formatDate)} to ${number(detail.to, formatDate)}`;
   }

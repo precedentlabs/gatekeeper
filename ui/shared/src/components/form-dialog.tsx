@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./dialog";
 import { ActionFooter, useDialogAction } from "./dialog-action";
@@ -12,6 +12,8 @@ type FormDialogProps = {
   onSubmit: () => Promise<unknown>;
   onClose: () => void;
   className?: string;
+  /** What the message of a failed submit is about, such as a pasted text; it goes when this changes. */
+  errorFor?: string;
   children: ReactNode;
 };
 
@@ -23,9 +25,15 @@ export function FormDialog({
   onSubmit,
   onClose,
   className,
+  errorFor,
   children,
 }: FormDialogProps) {
-  const { pending, error, run } = useDialogAction(onSubmit, onClose);
+  const { pending, error, run, reset } = useDialogAction(onSubmit, onClose);
+  const [about, setAbout] = useState(errorFor);
+  if (about !== errorFor) {
+    setAbout(errorFor);
+    reset();
+  }
 
   return (
     <Dialog open onOpenChange={(open) => !open && !pending && onClose()}>

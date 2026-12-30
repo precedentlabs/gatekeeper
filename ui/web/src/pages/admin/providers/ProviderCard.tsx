@@ -20,11 +20,11 @@ import {
   useDiscoverEndpoint,
   useTestEndpoint,
 } from "../../../api/providers";
+import { useIsService } from "../../../api/scope";
 import { ConfirmButton } from "@gatekeeper/shared/components/confirm-button";
 import { KINDS } from "./endpoint";
 import type { ModelTarget } from "./ModelDialog";
 import { UnpricedTag } from "./PriceInput";
-import { servedBy } from "./publish";
 
 /** Runs a discovery and says what came of it. */
 export function useDiscovery() {
@@ -111,6 +111,7 @@ export function ProviderCard({
   const test = useTestEndpoint();
   const discovery = useDiscovery();
   const discovered = unused(provider, models);
+  const isOfService = useIsService();
 
   function runTest({ id, name }: Endpoint) {
     test.mutateAsync(id).then(
@@ -132,7 +133,7 @@ export function ProviderCard({
       display_name,
       description,
       published: false,
-      endpoints: servedBy(endpoints),
+      endpoints,
     });
 
   return (
@@ -161,7 +162,7 @@ export function ProviderCard({
           label="Delete"
           name={`Delete provider ${provider.name}`}
           title="Delete provider"
-          description={`${provider.name} with its endpoints, models, prices and policy blocks is removed.`}
+          description={`${provider.name} with its endpoints, ${isOfService ? "models and prices" : "models, prices and policy blocks"} is removed.`}
           action="Delete provider"
           onConfirm={() => removeProvider.mutateAsync(provider.id)}
         />
@@ -243,7 +244,7 @@ export function ProviderCard({
                       label="Delete"
                       name={`Delete endpoint ${endpoint.name}`}
                       title="Delete endpoint"
-                      description={`${endpoint.name} leaves every model it serves, with its prices for them.`}
+                      description={`${endpoint.name} leaves every model it serves.`}
                       action="Delete endpoint"
                       onConfirm={() => removeEndpoint.mutateAsync(endpoint.id)}
                     />
@@ -289,7 +290,7 @@ export function ProviderCard({
                       <Badge tone={model.published ? "success" : "neutral"}>
                         {model.published ? "published" : "not published"}
                       </Badge>
-                      {model.endpoints.some((e) => e.unpriced) && <UnpricedTag />}
+                      {model.unpriced && <UnpricedTag />}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -315,7 +316,7 @@ export function ProviderCard({
                         label="Delete"
                         name={`Delete model ${model.public_name}`}
                         title="Delete model"
-                        description={`${model.public_name}, its prices and its policy blocks are removed.`}
+                        description={`${model.public_name}${isOfService ? " and its prices" : ", its prices and its policy blocks"} are removed.`}
                         action="Delete model"
                         onConfirm={() => removeModel.mutateAsync(model.id)}
                       />

@@ -143,6 +143,67 @@
         { "kind": "model", "name": "qwen3-coder", "x": 640, "y": 0, "settings": {} }
       ],
       "links": [["eval-runner", "On-premises"], ["On-premises", "qwen3-coder"]]
+    },
+    {
+      "name": "Marketing drafts",
+      "blocks": [
+        { "kind": "group", "name": "Marketing", "x": 0, "y": 0, "settings": { "rpm": 20 } },
+        { "kind": "provider", "name": "GPU cloud", "x": 320, "y": 0, "settings": {} },
+        { "kind": "model", "name": "mistral-small", "x": 640, "y": 0, "settings": {} }
+      ],
+      "links": [["Marketing", "GPU cloud"], ["GPU cloud", "mistral-small"]]
     }
-  ]
+  ],
+  "service": {
+    "endpoints": [
+      {
+        "provider": "GPU cloud", "name": "cloud-01", "kind": "vllm", "auth_style": "bearer",
+        "apis": ["chat", "responses", "messages"], "weight": 1, "max_running": 16
+      }
+    ],
+    "models": [
+      {
+        "provider": "GPU cloud", "name": "glm-4.6", "display_name": "GLM 4.6",
+        "description": "Long answers and code",
+        "upstream_name": "zai-org/GLM-4.6", "endpoints": ["cloud-01"],
+        "prices": [600000, 110000, 0, 2200000]
+      },
+      {
+        "provider": "GPU cloud", "name": "mistral-small", "display_name": "Mistral Small",
+        "description": "Quick answers and drafts",
+        "upstream_name": "mistralai/Mistral-Small", "endpoints": ["cloud-01"],
+        "prices": [100000, 10000, 0, 300000]
+      }
+    ]
+  },
+  "assignments": [
+    ["acme", {
+      "models": "all", "rpm": 120, "concurrency": 12, "class": "high", "warn_percent": 80,
+      "budget": 100000000, "tokens_in": "unlimited", "tokens_out": "unlimited"
+    }],
+    ["lakeside", {
+      "models": "all", "rpm": 60, "concurrency": 4, "class": "normal", "warn_percent": 75,
+      "budget": 8000000, "tokens_in": "unlimited", "tokens_out": 10000000
+    }]
+  ],
+  "school": {
+    "people": [
+      { "username": "vera.lind", "name": "Vera Lind", "group": "Teachers", "requests": 30 },
+      { "username": "noah.brandt", "name": "Noah Brandt", "group": "Course", "requests": 60 },
+      { "username": "mila.horvat", "name": "Mila Horvat", "group": "Course", "requests": 45 },
+      { "username": "samir.haddad", "name": "Samir Haddad", "group": "Course", "requests": 35 }
+    ],
+    "groups": ["Teachers", "Course"],
+    "policies": [
+      {
+        "name": "Lessons",
+        "blocks": [
+          { "kind": "group", "name": "Teachers", "x": 0, "y": 0, "settings": {} },
+          { "kind": "group", "name": "Course", "x": 0, "y": 216, "settings": { "rpm": 10, "tokens_out": 1000000 } },
+          { "kind": "provider", "name": "GPU cloud", "x": 320, "y": 108, "settings": { "all_models": true } }
+        ],
+        "links": [["Teachers", "GPU cloud"], ["Course", "GPU cloud"]]
+      }
+    ]
+  }
 }

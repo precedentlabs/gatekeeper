@@ -9,33 +9,32 @@ import type {
   UserUpdate,
 } from "@gatekeeper/shared/api";
 
-import { api } from "./client";
-import { useGet, useWrite } from "./query";
+import { useAdminGet, useAdminWrite } from "./query";
 
-export const useUsers = () => useGet<User[]>("admin/users");
+export const useUsers = () => useAdminGet<User[]>("users");
 
 export const useCreateUser = () =>
-  useWrite((body: UserCreate) => api.post<User>("admin/users", body));
+  useAdminWrite((api, body: UserCreate) => api.post<User>("users", body));
 
 export const useUpdateUser = () =>
-  useWrite(({ id, ...body }: UserUpdate & { id: number }) =>
-    api.put<User>(`admin/users/${id}`, body),
+  useAdminWrite((api, { id, ...body }: UserUpdate & { id: number }) =>
+    api.put<User>(`users/${id}`, body),
   );
 
-export const useDeleteUser = () => useWrite((id: number) => api.delete(`admin/users/${id}`));
+export const useDeleteUser = () => useAdminWrite((api, id: number) => api.delete(`users/${id}`));
 
-export const useUserKeys = (userId: number) => useGet<UserKey[]>(`admin/users/${userId}/keys`);
+export const useUserKeys = (userId: number) => useAdminGet<UserKey[]>(`users/${userId}/keys`);
 
 export const useCreateUserKey = (userId: number) =>
-  useWrite((body: UserKeyCreate) => api.post<UserKey>(`admin/users/${userId}/keys`, body));
+  useAdminWrite((api, body: UserKeyCreate) => api.post<UserKey>(`users/${userId}/keys`, body));
 
 export const useUpdateUserKey = (userId: number) =>
-  useWrite(({ id, ...body }: UserKeyUpdate & { id: number }) =>
-    api.put<UserKey>(`admin/users/${userId}/keys/${id}`, body),
+  useAdminWrite((api, { id, ...body }: UserKeyUpdate & { id: number }) =>
+    api.put<UserKey>(`users/${userId}/keys/${id}`, body),
   );
 
 export const useDeleteUserKey = (userId: number) =>
-  useWrite((id: number) => api.delete(`admin/users/${userId}/keys/${id}`));
+  useAdminWrite((api, id: number) => api.delete(`users/${userId}/keys/${id}`));
 
 export const useCreateInvite = (userId: number) =>
-  useWrite((body: InviteCreate) => api.post<InviteCreated>(`admin/users/${userId}/invites`, body));
+  useAdminWrite((api, body: InviteCreate) => api.post<InviteCreated>(`users/${userId}/invites`, body));

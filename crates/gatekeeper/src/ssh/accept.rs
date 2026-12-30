@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use russh::{Disconnect, server::start_stream};
 use serde_json::Map;
@@ -17,16 +18,18 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::task::TaskTracker;
+use tracing::Instrument as _;
 
 use super::{Channels, Handler, Login, Server};
 use crate::{
     attempts::network,
     audit::{Actor, Event, Kind, REASON, Severity},
-    store::keys,
+    store::{keys, users::Barred},
 };
 
-const MAX_UNAUTHENTICATED: usize = 64;
-const MAX_UNAUTHENTICATED_PER_IP: usize = 8;
+/// The clients of a class all join at the same moment, from one address.
+const MAX_UNAUTHENTICATED: usize = 256;
+const MAX_UNAUTHENTICATED_PER_IP: usize = 32;
 
 /// How long a connection that has to end may take to say goodbye.
 const DISCONNECT_GRACE: Duration = Duration::from_millis(500);
@@ -109,7 +112,7 @@ impl Drop for Permit {
 
 impl Server {
     fn dropped_before_login(&self, ip: IpAddr, reason: &'static str) {
-        self.state.audit.note(&Event {
+        self.tenants.service.state.note(&Event {
             kind: Kind::LoginPreauthDropped,
             severity: Severity::Info,
             actor: Actor {
@@ -126,7 +129,8 @@ impl Server {
 enum End {
     Client,
     Keepalive,
-    /// The user was disabled, or the key deleted or changed.
+    /// The tenant was suspended or is over, the user was disabled or is past the end date, or the
+    /// key was deleted or changed.
     Revoked,
     Shutdown,
 }
@@ -156,7 +160,8 @@ impl Connection {
         // The session is dropped, so nothing can open another channel.
         self.channels.close().await;
         if let Some((login, end)) = login {
-            self.closed(&login, end).await;
+            let span = login.state.span();
+            self.closed(&login, end).instrument(span).await;
         }
     }
 
@@ -226,7 +231,7 @@ impl Connection {
     }
 
     async fn closed(&self, login: &Login, end: End) {
-        let state = &self.server.state;
+        let state = &login.state;
         let reason = match end {
             End::Client => "client",
             End::Keepalive => "keepalive",
@@ -234,9 +239,16 @@ impl Connection {
             End::Revoked => {
                 let fingerprint = Arc::clone(&login.identity.key_fingerprint);
                 let owner = state.db.read(move |conn| keys::owner(conn, &fingerprint));
-                match owner.await {
-                    Ok(Some(owner)) if !owner.enabled => "disabled",
-                    _ => "key_removed",
+                let now = Timestamp::now();
+                let owner = owner.await.ok().flatten();
+                match (
+                    state.refusal(now),
+                    owner.and_then(|owner| owner.barred(now)),
+                ) {
+                    (Some(refusal), _) => refusal.reason(),
+                    (None, Some(Barred::Disabled)) => "disabled",
+                    (None, Some(Barred::AccessEnded)) => "access_ended",
+                    (None, None) => "key_removed",
                 }
             }
         };
@@ -265,12 +277,12 @@ mod tests {
     fn unauthenticated_connections_are_limited_by_ip_and_in_total() {
         let preauth = Arc::default();
         let take = |last| Permit::take(&preauth, IpAddr::from([192, 0, 2, last]));
-        let mut permits: Vec<_> = (0..8).map(|_| take(1).expect("below the limit")).collect();
+        let mut permits: Vec<_> = (0..32).map(|_| take(1).expect("below the limit")).collect();
         assert_eq!(take(1).err(), Some("ip_limit"));
         permits.pop();
         permits.push(take(1).expect("a place is free again"));
 
-        permits.extend((8..64).map(|n| take(n / 8 + 1).expect("below the limit")));
+        permits.extend((32..=255).map(|n| take(n / 32 + 1).expect("below the limit")));
         assert_eq!(take(1).err(), Some("ip_limit"));
         assert_eq!(take(9).err(), Some("total_limit"));
         drop(permits);
@@ -278,7 +290,7 @@ mod tests {
 
         // The interface half of an IPv6 address is the client's to choose.
         let take = |ip: &str| Permit::take(&preauth, ip.parse().expect("an IP"));
-        let permits: Vec<_> = (0..8)
+        let permits: Vec<_> = (0..32)
             .map(|n| take(&format!("2001:db8::{n}:1")).expect("below the limit"))
             .collect();
         assert_eq!(take("2001:db8::ffff:0:0:1").err(), Some("ip_limit"));

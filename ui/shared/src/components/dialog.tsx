@@ -103,7 +103,7 @@ export function DialogContent({ className, ...props }: ComponentProps<typeof Pri
 }
 
 export function DialogTitle({ className, ...props }: ComponentProps<typeof Primitive.Title>) {
-  return <Primitive.Title className={cn("pr-8 text-title font-semibold", className)} {...props} />;
+  return <Primitive.Title className={cn("pr-8 text-title font-semibold wrap-anywhere", className)} {...props} />;
 }
 
 export function DialogDescription({

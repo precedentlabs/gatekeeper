@@ -6,6 +6,7 @@ use http::HeaderValue;
 use jiff::Timestamp;
 use rusqlite::{Statement, Transaction, named_params};
 
+use super::monthly_use::{self, Additions, Charged};
 use crate::{
     audit,
     catalog::{Endpoint, Model},
@@ -19,11 +20,11 @@ pub const COUNT_TOKENS: &str = "count_tokens";
 const INSERT: &str = "INSERT INTO usage (ts, user_id, username, key_id, model_id, model_name, \
     provider_name, endpoint_id, endpoint_name, api, status, error_code, queued_ms, duration_ms, \
     ttfb_ms, tok_in, tok_cache_read, tok_cache_write, tok_out, cost_nusd, estimated, conn_id, ip, \
-    user_agent, bytes_in, bytes_out) \
+    user_agent, bytes_in, bytes_out, global) \
     VALUES (:ts, :user_id, :username, :key_id, :model_id, :model_name, :provider_name, \
     :endpoint_id, :endpoint_name, :api, :status, :error_code, :queued_ms, :duration_ms, :ttfb_ms, \
     :tok_in, :tok_cache_read, :tok_cache_write, :tok_out, :cost_nusd, :estimated, :conn_id, :ip, \
-    :user_agent, :bytes_in, :bytes_out)";
+    :user_agent, :bytes_in, :bytes_out, :global)";
 
 /// A request that was let through, at its end.
 pub struct Completion {
@@ -49,14 +50,19 @@ pub struct Completion {
     /// Of the bodies.
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// What it counted toward the monthly limits.
+    pub charged: Charged,
 }
 
 pub fn insert(transaction: &Transaction<'_>, completions: &[Completion]) -> rusqlite::Result<()> {
     let mut statement = transaction.prepare_cached(INSERT)?;
+    let mut additions = Additions::default();
     for completion in completions {
         insert_one(&mut statement, completion)?;
+        additions.add(&completion.charged);
+        monthly_use::audit_crossed(transaction, completion)?;
     }
-    Ok(())
+    additions.write(transaction)
 }
 
 fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlite::Result<()> {
@@ -67,7 +73,9 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
         usage,
         ..
     } = completion;
-    let endpoint = endpoint.as_deref();
+    let is_global = model.global.is_some();
+    // The tenant may not know which endpoints the service has.
+    let endpoint = endpoint.as_deref().filter(|_| !is_global);
     let user_agent = completion.user_agent.as_ref();
     let user_agent =
         user_agent.map(|value| audit::clean(&String::from_utf8_lossy(value.as_bytes())));
@@ -98,12 +106,13 @@ fn insert_one(statement: &mut Statement<'_>, completion: &Completion) -> rusqlit
         ":user_agent": user_agent,
         ":bytes_in": saturated(completion.bytes_in),
         ":bytes_out": saturated(completion.bytes_out),
+        ":global": is_global,
     })?;
     Ok(())
 }
 
 /// Token counts are whatever the upstream says, and SQLite has no unsigned numbers.
-fn saturated(count: u64) -> i64 {
+pub(super) fn saturated(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
@@ -114,13 +123,14 @@ fn millis(duration: Duration) -> i64 {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use crate::store::testing::NOW;
+    use crate::{prices::Prices, realm::Realm, store::testing::NOW};
 
     /// A chat request of bob that no endpoint was asked for.
     pub fn completion() -> Completion {
         Completion {
             ts: NOW,
             identity: Identity {
+                realm: Realm::Tenant(1),
                 user_id: 1,
                 username: "bob".into(),
                 key_id: 2,
@@ -137,7 +147,9 @@ pub mod testing {
                 description: "".into(),
                 provider: "p".into(),
                 per_user_token: false,
-                routes: Vec::new(),
+                prices: Prices::default(),
+                routes: Arc::default(),
+                global: None,
             }),
             endpoint: None,
             api: "chat",
@@ -152,6 +164,7 @@ pub mod testing {
             user_agent: None,
             bytes_in: 6,
             bytes_out: 7,
+            charged: Charged::default(),
         }
     }
 }
@@ -181,7 +194,10 @@ mod tests {
         };
         let line = write(&db, move |t| {
             insert(t, &[completion])?;
-            Ok(Stream::Usage.lines_after(t, 0)?.expect("a record").lines)
+            Ok(Stream::Usage
+                .lines_after(t, None, 0)?
+                .expect("a record")
+                .lines)
         });
         let line = line.await.expect("stored");
         let line: serde_json::Value = serde_json::from_slice(&line).expect("JSON");

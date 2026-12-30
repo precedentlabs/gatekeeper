@@ -11,8 +11,8 @@ import {
 import { ChevronRight } from "lucide-react";
 import { type ReactNode, memo, useState } from "react";
 
-import { BlockIcon } from "./blocks/BlockIcon";
-import { type Catalog, publishedModels } from "./catalog";
+import { BlockIcon, ServiceMark } from "./blocks/BlockIcon";
+import { type Catalog, grantableModels } from "./catalog";
 import { type Graph, addError } from "./graph";
 
 /** The drag data type of a palette item: a `BlockTarget` as JSON. */
@@ -36,7 +36,8 @@ export const Palette = memo(function Palette({ graph, catalog, onAdd, className 
   const users = [...catalog.users.values()].filter((u) => matches(u.username, u.display_name));
   const groups = [...catalog.groups.values()].filter((g) => matches(g.name));
   const providers = [...catalog.providers.values()].flatMap((provider) => {
-    const models = publishedModels(catalog, provider.id);
+    if (provider.withheld) return [];
+    const models = grantableModels(catalog, provider.id);
     if (matches(provider.name)) return [{ provider, models }];
     const found = models.filter((m) => matches(m.public_name, m.display_name));
     return found.length > 0 ? [{ provider, models: found }] : [];
@@ -48,7 +49,13 @@ export const Palette = memo(function Palette({ graph, catalog, onAdd, className 
     setCollapsed(next);
   }
 
-  const item = (key: string, target: BlockTarget, name: string, chevron?: ReactNode) => {
+  const item = (
+    key: string,
+    target: BlockTarget,
+    name: string,
+    global?: true,
+    chevron?: ReactNode,
+  ) => {
     const reason = addError(graph, target, catalog);
     return (
       <CommandItem
@@ -71,7 +78,10 @@ export const Palette = memo(function Palette({ graph, catalog, onAdd, className 
       >
         {chevron}
         <BlockIcon kind={target.kind} />
-        <span className="truncate">{name}</span>
+        <span className="min-w-0">
+          <span className="block truncate">{name}</span>
+          {global && <ServiceMark className="block" />}
+        </span>
       </CommandItem>
     );
   };
@@ -119,6 +129,7 @@ export const Palette = memo(function Palette({ graph, catalog, onAdd, className 
                   `provider/${provider.id}`,
                   { kind: "provider", provider_id: provider.id },
                   provider.name,
+                  provider.global,
                   <span
                     aria-hidden
                     className="-m-1 cursor-pointer p-1"
@@ -135,6 +146,7 @@ export const Palette = memo(function Palette({ graph, catalog, onAdd, className 
                     `model/${model.id}`,
                     { kind: "model", model_id: model.id },
                     model.public_name,
+                    model.global,
                   ),
                 ),
               ];

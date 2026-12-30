@@ -1,7 +1,11 @@
 {
+  "role": "admin",
   "user_id": 1,
   "username": "alice",
   "display_name": "Alice Martin",
-  "is_admin_key": true,
-  "key_id": 2
+  "key_id": 2,
+  "organization": {
+    "slug": "acme",
+    "name": "ACME"
+  }
 }

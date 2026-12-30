@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod connections;
 pub mod error;
+pub mod notices;
 pub mod secrets;
 pub mod tray;
 pub mod window;
@@ -19,12 +20,16 @@ use std::{
 use anyhow::Context as _;
 use clap::Parser;
 use gk_client::profile::default_dir;
+use gk_proto::{limits::MonthlyLimit, login};
 use tauri::{AppHandle, Emitter as _, Manager as _, RunEvent};
-use tokio::{sync::mpsc, time::timeout};
+use tauri_plugin_notification::NotificationExt as _;
+use tokio::{sync::mpsc, task::block_in_place, time::timeout};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
     connections::{Change, Connections},
+    error::AppError,
+    notices::Notices,
     tray::Tray,
 };
 
@@ -68,6 +73,7 @@ fn main() -> anyhow::Result<()> {
         .or_else(default_dir)
         .context("finding the configuration folder: this user has no home folder")?;
     let (changes, changed) = mpsc::channel(CHANGES);
+    let notices = Notices::open(&dir);
 
     let app = tauri::Builder::default()
         // First, so that a second start ends before it does anything.
@@ -81,6 +87,7 @@ fn main() -> anyhow::Result<()> {
         )
         .plugin(window::navigation_guard())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
                 .open_js_links_on_click(false)
@@ -103,7 +110,7 @@ fn main() -> anyhow::Result<()> {
         .setup(move |app| {
             let tray = Tray::new(app.handle())?;
             // Detached: both run until the app exits.
-            tauri::async_runtime::spawn(follow(app.handle().clone(), tray, changed));
+            tauri::async_runtime::spawn(follow(app.handle().clone(), tray, notices, changed));
             tauri::async_runtime::spawn(start(app.handle().clone()));
             if args.background {
                 window::put_away(app.handle());
@@ -145,8 +152,14 @@ async fn start(app: AppHandle) {
     }
 }
 
-/// Brings every change to the window and the tray.
-async fn follow(app: AppHandle, mut tray: Tray, mut changed: mpsc::Receiver<Change>) {
+/// Brings every change to the window and the tray, and what a user must know of monthly limits to
+/// the system's notifications.
+async fn follow(
+    app: AppHandle,
+    mut tray: Tray,
+    mut notices: Notices,
+    mut changed: mpsc::Receiver<Change>,
+) {
     let connections = app.state::<Connections>();
     loop {
         match connections.list().await {
@@ -167,9 +180,33 @@ async fn follow(app: AppHandle, mut tray: Tray, mut changed: mpsc::Receiver<Chan
                 }
             }
             Some(Change::Profiles) => {}
+            Some(Change::Limits { id, limits }) => {
+                if let Err(error) = notify(&app, &mut notices, &id, &limits).await {
+                    tracing::warn!(%error, "the monthly limits of a connection were not checked");
+                }
+            }
             None => break,
         }
     }
+}
+
+/// Shows notifications of the `limits` of the connection `id` that are due.
+async fn notify(
+    app: &AppHandle,
+    notices: &mut Notices,
+    id: &str,
+    limits: &[MonthlyLimit],
+) -> Result<(), AppError> {
+    let profile = app.state::<Connections>().profile(id).await?;
+    let tenant = login::parse(&profile.username).map_or("", |(tenant, _)| tenant);
+    let due = block_in_place(|| notices.due(&profile.host_fingerprint, tenant, limits));
+    for (title, text) in notices::notifications(&due, tenant) {
+        let notification = app.notification().builder().title(title).body(text);
+        if let Err(error) = notification.show() {
+            tracing::warn!(%error, "a notification could not be shown");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

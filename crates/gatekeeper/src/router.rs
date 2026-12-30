@@ -2,16 +2,19 @@
 
 use std::sync::Arc;
 
-use axum::{Router, middleware};
+use axum::{Router, middleware, routing::any};
 
-use crate::{api, error::ApiError, guard, proxy, skill, state::AppState, web};
+use crate::{api, error::ApiError, guard, proxy, realm::Realm, skill, state::AppState, web};
 
 pub fn new(state: Arc<AppState>) -> Router {
     let routes = Router::new()
         .merge(api::routes(&state))
-        .merge(proxy::routes())
-        .merge(skill::routes())
         .merge(web::routes());
+    let routes = match state.realm {
+        // A service admin has no models. The web UI would answer the path of the skill.
+        Realm::Service => routes.route(skill::PATH, any(async || ApiError::NotFound)),
+        Realm::Tenant(_) => routes.merge(proxy::routes()).merge(skill::routes()),
+    };
     guarded(routes, Arc::clone(&state)).with_state(state)
 }
 

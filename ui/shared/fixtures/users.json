@@ -5,6 +5,7 @@
     "display_name": "Alice Martin",
     "enabled": true,
     "created_at": 1796120000000,
+    "ends_at": null,
     "group_ids": [
       1
     ]
@@ -15,6 +16,7 @@
     "display_name": "Bob Keller",
     "enabled": true,
     "created_at": 1796206400000,
+    "ends_at": null,
     "group_ids": [
       1,
       2
@@ -26,6 +28,7 @@
     "display_name": "Carol Weiss",
     "enabled": false,
     "created_at": 1796292800000,
+    "ends_at": 1814399999999,
     "group_ids": []
   }
 ]

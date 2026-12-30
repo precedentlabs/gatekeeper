@@ -10,14 +10,17 @@ use foldhash::HashMap;
 use gethostname::gethostname;
 use gk_client::{
     ClientError,
-    join::{NewProfile, join},
+    join::{NewProfile, default_name, join, look_up},
     keys::load_key,
+    limits::LimitsWatch,
     profile::{Profile, Profiles},
     tunnel::{Tunnel, TunnelState},
 };
 use gk_proto::{
     invite::{Invite, is_valid_address},
-    username,
+    join::Person,
+    limits::MonthlyLimit,
+    login, username,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -43,8 +46,8 @@ pub struct Status {
 #[derive(Serialize)]
 pub struct Connection {
     pub profile: Profile,
-    /// The base URL to enter in a client program.
-    url: String,
+    /// The base URL to enter in a client program. A service admin, who may use no model, has none.
+    pub url: Option<String>,
     pub status: Status,
 }
 
@@ -52,14 +55,24 @@ pub enum Change {
     Status(Status),
     /// A connection was added, edited or deleted.
     Profiles,
+    /// The monthly limits of a connection, as the server has just sent them.
+    Limits {
+        id: String,
+        limits: Vec<MonthlyLimit>,
+    },
 }
 
 /// What an invite says, for the user to check. The code stays here.
 #[derive(Serialize)]
 pub struct InvitePreview {
+    /// Whose invite it is, as the server says; `None` is the service.
+    organization: Option<String>,
+    /// What to call the connection.
+    name: String,
     server_host: String,
     server_port: u16,
-    username: String,
+    /// The login; `None` for a seat code, whose user says who they are.
+    username: Option<String>,
     host_fingerprint: String,
     is_admin: bool,
     bind_addr: IpAddr,
@@ -71,6 +84,8 @@ pub struct NewConnection {
     invite: Secret,
     name: String,
     passphrase: Option<Secret>,
+    /// Who takes the seat of a seat code.
+    person: Option<Person>,
     remember: bool,
     bind_addr: String,
     bind_port: u16,
@@ -157,13 +172,16 @@ type RunningTunnels = tokio::sync::Mutex<HashMap<String, Running>>;
 
 struct Running {
     tunnel: Tunnel,
-    /// Publishes the states of `tunnel` and ends with it.
+    /// Publishes the states and the monthly limits of `tunnel` and ends with it.
     watcher: JoinHandle<()>,
 }
 
 impl Running {
     fn new(id: String, tunnel: Tunnel, board: Arc<Board>) -> Self {
-        let watcher = tokio::spawn(watch(id, tunnel.state(), board));
+        let (state, limits) = (tunnel.state(), tunnel.limits());
+        let watcher = tokio::spawn(async move {
+            tokio::join!(watch(&id, state, &board), watch_limits(&id, limits, &board));
+        });
         Self { tunnel, watcher }
     }
 
@@ -175,13 +193,20 @@ impl Running {
     }
 }
 
-async fn watch(id: String, mut state: watch::Receiver<TunnelState>, board: Arc<Board>) {
+async fn watch(id: &str, mut state: watch::Receiver<TunnelState>, board: &Board) {
     loop {
         let current = state.borrow_and_update().clone();
-        board.publish(&id, current, false).await;
+        board.publish(id, current, false).await;
         if state.changed().await.is_err() {
             return;
         }
+    }
+}
+
+async fn watch_limits(id: &str, mut watch: LimitsWatch, board: &Board) {
+    while let Some(limits) = watch.next().await {
+        let id = id.to_owned();
+        board.announce(Change::Limits { id, limits }).await;
     }
 }
 
@@ -203,7 +228,8 @@ impl Connections {
             .await?
             .into_iter()
             .map(|profile| Connection {
-                url: format!("{}/v1", profile.base_url(profile.bind_port)),
+                url: (!profile.is_service())
+                    .then(|| format!("{}/v1", profile.base_url(profile.bind_port))),
                 status: self.board.status(&profile.id),
                 profile,
             });
@@ -222,29 +248,46 @@ impl Connections {
         blocking(move || Ok(Profiles::open(&dir)?.list().to_vec())).await
     }
 
+    /// Asks the server whose invite this is. Nothing is registered.
     pub async fn preview(&self, invite: &Secret) -> Result<InvitePreview, AppError> {
         let invite = Invite::decode(invite.as_str())?;
-        let profiles = self.profiles().await?;
-        let is_free = |port: &u16| profiles.iter().all(|profile| profile.bind_port != *port);
-        let default_port = Profile::default_port(invite.is_admin);
+        let preview = Box::pin(look_up(&invite)).await;
+        let preview = preview.map_err(|error| AppError::from_invite_server(&invite.host, error))?;
+        self.offer(invite, preview.organization).await
+    }
+
+    /// The part of [`Self::preview`] that needs no server.
+    async fn offer(
+        &self,
+        invite: Invite,
+        organization: Option<String>,
+    ) -> Result<InvitePreview, AppError> {
+        let dir = self.dir.clone();
+        let name = default_name(&invite);
+        let (username, is_admin) = (invite.login(), invite.is_admin());
+        let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
+            organization,
             bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: (default_port..=u16::MAX)
-                .find(is_free)
-                .unwrap_or(default_port),
+            bind_port,
+            name,
             server_host: invite.host,
             server_port: invite.port,
-            username: invite.username,
+            username,
             host_fingerprint: invite.fingerprint.to_string(),
-            is_admin: invite.is_admin,
+            is_admin,
         })
     }
 
     /// Redeems an invite, saves the connection and starts it. Returns what [`Self::connect`] does.
     pub async fn join(&self, new: NewConnection) -> Result<bool, AppError> {
         let invite = Invite::decode(new.invite.as_str())?;
-        if new.remember && invite.is_admin {
+        if new.remember && invite.is_admin() {
             return Err(AppError::AdminPassphrase);
+        }
+        let person = new.person.as_ref();
+        if person.is_some_and(|person| !username::is_valid(&person.username)) {
+            return Err(AppError::LoginName);
         }
         let computer = gethostname();
         let choice = NewProfile {
@@ -252,12 +295,13 @@ impl Connections {
             name: valid_name(&new.name)?,
             key_name: &computer.to_string_lossy(),
             bind_addr: listen_address(&new.bind_addr, None, new.address_confirmed)?,
-            bind_port: Some(valid_port(new.bind_port)?),
+            bind_port: valid_port(new.bind_port)?,
         };
         // A damaged file has to show before the invite is used up.
         self.profiles().await?;
         let passphrase = new.passphrase.as_ref().map(Secret::as_str);
-        let profile = Box::pin(join(&invite, choice, passphrase)).await?;
+        let joined = Box::pin(join(&invite, choice, new.person, passphrase)).await;
+        let profile = joined.map_err(|error| AppError::from_invite_server(&invite.host, error))?;
         let id = profile.id.clone();
         self.write_joined(profile).await?;
         self.connect(&id, new.passphrase, new.remember).await
@@ -436,9 +480,9 @@ impl ProfileEdit {
             return Err(AppError::Invalid("Enter the server's address and port."));
         }
         let username = self.username.trim();
-        if !username::is_valid(username) {
+        if login::parse(username).is_none() {
             return Err(AppError::Invalid(
-                "A user name has up to 32 lower-case letters, digits, dots, dashes or underscores.",
+                "Enter the user name as organization/name, for example acme/alice.",
             ));
         }
         let saved = Some(old.bind_addr);
@@ -501,11 +545,14 @@ struct Started {
 /// while the key is derived.
 fn start(
     profile: Profile,
-    passphrase: Option<Secret>,
+    mut passphrase: Option<Secret>,
     remember: bool,
 ) -> Result<Option<Started>, AppError> {
     let is_asked = passphrase.is_none();
-    let passphrase = passphrase.or_else(|| remembered(&profile));
+    // The keychain may be locked and wait for the user, so only a key that needs it asks it.
+    if is_asked && needs_passphrase(&profile)? {
+        passphrase = remembered(&profile);
+    }
     let key = match load_key(&profile, passphrase.as_ref().map(Secret::as_str)) {
         // A remembered passphrase no longer fits when the key file was changed.
         Err(ClientError::PassphraseRequired | ClientError::WrongPassphrase) if is_asked => {
@@ -602,7 +649,7 @@ async fn blocking<T: Send + 'static>(
 mod tests {
     use std::time::Duration;
 
-    use gk_proto::{crypto, private_file};
+    use gk_proto::{crypto, invite::InviteFor, private_file};
     use russh::keys::ssh_key::LineEnding;
     use serde_json::{Value, from_value, json, to_string};
     use tokio::{
@@ -634,7 +681,7 @@ mod tests {
                 server_host: "127.0.0.1".to_owned(),
                 server_port: free_port().await,
                 host_fingerprint: fingerprint(),
-                username: "alice".to_owned(),
+                username: "acme/alice".to_owned(),
                 key_path,
                 bind_addr: Ipv4Addr::LOCALHOST.into(),
                 bind_port: free_port().await,
@@ -701,16 +748,20 @@ mod tests {
         from_value(text.into()).expect("a string")
     }
 
-    fn invite(is_admin: bool) -> String {
+    fn invite_for(tenant: &str, kind: InviteFor) -> Invite {
         Invite {
             host: "127.0.0.1".to_owned(),
             port: 1,
             fingerprint: fingerprint(),
-            username: "alice".to_owned(),
+            tenant: tenant.to_owned(),
             code: [7; 32],
-            is_admin,
+            kind,
         }
-        .encode()
+    }
+
+    fn invite(is_admin: bool) -> String {
+        let username = "alice".to_owned();
+        invite_for("acme", InviteFor::Person { username, is_admin }).encode()
     }
 
     fn new_connection(invite: &str, bind_addr: &str, remember: bool) -> NewConnection {
@@ -779,6 +830,14 @@ mod tests {
         assert!(user.only().await.status.passphrase_needed, "forgotten");
         connections.disconnect("user").await;
         assert!(!user.only().await.status.passphrase_needed, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_passphrase_does_not_ask_the_keychain() {
+        let app = App::with_profile(secrets::NEVER_ASKED, false, &key(None)).await;
+        let connected = app.connections.connect(secrets::NEVER_ASKED, None, false);
+        connected.await.expect("the keychain is not asked");
+        assert!(is_active(&app.only().await.status.state));
     }
 
     #[tokio::test]
@@ -934,7 +993,18 @@ mod tests {
         let mut app = App::with_profile("reply", false, &key(Some(PASSPHRASE))).await;
         let connections = &app.connections;
         let text = invite(false);
-        let preview = connections.preview(&secret(&text)).await.expect("valid");
+        // Port 1 answers nobody.
+        let unreachable = connections
+            .preview(&secret(&text))
+            .await
+            .err()
+            .expect("no server");
+        assert!(matches!(unreachable, AppError::Unreachable(_)));
+        let decoded = Invite::decode(&text).expect("valid");
+        let preview = connections
+            .offer(decoded, Some("Acme".to_owned()))
+            .await
+            .expect("readable");
         let wrong = connections
             .connect("reply", Some(secret("wrong horse")), true)
             .await
@@ -956,6 +1026,7 @@ mod tests {
         let status = reached(&mut app.changes, is_reconnecting).await;
         let list = app.connections.list().await.expect("readable");
         let replies = [
+            to_string(&unreachable),
             to_string(&preview),
             to_string(&wrong),
             to_string(&storage),
@@ -1033,6 +1104,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_preview_says_whom_the_invite_names() {
+        let app = App::with_profile("other", false, &key(None)).await;
+        let person = |is_admin| InviteFor::Person {
+            username: "alice".to_owned(),
+            is_admin,
+        };
+        for (tenant, kind, expected) in [
+            ("acme", person(false), (Some("acme/alice"), false)),
+            ("acme", person(true), (Some("acme/alice"), true)),
+            ("acme", InviteFor::Seat, (None, false)),
+            ("service", person(true), (Some("service/alice"), true)),
+        ] {
+            let invite = invite_for(tenant, kind);
+            let preview = app.connections.offer(invite, None).await.expect("readable");
+            let found = (preview.username.as_deref(), preview.is_admin);
+            assert_eq!(found, expected, "{tenant}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seat_code_is_redeemed_by_a_person_with_a_login_name() {
+        let app = App::with_profile("other", false, &key(None)).await;
+        let seat = invite_for("acme", InviteFor::Seat).encode();
+        for (login_name, is_sent) in [("jane.doe", true), ("Jane Doe", false), ("", false)] {
+            let mut new = new_connection(&seat, "127.0.0.1", false);
+            new.person = Some(Person {
+                first_name: "Jane".to_owned(),
+                last_name: "Doe".to_owned(),
+                username: login_name.to_owned(),
+            });
+            let refused = app.connections.join(new).await.expect_err("no server");
+            // Only what passes the checks is on its way to the server, which port 1 is not.
+            let was_sent = matches!(refused, AppError::Unreachable(_));
+            assert_eq!(was_sent, is_sent, "{login_name:?}: {refused}");
+            let was_marked = matches!(refused, AppError::LoginName);
+            assert_eq!(was_marked, !is_sent, "{login_name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_service_admin_has_no_address_for_programs() {
+        let app = App::with_profile("realm", false, &key(None)).await;
+        for (login, has_url) in [
+            ("acme/alice", true),
+            ("service/anna", false),
+            ("services/anna", true),
+        ] {
+            let edit = app.edit(json!({ "username": login })).await;
+            let keep = PassphraseChange::Keep;
+            app.connections.save(edit, keep).await.expect("saved");
+            assert_eq!(app.only().await.url.is_some(), has_url, "{login}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_invite_suggests_a_port_that_no_other_connection_uses() {
         let app = App::with_profile("taken", false, &key(None)).await;
         for (is_admin, taken, expected) in [
@@ -1044,8 +1170,8 @@ mod tests {
             let edit = app.edit(json!({ "bind_port": taken })).await;
             let keep = PassphraseChange::Keep;
             app.connections.save(edit, keep).await.expect("saved");
-            let invite = secret(&invite(is_admin));
-            let preview = app.connections.preview(&invite).await.expect("valid");
+            let invite = Invite::decode(&invite(is_admin)).expect("valid");
+            let preview = app.connections.offer(invite, None).await.expect("readable");
             assert_eq!(
                 preview.bind_port, expected,
                 "admin {is_admin}, {taken} taken"

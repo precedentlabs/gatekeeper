@@ -1,27 +1,21 @@
 // @vitest-environment jsdom
-import type { Settings as Document, SettingsUpdate } from "@gatekeeper/shared/api";
+import type { ServiceSettingsUpdate, Settings as Document, SettingsUpdate } from "@gatekeeper/shared/api";
 import { Toaster } from "@gatekeeper/shared/components/toast";
 import { golden } from "@gatekeeper/shared/fixtures";
-import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { afterEach, expect, test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { API } from "../../../api/client";
 import { respond } from "../../../api/fixtures";
-import { queryClient } from "../../../api/query";
+import type { Base } from "../../../api/scope";
+import { inScope } from "../../../test-queries";
 import { Settings } from "../Settings";
 import { Retention } from "./Retention";
 
-afterEach(() => {
-  cleanup();
-  queryClient.clear();
-  vi.unstubAllGlobals();
-});
-
-const show = (node: ReactNode) =>
-  render(<QueryClientProvider client={queryClient}>{node}</QueryClientProvider>);
+const show = (node: ReactNode, base: Base = "admin/") =>
+  render(node, { wrapper: inScope(base) });
 
 const input = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
 
@@ -30,15 +24,15 @@ const card = (title: string) =>
   within(screen.getByRole("heading", { name: title }).closest("section")!);
 
 test("each card sends only its own fields, and the other's unsaved input stays", async () => {
-  const saved: SettingsUpdate[] = [];
+  const saved: ServiceSettingsUpdate[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (init.method === "PUT") saved.push(JSON.parse(init.body as string));
     return respond(url.slice(API.length), init);
   });
-  const elsewhere = (change: SettingsUpdate) =>
-    respond("admin/settings", { method: "PUT", body: JSON.stringify(change) });
+  const elsewhere = (change: ServiceSettingsUpdate) =>
+    respond("service/settings", { method: "PUT", body: JSON.stringify(change) });
   const user = userEvent.setup();
-  show(<Settings />);
+  show(<Settings />, "service/");
   const type = async (label: string, value: string) => {
     await user.clear(input(label));
     await user.type(input(label), value);
@@ -46,12 +40,12 @@ test("each card sends only its own fields, and the other's unsaved input stays",
   const save = (title: string) => user.click(card(title).getByRole("button", { name: "Save" }));
 
   await screen.findByLabelText("New address");
-  await type("Request records, days", "400");
+  await type("Audit log, days", "400");
   await type("New address", " new.example.com:22 ");
   await save("Public address");
   await waitFor(() => expect(saved).toHaveLength(1));
   await waitFor(() => expect(input("New address").value).toBe("new.example.com:22"));
-  expect(input("Request records, days").value).toBe("400");
+  expect(input("Audit log, days").value).toBe("400");
 
   await type("New address", "typed.example.com:1");
   await save("Retention");
@@ -74,29 +68,28 @@ test("each card sends only its own fields, and the other's unsaved input stays",
 
   expect(saved).toEqual([
     { public_address: "new.example.com:22" },
-    { audit_retention_days: 365, usage_retention_days: 400 },
-    { audit_retention_days: 500, usage_retention_days: 400 },
+    { audit_retention_days: 400 },
+    { audit_retention_days: 500 },
     { public_address: null },
   ]);
   expect(await elsewhere({}).json()).toMatchObject({
     public_address: null,
     audit_retention_days: 700,
-    usage_retention_days: 400,
   });
 });
 
 test("while an address save is under way the field holds, and retention saves at once", async () => {
-  const saved: SettingsUpdate[] = [];
+  const saved: ServiceSettingsUpdate[] = [];
   vi.stubGlobal("fetch", async (_: string, init: RequestInit) => {
     if (init.method === "PUT") {
       saved.push(JSON.parse(init.body as string));
       // The address save is never answered.
       if (saved.length === 1) await new Promise(() => {});
     }
-    return Response.json(golden.settings);
+    return Response.json(golden.service_settings);
   });
   const user = userEvent.setup();
-  show(<Settings />);
+  show(<Settings />, "service/");
 
   await user.type(await screen.findByLabelText("New address"), "0");
   await user.click(card("Public address").getByRole("button", { name: "Save" }));
@@ -106,7 +99,7 @@ test("while an address save is under way the field holds, and retention saves at
   expect(input("New address").value).toBe("gate.example.com:22220");
 
   // A queued save would go out long after its check for periods changed meanwhile.
-  await user.type(input("Request records, days"), "0");
+  await user.type(input("Audit log, days"), "0");
   await user.click(card("Retention").getByRole("button", { name: "Save" }));
   await waitFor(() => expect(saved).toHaveLength(2));
 });
@@ -119,7 +112,7 @@ test.each([
   vi.stubGlobal("fetch", async (_: string, init: RequestInit) =>
     init.method === "PUT"
       ? Response.json({ error: { message } }, { status })
-      : Response.json(golden.settings),
+      : Response.json(golden.service_settings),
   );
   const user = userEvent.setup();
   show(
@@ -127,6 +120,7 @@ test.each([
       <Settings />
       <Toaster />
     </>,
+    "service/",
   );
   const address = await screen.findByLabelText<HTMLInputElement>("New address");
 
@@ -206,4 +200,98 @@ test("a shorter period is confirmed with the server's count, a longer one is sav
   await waitFor(() => expect(input("Request records, days").value).toBe("3650"));
   expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(saved).toHaveLength(2);
+});
+
+test("a warning level from 1 to 99 is saved and nothing else with it", async () => {
+  let stored: Document = golden.settings;
+  const saved: unknown[] = [];
+  let answer = () => {};
+  vi.stubGlobal("fetch", async (_: string, init: RequestInit) => {
+    if (init.method === "PUT") {
+      saved.push(JSON.parse(init.body as string));
+      await new Promise<void>((resolve) => (answer = resolve));
+      stored = { ...stored, ...(saved.at(-1) as SettingsUpdate) };
+    }
+    return Response.json(stored);
+  });
+  const user = userEvent.setup();
+  show(<Settings />);
+  const level = () => input("Warning level, percent");
+  const save = () => card("Warning level").getByRole<HTMLButtonElement>("button", { name: "Save" });
+  const type = async (label: string, value: string) => {
+    await user.clear(input(label));
+    if (value) await user.type(input(label), value);
+  };
+
+  await screen.findByLabelText("Warning level, percent");
+  expect(level().value).toBe("80");
+  expect(save().disabled).toBe(true);
+  for (const wrong of ["", "0", "100", "1.5"]) {
+    await type("Warning level, percent", wrong);
+    expect(save().disabled, wrong).toBe(true);
+    expect(level().getAttribute("aria-invalid"), wrong).toBe("true");
+  }
+  for (const right of ["1", "99"]) {
+    await type("Warning level, percent", right);
+    expect(save().disabled, right).toBe(false);
+  }
+
+  await type("Audit log, days", "400");
+  await user.click(save());
+  await waitFor(() => expect(saved).toEqual([{ warn_percent: 99 }]));
+  // What is typed now would be lost with the reset that follows the answer.
+  expect(level().readOnly).toBe(true);
+  answer();
+  await waitFor(() => expect(level().readOnly).toBe(false));
+  expect(save().disabled).toBe(true);
+  expect(level().value).toBe("99");
+  // The other card keeps what was typed there.
+  expect(input("Audit log, days").value).toBe("400");
+});
+
+test("a service admin's shorter audit period is previewed with that period alone", async () => {
+  const saved: ServiceSettingsUpdate[] = [];
+  const queries: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (init.method === "PUT") {
+      saved.push(JSON.parse(init.body as string));
+      return Response.json(golden.service_settings);
+    }
+    if (!url.includes("?")) return Response.json(golden.service_settings);
+    queries.push(url);
+    return Response.json({ ...golden.service_settings, audit_retention_days: 30 });
+  });
+  const user = userEvent.setup();
+  show(<Settings />, "service/");
+
+  const audit = await screen.findByLabelText("Audit log, days");
+  await user.clear(audit);
+  await user.type(audit, "30");
+  await user.click(card("Retention").getByRole("button", { name: "Save" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog.textContent).toContain("37 audit entries");
+  expect(queries.filter((url) => url.includes("?"))).toEqual([
+    `${API}service/settings?audit_retention_days=30`,
+  ]);
+  await user.click(screen.getByRole("button", { name: "Shorten retention" }));
+  await waitFor(() => expect(saved).toHaveLength(1));
+  expect(saved).toEqual([{ audit_retention_days: 30 }]);
+});
+
+test("an organization has both periods and no public address, the service only its own", async () => {
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
+    respond(url.slice(API.length), init),
+  );
+  for (const [base, labels] of [
+    ["admin/", ["Audit log, days", "Request records, days", "Warning level, percent"]],
+    ["service/", ["New address", "Audit log, days"]],
+  ] as const) {
+    show(<Settings />, base);
+    await screen.findByLabelText("Audit log, days");
+    const fields = [...document.querySelectorAll("label")].map((label) => label.textContent);
+    expect(fields).toEqual(labels);
+    const told = screen.queryByText(/^Service admins have full access to this organization\./);
+    expect(told !== null, base).toBe(base === "admin/");
+    cleanup();
+  }
 });

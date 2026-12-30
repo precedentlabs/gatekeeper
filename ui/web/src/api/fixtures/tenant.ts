@@ -1,14 +1,14 @@
-/** Stands in for the server when the dev server runs with `VITE_FIXTURES=1`. Edits last until reload. */
+/** The answers to the routes of a tenant connection. */
 import type {
   AuditPage,
   Group,
   Model,
   Policy,
   PriceFields,
-  PriceListing,
   PriceUpdate,
   Provider,
   ProviderToken,
+  SeatInvite,
   Settings,
   SettingsUpdate,
   UsageBucket,
@@ -19,15 +19,15 @@ import type {
 import { golden } from "@gatekeeper/shared/fixtures";
 
 type Item = { id: number | string };
-type Body = Record<string, unknown>;
+export type Body = Record<string, unknown>;
 type State = {
   users: User[];
   user_keys: UserKey[];
   groups: Group[];
   providers: Provider[];
   models: Model[];
-  prices: PriceListing[];
   policies: Policy[];
+  seat_invites: SeatInvite[];
   settings: Required<SettingsUpdate>;
 };
 
@@ -59,36 +59,16 @@ const allEndpoints = () => state.providers.flatMap((p) => p.endpoints);
 const endpointsOf = (match: (provider: Provider) => boolean) =>
   state.providers.find(match)?.endpoints ?? [];
 
-/** Brings what the server derives in line after a write: the price list, `unpriced`, membership. */
+/** Brings what the server derives in line after a write: `unpriced` and membership. */
 function derive() {
-  const priced = new Map(state.prices.map((row) => [`${row.model_id}/${row.endpoint_id}`, row]));
   state.models = state.models.filter((m) => state.providers.some((p) => p.id === m.provider_id));
-  state.prices = state.models.flatMap((model) => {
+  for (const model of state.models) {
     const provider = state.providers.find((p) => p.id === model.provider_id)!;
     model.endpoints = model.endpoints.filter((e) =>
       provider.endpoints.some((endpoint) => endpoint.id === e.endpoint_id),
     );
-    return model.endpoints.map((e) => {
-      const { price_in, price_cache_read, price_cache_write, price_out } =
-        priced.get(`${model.id}/${e.endpoint_id}`) ?? NOT_PRICED;
-      e.unpriced = price_in === null || price_out === null;
-      return {
-        model_id: model.id,
-        endpoint_id: e.endpoint_id,
-        public_name: model.public_name,
-        published: model.published,
-        provider_id: provider.id,
-        provider: provider.name,
-        endpoint_name: provider.endpoints.find((endpoint) => endpoint.id === e.endpoint_id)!.name,
-        upstream_name: e.upstream_name,
-        price_in,
-        price_cache_read,
-        price_cache_write,
-        price_out,
-        unpriced: e.unpriced,
-      };
-    });
-  });
+    model.unpriced = model.price_in === null || model.price_out === null;
+  }
   for (const group of state.groups) {
     group.user_ids = group.user_ids.filter((id) => state.users.some((user) => user.id === id));
   }
@@ -119,7 +99,7 @@ function collection(name: string, body: Body, id?: string): { items: Item[]; add
         added: { has_api_key: false, running: 0, health: "healthy", discovered: [] },
       };
     case "models":
-      return { items: state.models, added: {} };
+      return { items: state.models, added: NOT_PRICED };
     case "policies":
       return { items: state.policies, added: { version: 1 } };
     default:
@@ -141,11 +121,9 @@ function stored(name: string, id: Item["id"], { api_key, ...body }: Body): Body 
 }
 
 function savePrices(rows: PriceUpdate[]) {
-  for (const row of rows) {
-    const listing = state.prices.find(
-      (l) => l.model_id === row.model_id && l.endpoint_id === row.endpoint_id,
-    );
-    if (listing) Object.assign(listing, row);
+  for (const { model_id, ...prices } of rows) {
+    const model = state.models.find((m) => m.id === model_id);
+    if (model) Object.assign(model, prices);
   }
 }
 
@@ -200,21 +178,22 @@ function auditPage(params: URLSearchParams): AuditPage {
 }
 
 /** A shorter period leaves more entries for the next purge to remove. */
+export const nextPurge = (count: number, was: number, days: number, perDay: number) =>
+  Math.max(0, count + (was - days) * perDay);
+
 function settings(update: Required<SettingsUpdate>): Settings {
   const { audit_retention_days, usage_retention_days } = update;
   const stored = golden.settings;
-  const older = (count: number, was: number, days: number, perDay: number) =>
-    Math.max(0, count + (was - days) * perDay);
   return {
     ...stored,
     ...update,
-    audit_next_purge: older(
+    audit_next_purge: nextPurge(
       stored.audit_next_purge,
       stored.audit_retention_days,
       audit_retention_days,
       23,
     ),
-    usage_next_purge: older(
+    usage_next_purge: nextPurge(
       stored.usage_next_purge,
       stored.usage_retention_days,
       usage_retention_days,
@@ -233,11 +212,13 @@ function changeToken(method: string, providerId: number): unknown {
   return providerTokens().find((token) => token.provider_id === providerId);
 }
 
-function read(path: string, params: URLSearchParams): unknown {
+export function read(path: string, params: URLSearchParams): unknown {
   if (path.endsWith("/tokens")) return providerTokens();
   switch (path) {
     case "me":
       return golden.me;
+    case "me/budgets":
+      return golden.monthly_limits;
     case "me/models":
       return golden.my_models;
     case "me/keys":
@@ -245,12 +226,14 @@ function read(path: string, params: URLSearchParams): unknown {
     case "me/usage":
     case "admin/usage":
       return usage(params);
-    case "admin/prices":
-      return state.prices;
     case "admin/audit":
       return auditPage(params);
+    case "admin/assigned-providers":
+      return golden.assigned_providers;
     case "admin/access-review":
       return { ...golden.access_review, generated_at: Date.now() };
+    case "admin/seat-invites":
+      return state.seat_invites;
     case "admin/settings":
       return settings(
         params.size === 0
@@ -266,7 +249,7 @@ function read(path: string, params: URLSearchParams): unknown {
   }
 }
 
-function change(method: string, path: string, body: Body): unknown {
+export function change(method: string, path: string, body: Body): unknown {
   if (path === "admin/settings") {
     Object.assign(state.settings, body);
     return settings(state.settings);
@@ -274,13 +257,17 @@ function change(method: string, path: string, body: Body): unknown {
   if (path === "admin/prices") {
     savePrices(body as unknown as PriceUpdate[]);
     derive();
-    return state.prices;
+    return state.models;
   }
   const providerId = /\/tokens\/(\d+)/.exec(path)?.[1];
   if (providerId) return changeToken(method, Number(providerId));
   const segments = path.split("/");
   const last = segments.at(-1)!;
-  if (last === "invites") return golden.invite_created;
+  if (last === "invites" || last === "seat-invites") return golden.invite_created;
+  if (last === "close") {
+    const code = state.seat_invites.find((invite) => String(invite.id) === segments.at(-2))!;
+    return Object.assign(code, { closed_at: Date.now() });
+  }
   if (last === "test") return golden.endpoint_test;
   if (last === "discover") return allEndpoints().find((e) => String(e.id) === segments.at(-2));
   if (method === "POST") {
@@ -299,13 +286,4 @@ function change(method: string, path: string, body: Body): unknown {
   else Object.assign(item, stored(name, item.id, body));
   derive();
   return method === "DELETE" ? undefined : item;
-}
-
-export function respond(url: string, init: RequestInit): Response {
-  const [path = "", query] = url.split("?");
-  const method = init.method ?? "GET";
-  const body = init.body ? (JSON.parse(init.body as string) as Body) : {};
-  const result =
-    method === "GET" ? read(path, new URLSearchParams(query)) : change(method, path, body);
-  return result === undefined ? new Response(null, { status: 204 }) : Response.json(result);
 }

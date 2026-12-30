@@ -1,0 +1,59 @@
+[
+  {
+    "tenant": "acme",
+    "provider_id": 1,
+    "provider": "openai",
+    "models": "all",
+    "rpm": 600,
+    "concurrency": 20,
+    "budget": 2000000000,
+    "tokens_in": "unlimited",
+    "tokens_out": 5000000,
+    "class": "high",
+    "warn_percent": 80,
+    "monthly": [
+      {
+        "id": "assignment:1:budget",
+        "source": "assignment",
+        "name": "openai",
+        "kind": "budget",
+        "shared": true,
+        "limit": 2000000000,
+        "used": 103141620,
+        "month": "2026-12",
+        "resets_at": 1798761600000,
+        "warn_percent": 80,
+        "state": "ok"
+      },
+      {
+        "id": "assignment:1:tokens_out",
+        "source": "assignment",
+        "name": "openai",
+        "kind": "tokens_out",
+        "shared": true,
+        "limit": 5000000,
+        "used": 5000412,
+        "month": "2026-12",
+        "resets_at": 1798761600000,
+        "warn_percent": 80,
+        "state": "used_up"
+      }
+    ]
+  },
+  {
+    "tenant": "acme",
+    "provider_id": 2,
+    "provider": "anthropic",
+    "models": [
+      2
+    ],
+    "rpm": "unlimited",
+    "concurrency": "unlimited",
+    "budget": "unlimited",
+    "tokens_in": "unlimited",
+    "tokens_out": "unlimited",
+    "class": "normal",
+    "warn_percent": 90,
+    "monthly": []
+  }
+]

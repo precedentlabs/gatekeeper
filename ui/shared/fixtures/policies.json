@@ -16,6 +16,9 @@
           "concurrency": 4,
           "windows": null,
           "qos": "normal",
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },
@@ -31,6 +34,9 @@
           "concurrency": null,
           "windows": null,
           "qos": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },
@@ -46,6 +52,9 @@
           "concurrency": null,
           "windows": "any",
           "qos": "high",
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },
@@ -61,6 +70,9 @@
           "concurrency": "unlimited",
           "windows": null,
           "qos": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": true,
           "counting": "per_member"
         },
@@ -76,6 +88,9 @@
           "concurrency": null,
           "windows": null,
           "qos": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },
@@ -135,6 +150,9 @@
             }
           ],
           "qos": "low",
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "shared"
         },
@@ -150,6 +168,9 @@
           "concurrency": null,
           "windows": null,
           "qos": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },
@@ -165,6 +186,9 @@
           "concurrency": null,
           "windows": null,
           "qos": null,
+          "budget": null,
+          "tokens_in": null,
+          "tokens_out": null,
           "all_models": false,
           "counting": "per_member"
         },

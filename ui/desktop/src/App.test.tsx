@@ -3,7 +3,7 @@ import "@gatekeeper/shared/jsdom-stubs";
 import { Toaster, toast } from "@gatekeeper/shared/components/toast";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -16,6 +16,7 @@ import type {
   Profile,
   TunnelState,
 } from "./backend";
+import { bridge } from "./fixtures";
 
 const PROFILE: Profile = {
   id: "work",
@@ -23,7 +24,7 @@ const PROFILE: Profile = {
   server_host: "gate.example",
   server_port: 2222,
   host_fingerprint: "SHA512:pinned",
-  username: "alice",
+  username: "acme/alice",
   key_path: "/keys/work",
   bind_addr: "127.0.0.1",
   bind_port: 8080,
@@ -37,10 +38,13 @@ const ADMIN: Profile = {
   bind_port: 8081,
   is_admin: true,
 };
+const SERVICE: Profile = { ...ADMIN, id: "service", name: "Gate", username: "service/anna" };
 const INVITE: InvitePreview = {
+  name: "acme",
   server_host: "gate.example",
   server_port: 2222,
-  username: "alice",
+  organization: "Acme",
+  username: "acme/alice",
   host_fingerprint: "SHA512:invited",
   is_admin: false,
   bind_addr: "127.0.0.1",
@@ -63,7 +67,7 @@ async function start(commands: Commands, profiles: Profile[] = [], passphrase_ne
     list_profiles: () =>
       profiles.map((profile): Connection => ({
         profile,
-        url: `http://127.0.0.1:${profile.bind_port}/v1`,
+        url: profile.id === SERVICE.id ? null : `http://127.0.0.1:${profile.bind_port}/v1`,
         status: { id: profile.id, passphrase_needed, state: "disconnected" },
       })),
     "plugin:autostart|is_enabled": () => false,
@@ -97,11 +101,17 @@ async function choose(item: "Edit" | "Delete") {
   await userEvent.click(await screen.findByRole("menuitem", { name: item }));
 }
 
-async function pasteInvite() {
+async function pasteInvite(invite = "gk2_something") {
   await click("Add connection");
   await userEvent.click(screen.getByLabelText("Invite"));
-  await userEvent.paste("gk1_something");
+  await userEvent.paste(invite);
 }
+
+const settings = () => screen.getByText("More settings").closest("details")!;
+
+/** The invite commands of the fixture backend. */
+const fixture = (command: string) => (args: Args) => bridge.invoke(command, args);
+const FIXTURES: Commands = { preview_invite: fixture("preview_invite"), join: fixture("join") };
 
 afterEach(() => {
   cleanup();
@@ -114,7 +124,8 @@ test("a valid invite shows whom it connects to, and joins with the choices", asy
   const calls = await start({ preview_invite: () => INVITE, join: () => false });
   await pasteInvite();
   await screen.findByText("gate.example:2222");
-  screen.getByText("alice");
+  screen.getByText("You are joining Acme");
+  screen.getByText("acme/alice");
   screen.getByText("SHA512:invited");
 
   await userEvent.type(screen.getByLabelText("New passphrase (optional)"), "secret");
@@ -132,8 +143,9 @@ test("a valid invite shows whom it connects to, and joins with the choices", asy
     "join",
     {
       connection: {
-        invite: "gk1_something",
-        name: "gate.example",
+        invite: "gk2_something",
+        name: "acme",
+        person: null,
         passphrase: "secret",
         remember: true,
         bind_addr: "127.0.0.1",
@@ -154,23 +166,73 @@ test("a bad invite shows why, and no further questions", async () => {
 });
 
 test("an admin invite gets a name of its own, needs a passphrase and never remembers it", async () => {
-  await start({ preview_invite: () => ({ ...INVITE, is_admin: true }) });
+  await start({ preview_invite: () => ({ ...INVITE, name: "acme-admin", is_admin: true }) });
   await pasteInvite();
   const passphrase = await screen.findByLabelText<HTMLInputElement>("New passphrase");
-  expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("gate.example-admin");
+  expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("acme-admin");
   expect(passphrase.required).toBe(true);
   await userEvent.type(passphrase, "secret");
   expect(screen.queryByLabelText(/Remember it/)).toBeNull();
+  // It is needed, so it is not one of the settings that can be left alone.
+  expect(passphrase.closest("details")).toBeNull();
+  await userEvent.type(screen.getByLabelText("Repeat the passphrase"), "secrex");
+  await click("Join and connect");
+  await screen.findByText("The two passphrases are different.");
+  expect(settings().open).toBe(false);
+});
+
+test.each<[string, () => unknown, () => Promise<unknown>, string | null, boolean]>([
+  [
+    "a missing port",
+    () => false,
+    () => userEvent.clear(screen.getByLabelText("Local port")),
+    null,
+    true,
+  ],
+  [
+    "two different passphrases",
+    () => false,
+    async () => {
+      await userEvent.type(screen.getByLabelText("New passphrase (optional)"), "a");
+      await userEvent.type(screen.getByLabelText("Repeat the passphrase"), "b");
+    },
+    "The two passphrases are different.",
+    true,
+  ],
+  [
+    "a refused name",
+    reject("invalid", "enter a name for the connection"),
+    async () => {},
+    "Enter a name for the connection.",
+    true,
+  ],
+  [
+    "an address to confirm",
+    reject("address_unconfirmed", "Anyone can reach this address."),
+    async () => {},
+    "Confirm the local address, or use 127.0.0.1.",
+    true,
+  ],
+  ["another failure", reject("other", "no"), async () => {}, "No.", false],
+])("after %s, More settings is open if it holds the field", async (_, join, fill, message, isOpen) => {
+  await start({ preview_invite: () => INVITE, join });
+  await pasteInvite();
+  await screen.findByText("You are joining Acme");
+  expect(settings().open).toBe(false);
+  await fill();
+  await click("Join and connect");
+  if (message !== null) await screen.findByText(message);
+  expect(settings().open).toBe(isOpen);
 });
 
 test.each<[string, () => unknown, string, string]>([
   [
     "while the invite is read",
     () => new Promise(() => {}),
-    "gk1_something",
+    "gk2_something",
     "Wait until the invite is read.",
   ],
-  ["after a bad invite", reject("other", "damaged"), "gk1_x", "Paste a valid invite first."],
+  ["after a bad invite", reject("other", "damaged"), "gk2_x", "Paste a valid invite first."],
   ["for a blank invite", () => INVITE, " ", "Paste a valid invite first."],
 ])("Enter %s says so", async (_, preview_invite, text, message) => {
   await start({ preview_invite });
@@ -181,15 +243,144 @@ test.each<[string, () => unknown, string, string]>([
   await screen.findByText(message);
 });
 
-test("a different host key while joining is a security warning", async () => {
+test.each(["preview_invite", "join"])("a different host key at %s is a security warning", async (command) => {
   await start({
     preview_invite: () => INVITE,
-    join: reject("host_key_mismatch", "the server's host key is not the one from the invite"),
+    [command]: reject("host_key_mismatch", "the server's host key is not the one from the invite"),
   });
   await pasteInvite();
-  await screen.findByText("SHA512:invited");
-  await click("Join and connect");
+  if (command === "join") {
+    await screen.findByText("SHA512:invited");
+    await click("Join and connect");
+  }
   expect((await screen.findByRole("alert")).textContent).toMatch(/^Security warning/);
+  if (command === "join") {
+    // With another invite, what was said about this one is gone.
+    await userEvent.type(screen.getByLabelText("Invite"), "x");
+    expect(screen.queryByRole("alert")).toBeNull();
+  }
+});
+
+test.each<[string, string, string, boolean]>([
+  ["a personal invite", "gk2_user", "You are joining Acme Corporation", false],
+  ["a seat code", "gk2_seats", "You are joining Acme Corporation", false],
+  ["a service admin's invite", "gk2_service", "You are becoming a service admin", true],
+])("%s says whose it is and asks what it needs", async (_, invite, heading, isAdmin) => {
+  await start(FIXTURES);
+  await pasteInvite(invite);
+  await screen.findByText(heading);
+  expect(screen.getByLabelText<HTMLInputElement>(/^New passphrase/).required).toBe(isAdmin);
+  // Only a seat code leaves open who joins.
+  const isSeat = invite === "gk2_seats";
+  for (const label of ["First name", "Last name", "Login name"]) {
+    expect(screen.queryByLabelText(label) !== null, label).toBe(isSeat);
+  }
+  expect(screen.queryByText("User name") === null).toBe(isSeat);
+});
+
+test.each([
+  ["gk1_something", "This invite is from an older version of GateKeeper, ask for a new one."],
+  [
+    "gk2_unreachable",
+    "The server gate.example.com cannot be reached. Check your internet connection or ask whoever sent you the invite.",
+  ],
+])("%s shows why, keeps the invite and can be tried again", async (invite, message) => {
+  const calls = await start(FIXTURES);
+  await pasteInvite(invite);
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  expect(screen.getByLabelText<HTMLInputElement>("Invite").value).toBe(invite);
+  await click("Try again");
+  expect(document.activeElement).toBe(screen.getByLabelText("Invite"));
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  expect(calls).toEqual([
+    ["preview_invite", { invite }],
+    ["preview_invite", { invite }],
+  ]);
+});
+
+test("a taken login name is marked at its field, and another one joins", async () => {
+  const calls = await start(FIXTURES);
+  await pasteInvite("gk2_seats");
+  await userEvent.type(await screen.findByLabelText("First name"), "Jane");
+  await userEvent.type(screen.getByLabelText("Last name"), "Doe");
+  const login = screen.getByLabelText("Login name");
+  await userEvent.type(login, "alice");
+  await click("Join and connect");
+  await screen.findByText("Choose another login name.");
+  expect(login.getAttribute("aria-invalid")).toBe("true");
+  const note = document.getElementById(login.getAttribute("aria-describedby")!);
+  expect(note?.textContent).toBe("This name is already taken.");
+  expect(screen.getByLabelText<HTMLInputElement>("First name").value).toBe("Jane");
+
+  await userEvent.clear(login);
+  await userEvent.type(login, "jane ");
+  expect(login.getAttribute("aria-invalid")).toBe("false");
+  await click("Join and connect");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(calls.at(-1)?.[1].connection.person).toEqual({
+    first_name: "Jane",
+    last_name: "Doe",
+    username: "jane",
+  });
+});
+
+test.each<[string, () => Promise<unknown>]>([
+  ["another login name", () => userEvent.type(screen.getByLabelText("Login name"), "2")],
+  [
+    "another seat code",
+    async () => {
+      await userEvent.type(screen.getByLabelText("Invite"), "x");
+      await screen.findByLabelText("Login name");
+    },
+  ],
+])("a refused login name does not mark %s entered meanwhile", async (_, change) => {
+  const join = Promise.withResolvers<never>();
+  await start({
+    preview_invite: () => ({ ...INVITE, username: null }),
+    join: () => join.promise,
+  });
+  await pasteInvite();
+  await userEvent.type(await screen.findByLabelText("First name"), "Jane");
+  await userEvent.type(screen.getByLabelText("Last name"), "Doe");
+  await userEvent.type(screen.getByLabelText("Login name"), "alice");
+  await click("Join and connect");
+  await change();
+  await act(async () => join.reject({ kind: "login_name", message: "taken" }));
+  await screen.findByText("Choose another login name.");
+  expect(screen.getByLabelText("Login name").getAttribute("aria-invalid")).toBe("false");
+});
+
+// The same invite pasted twice gets two answers, of which only the second counts.
+test.each<[string, string, Commands[string]]>([
+  ["gk2_user", "gk2_service", fixture("preview_invite")],
+  ["gk2_unreachable", "gk2_service", fixture("preview_invite")],
+  ["gk2_service", "gk2_service", fixture("preview_invite")],
+  ["gk2_service", "gk2_service", reject("other", "no")],
+])("the late answer for %s does not change the form of a newer paste of %s", async (first, second, answer) => {
+  const late = Promise.withResolvers<void>();
+  let asked = 0;
+  await start({
+    preview_invite: async (args) => {
+      if (asked++ > 0) return fixture("preview_invite")(args);
+      const reply = Promise.resolve(answer(args));
+      // Handled when it is returned; until then a refusal must not count as unhandled.
+      reply.catch(() => {});
+      await late.promise;
+      return reply;
+    },
+  });
+  await pasteInvite(first);
+  await userEvent.clear(screen.getByLabelText("Invite"));
+  await userEvent.paste(second);
+  await screen.findByText("You are becoming a service admin");
+  const name = screen.getByLabelText<HTMLInputElement>("Name");
+  await userEvent.clear(name);
+  await userEvent.type(name, "Mine");
+
+  await act(async () => late.resolve());
+  screen.getByText("You are becoming a service admin");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(name.value).toBe("Mine");
 });
 
 test("an address others can reach is sent as confirmed only after the question", async () => {
@@ -333,7 +524,7 @@ test.each<[string, TunnelState, RegExp[]]>([
   [
     "a rejected login",
     { state: "failed", cause: "login_rejected", reason: "the server rejected this key" },
-    [/The server rejected this key\./, /Ask your admin/],
+    [/The server rejected this key\./, /organization suspended/, /Ask your admin/],
   ],
   [
     "a busy port",
@@ -369,8 +560,10 @@ test("a double click on Connect does not disconnect again", async () => {
   expect(calls.map(([command]) => command)).toEqual(["connect"]);
 });
 
-test("each card copies the addresses of its own connection", async () => {
-  const calls = await start({}, [PROFILE, ADMIN]);
+test("each card copies the addresses of its own connection, a service admin's none", async () => {
+  const calls = await start({}, [PROFILE, ADMIN, SERVICE]);
+  expect(screen.queryByRole("button", { name: "Copy URL of Gate" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy agent skill URL of Gate" })).toBeNull();
   await click("Copy agent skill URL of Work, admin");
   await screen.findByText("Agent skill URL copied");
   await click("Copy URL of Work");

@@ -7,22 +7,27 @@ use std::{
 
 use gk_client::{
     ClientError,
-    join::{NewProfile, join},
+    join::{NewProfile, join, look_up},
     keys::load_key,
     profile::{Profile, Profiles},
     session::Algorithms,
     tunnel::{Failure, Tunnel, TunnelState},
 };
-use gk_proto::{crypto, invite::Invite};
+use gk_proto::{
+    crypto,
+    invite::{Invite, InviteFor},
+    join::Person,
+};
 use harness::{
-    Mode, TestServer, connect, in_time, is_connected, is_failed, is_reconnecting, key_files,
-    reached, read_all, skip, start,
+    LONGEST, Mode, OTHER, TestServer, channels_ended, connect, in_time, is_connected, is_failed,
+    is_reconnecting, key_files, reached, read_all, request_other, send_more, skip, start,
+    used_after_failure, used_at_once, used_while,
 };
 use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    time::{Instant, pause, timeout},
+    time::{Instant, pause, resume, sleep, timeout},
 };
 
 const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\n";
@@ -32,11 +37,13 @@ pub mod harness {
     use std::{
         fs, future, io,
         net::{Ipv4Addr, SocketAddr},
+        pin::pin,
         sync::Arc,
         time::Duration,
     };
 
     use gk_client::{
+        limits::LimitsWatch,
         profile::Profile,
         tunnel::{Tunnel, TunnelState},
     };
@@ -48,7 +55,7 @@ pub mod harness {
         server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
     };
     use tokio::{
-        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        io::{AsyncReadExt as _, AsyncWriteExt as _, WriteHalf, split},
         net::{TcpListener, TcpStream},
         sync::{Notify, watch},
         time::{advance, pause, resume, timeout},
@@ -61,9 +68,14 @@ pub mod harness {
         Serve,
         /// Reads a little on `gatekeeper:80`, then answers with [`EARLY_ANSWER`] and closes.
         AnswerEarly,
+        /// Answers each request on `gatekeeper:80` with [`TestServer::answer`]; never if that is
+        /// empty. Each [`TestServer::release`] sends what it is then on the same channel; if it is
+        /// empty, the answer ends.
+        Answer,
         /// Logs in, then refuses every channel.
         RefuseChannels,
-        /// Logs in, then does nothing more from a channel open until [`TestServer::release`].
+        /// Logs in, then does nothing more from the first channel open until
+        /// [`TestServer::release`]. Refuses the later ones.
         HoldChannelOpen,
         /// Set at the start only: offers a key exchange that the client does not.
         ForeignKeyExchange,
@@ -84,6 +96,8 @@ pub mod harness {
         /// SSH user names of the logins.
         pub(super) logins: Vec<String>,
         pub(super) join_request: String,
+        /// The first lines of the requests to `gatekeeper:80` in [`Mode::Answer`].
+        pub(super) requests: Vec<String>,
     }
 
     pub(super) struct TestServer {
@@ -92,11 +106,14 @@ pub mod harness {
         pub(super) mode: watch::Sender<Mode>,
         pub(super) seen: Arc<Mutex<Seen>>,
         pub(super) answer: Arc<Mutex<String>>,
-        /// How many connections `Stall` and `HoldChannelOpen` hold now.
+        /// How many connections `Stall`, `HoldChannelOpen` and `Answer` without one hold now.
         pub(super) stalled: watch::Receiver<usize>,
         pub(super) release: Arc<Notify>,
+        /// Changes when the server has sent what a `release` in [`Mode::Answer`] asked for.
+        pub(super) released: watch::Receiver<()>,
         /// How many channels to `gatekeeper:80` have ended.
         pub(super) ended_channels: watch::Receiver<usize>,
+        pub(super) open_connections: watch::Receiver<usize>,
     }
 
     impl TestServer {
@@ -118,7 +135,9 @@ pub mod harness {
             let addr = listener.local_addr().expect("bound");
             let (mode, mode_changes) = watch::channel(mode);
             let (stalling, stalled) = watch::channel(0);
+            let (releases, released) = watch::channel(());
             let (channel_ends, ended_channels) = watch::channel(0);
+            let (open, open_connections) = watch::channel(0);
             let seen = Arc::default();
             let answer = Arc::default();
             let release = Arc::default();
@@ -128,10 +147,12 @@ pub mod harness {
                 mode: mode_changes,
                 stalling,
                 release: Arc::clone(&release),
+                releases,
+                has_held: false,
                 channel_ends,
             };
             // Ends with the runtime of the test.
-            tokio::spawn(accept_all(listener, Arc::new(config), handler));
+            tokio::spawn(accept_all(listener, Arc::new(config), handler, open));
             Self {
                 addr,
                 fingerprint,
@@ -140,7 +161,9 @@ pub mod harness {
                 answer,
                 stalled,
                 release,
+                released,
                 ended_channels,
+                open_connections,
             }
         }
 
@@ -161,18 +184,26 @@ pub mod harness {
         }
     }
 
-    async fn accept_all(listener: TcpListener, config: Arc<server::Config>, handler: Handler) {
+    async fn accept_all(
+        listener: TcpListener,
+        config: Arc<server::Config>,
+        handler: Handler,
+        open: watch::Sender<usize>,
+    ) {
         loop {
             let (stream, _) = listener.accept().await.expect("accepted");
             handler.seen.lock().connections += 1;
             let mut mode = handler.mode.clone();
             mode.mark_unchanged();
             let serving = serve(Arc::clone(&config), stream, handler.clone());
+            let open = open.clone();
+            open.send_modify(|count| *count += 1);
             tokio::spawn(async move {
                 tokio::select! {
                     () = serving => {}
                     _ = mode.changed() => {}
                 }
+                open.send_modify(|count| *count -= 1);
             });
         }
     }
@@ -208,6 +239,8 @@ pub mod harness {
         answer: Arc<Mutex<String>>,
         stalling: watch::Sender<usize>,
         release: Arc<Notify>,
+        releases: watch::Sender<()>,
+        has_held: bool,
         channel_ends: watch::Sender<usize>,
     }
 
@@ -239,10 +272,11 @@ pub mod harness {
             _session: &mut Session,
         ) -> Result<(), russh::Error> {
             let mode = *self.mode.borrow();
-            if mode == Mode::RefuseChannels {
+            if mode == Mode::RefuseChannels || self.has_held {
                 return Ok(());
             }
             if mode == Mode::HoldChannelOpen {
+                self.has_held = true;
                 self.stalling.send_modify(|count| *count += 1);
                 self.release.notified().await;
                 self.stalling.send_modify(|count| *count -= 1);
@@ -250,8 +284,7 @@ pub mod harness {
             match (host, port) {
                 ("gatekeeper", 80) => {
                     reply.accept().await;
-                    let ends = self.channel_ends.clone();
-                    tokio::spawn(serve_channel(channel.into_stream(), mode, ends));
+                    tokio::spawn(self.clone().serve_channel(channel.into_stream(), mode));
                 }
                 ("join", 80) => {
                     reply.accept().await;
@@ -265,13 +298,58 @@ pub mod harness {
         }
     }
 
-    async fn serve_channel(channel: ChannelStream<Msg>, mode: Mode, ends: watch::Sender<usize>) {
-        if mode == Mode::AnswerEarly {
-            Box::pin(answer_early(channel)).await;
-        } else {
-            echo(channel).await;
+    impl Handler {
+        async fn serve_channel(self, channel: ChannelStream<Msg>, mode: Mode) {
+            match mode {
+                Mode::AnswerEarly => Box::pin(answer_early(channel)).await,
+                Mode::Answer => self.answer_request(channel).await,
+                _ => echo(channel).await,
+            }
+            self.channel_ends.send_modify(|count| *count += 1);
         }
-        ends.send_modify(|count| *count += 1);
+
+        /// Returns once the client has closed the channel.
+        async fn answer_request(&self, mut channel: ChannelStream<Msg>) {
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                let next = channel.read_u8().await.expect("a whole head");
+                request.push(next.into());
+            }
+            let line = request.lines().next().unwrap_or_default().to_owned();
+            self.seen.lock().requests.push(line);
+            let answer = self.answer.lock().clone();
+            let is_held = usize::from(answer.is_empty());
+            if is_held == 0 {
+                channel.write_all(answer.as_bytes()).await.expect("sent");
+            }
+            self.stalling.send_modify(|count| *count += is_held);
+            let (mut requests, answers) = split(channel);
+            let mut rest = Vec::new();
+            // An end of the connection counts too.
+            let mut closed = pin!(requests.read_to_end(&mut rest));
+            tokio::select! {
+                _ = &mut closed => {}
+                () = answer_more(answers, self), if is_held == 0 => {
+                    let _ = closed.await;
+                }
+            }
+            self.stalling.send_modify(|count| *count -= is_held);
+        }
+    }
+
+    /// Sends the answer as it is at each `release`, up to an empty one, which ends it.
+    async fn answer_more(mut channel: WriteHalf<ChannelStream<Msg>>, handler: &Handler) {
+        loop {
+            handler.release.notified().await;
+            let more = handler.answer.lock().clone();
+            if more.is_empty() {
+                break;
+            }
+            channel.write_all(more.as_bytes()).await.expect("sent");
+            handler.releases.send_replace(());
+        }
+        channel.shutdown().await.expect("sent");
+        handler.releases.send_replace(());
     }
 
     /// Echoes until the end of the input, then still says goodbye.
@@ -354,6 +432,72 @@ pub mod harness {
             .await
             .expect("readable");
         text
+    }
+
+    /// Waits until the client has closed `count` channels in all.
+    pub(super) async fn channels_ended(server: &mut TestServer, count: usize) {
+        let ended = server.ended_channels.wait_for(|ended| *ended == count);
+        let ended = in_time(&format!("the end of channel {count}"), ended).await;
+        ended.expect("the server runs");
+    }
+
+    /// Sends more on the open stream, in a message of its own; an empty text ends it.
+    pub(super) async fn send_more(server: &mut TestServer, text: String) {
+        server.released.mark_unchanged();
+        *server.answer.lock() = text;
+        server.release.notify_one();
+        let sent = in_time("more of the answer", server.released.changed()).await;
+        sent.expect("the server runs");
+    }
+
+    pub(super) const OTHER: &str = "GET /other HTTP/1.1";
+
+    /// The longest pause of [`LimitsWatch`].
+    pub(super) const LONGEST: Duration = Duration::from_secs(30);
+
+    /// What `limits` says within a time that none of the long pauses fits in.
+    pub(super) async fn used_at_once(limits: &mut LimitsWatch) -> u64 {
+        let next = timeout(Duration::from_secs(10), limits.next()).await;
+        next.expect("at once").expect("the tunnel runs")[0].used
+    }
+
+    /// What `limits` says while `meanwhile` lets time pass.
+    pub(super) async fn used_while(
+        limits: &mut LimitsWatch,
+        meanwhile: impl Future<Output = ()>,
+    ) -> u64 {
+        // The time that is skipped counts too.
+        let next = timeout(4 * LONGEST, limits.next());
+        let (next, ()) = tokio::join!(next, meanwhile);
+        next.expect("in time").expect("the tunnel runs")[0].used
+    }
+
+    /// What `limits` says when the channels after number `ended` of the stream that is open now get
+    /// `answers`, one after the other. Each pause passes at once.
+    pub(super) async fn used_after_failure(
+        server: &mut TestServer,
+        limits: &mut LimitsWatch,
+        ended: usize,
+        answers: Vec<String>,
+    ) -> u64 {
+        let retries = async {
+            for (ended, answer) in (ended..).zip(answers) {
+                channels_ended(server, ended).await;
+                *server.answer.lock() = answer;
+                skip(LONGEST).await;
+            }
+        };
+        used_while(limits, retries).await
+    }
+
+    /// Sends [`OTHER`] on a local connection and reads the start of its answer.
+    pub(super) async fn request_other(tunnel: &Tunnel) {
+        let mut local = connect(tunnel).await;
+        let request = format!("{OTHER}\r\n\r\n");
+        local.write_all(request.as_bytes()).await.expect("sent");
+        in_time("an answer", local.read_u8())
+            .await
+            .expect("an answer");
     }
 
     pub(super) const fn is_connected(state: &TunnelState) -> bool {
@@ -443,7 +587,7 @@ async fn an_answer_in_the_middle_of_an_upload_is_readable() {
 }
 
 #[tokio::test]
-async fn at_most_256_local_connections_are_served_at_once() {
+async fn at_most_255_local_connections_are_served_at_once() {
     async fn echoes(local: &mut TcpStream) {
         local.write_all(b"x").await.expect("sent");
         let echoed = in_time("the echo", local.read_u8()).await;
@@ -452,8 +596,8 @@ async fn at_most_256_local_connections_are_served_at_once() {
 
     let server = TestServer::start(Mode::Serve).await;
     let tunnel = start(server.profile());
-    let mut served = Vec::with_capacity(256);
-    for _ in 0..256 {
+    let mut served = Vec::with_capacity(255);
+    for _ in 0..255 {
         let mut local = connect(&tunnel).await;
         echoes(&mut local).await;
         served.push(local);
@@ -461,8 +605,8 @@ async fn at_most_256_local_connections_are_served_at_once() {
     let mut waiting = connect(&tunnel).await;
     waiting.write_all(b"y").await.expect("queued");
     let early = timeout(Duration::from_millis(300), waiting.read_u8()).await;
-    assert!(early.is_err(), "served as number 257: {early:?}");
-    let mut done = served.pop().expect("256 of them");
+    assert!(early.is_err(), "served as number 256: {early:?}");
+    let mut done = served.pop().expect("255 of them");
     done.shutdown().await.expect("half closed");
     assert_eq!(read_all(&mut done).await, "goodbye");
     let echoed = in_time("the echo", waiting.read_u8()).await;
@@ -701,9 +845,12 @@ fn invite(server: &TestServer, is_admin: bool) -> Invite {
         host: server.addr.ip().to_string(),
         port: server.addr.port(),
         fingerprint: server.fingerprint,
-        username: "alice".to_owned(),
+        tenant: "acme".to_owned(),
         code: [7; 32],
-        is_admin,
+        kind: InviteFor::Person {
+            username: "alice".to_owned(),
+            is_admin,
+        },
     }
 }
 
@@ -713,7 +860,7 @@ fn new_profile(dir: &tempfile::TempDir) -> NewProfile<'_> {
         name: "Work",
         key_name: "laptop",
         bind_addr: Ipv4Addr::LOCALHOST.into(),
-        bind_port: None,
+        bind_port: 8080,
     }
 }
 
@@ -728,13 +875,13 @@ fn answer(status: &str, body: &str) -> String {
 async fn join_registers_a_key_that_then_connects() {
     let server = TestServer::start(Mode::Serve).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    for (is_admin, passphrase, port) in [(false, None, 8080), (true, Some("secret"), 8081)] {
+    for (is_admin, passphrase) in [(false, None), (true, Some("secret"))] {
         *server.answer.lock() = answer(
             "200 OK",
-            &format!(r#"{{"username":"alice","is_admin":{is_admin}}}"#),
+            &format!(r#"{{"login":"acme/alice","is_admin":{is_admin}}}"#),
         );
         let invite = invite(&server, is_admin);
-        let profile = join(&invite, new_profile(&dir), passphrase)
+        let profile = join(&invite, new_profile(&dir), None, passphrase)
             .await
             .expect("joined");
         assert_eq!(
@@ -745,12 +892,13 @@ async fn join_registers_a_key_that_then_connects() {
         assert!(request.starts_with("POST /join HTTP/1.1\r\n"), "{request}");
         assert!(request.contains("\r\nhost: localhost\r\n"), "{request}");
         let code = ["7"; 32].join(",");
-        let body = format!(r#"{{"code":[{code}],"key_name":"laptop"}}"#);
+        let body =
+            format!(r#"{{"tenant":"acme","code":[{code}],"key_name":"laptop","person":null}}"#);
         assert!(request.ends_with(&body), "{request}");
-        assert_eq!(profile.username, "alice");
+        assert_eq!(profile.username, "acme/alice");
         assert_eq!(profile.host_fingerprint, server.fingerprint);
         assert_eq!(profile.server_port, server.addr.port());
-        assert_eq!((profile.is_admin, profile.bind_port), (is_admin, port));
+        assert_eq!(profile.is_admin, is_admin);
 
         let mut profiles = Profiles::open(dir.path()).expect("readable");
         profiles.save(profile.clone()).expect("saved");
@@ -779,19 +927,23 @@ async fn a_failed_join_leaves_no_key() {
     let dir = tempfile::tempdir().expect("temp dir");
 
     for passphrase in [None, Some("")] {
-        let refused = join(&invite(&server, true), new_profile(&dir), passphrase).await;
+        let refused = join(&invite(&server, true), new_profile(&dir), None, passphrase).await;
         assert!(matches!(refused, Err(ClientError::PassphraseRequired)));
     }
+    let mut seat = invite(&server, false);
+    seat.kind = InviteFor::Seat;
+    let refused = join(&seat, new_profile(&dir), None, None).await;
+    assert!(matches!(refused, Err(ClientError::PersonRequired)));
     assert_eq!(
         server.seen.lock().connections,
         0,
-        "admin without passphrase"
+        "admin without passphrase, seat without a person"
     );
 
     let mut wrong_host = invite(&server, false);
     let other_key = crypto::generate_key().expect("a key");
     wrong_host.fingerprint = crypto::fingerprint(other_key.public_key());
-    let refused = join(&wrong_host, new_profile(&dir), None).await;
+    let refused = join(&wrong_host, new_profile(&dir), None, None).await;
     assert!(matches!(refused, Err(ClientError::HostKeyMismatch)));
     assert!(server.seen.lock().logins.is_empty(), "nothing was sent");
     assert_eq!(key_files(&dir), 0, "wrong host key");
@@ -800,9 +952,9 @@ async fn a_failed_join_leaves_no_key() {
         "400 Bad Request",
         r#"{"error":{"message":"Ask for a new invite","type":"invalid_request_error","param":null,"code":"invalid_invite"}}"#,
     );
-    let refused = join(&invite(&server, false), new_profile(&dir), None).await;
+    let refused = join(&invite(&server, false), new_profile(&dir), None, None).await;
     assert!(
-        matches!(&refused, Err(ClientError::InviteRefused { code, message })
+        matches!(&refused, Err(ClientError::Refused { code, message })
             if code == "invalid_invite" && message == "Ask for a new invite"),
         "{:?}",
         refused.err()
@@ -815,19 +967,329 @@ async fn a_failed_join_leaves_no_key() {
         ("too long", answer("200 OK", &" ".repeat(70_000))),
         (
             "another user",
-            answer("200 OK", r#"{"username":"bob","is_admin":false}"#),
+            answer("200 OK", r#"{"login":"acme/bob","is_admin":false}"#),
+        ),
+        (
+            "another tenant",
+            answer("200 OK", r#"{"login":"other/alice","is_admin":false}"#),
         ),
         (
             "an admin key without a passphrase",
-            answer("200 OK", r#"{"username":"alice","is_admin":true}"#),
+            answer("200 OK", r#"{"login":"acme/alice","is_admin":true}"#),
+        ),
+        (
+            "a text that a terminal would obey",
+            answer(
+                "400 Bad Request",
+                r#"{"error":{"message":"a\u001b[2Jb","code":"invalid_invite"}}"#,
+            ),
         ),
     ] {
         *server.answer.lock() = reply;
-        let refused = join(&invite(&server, false), new_profile(&dir), None).await;
-        assert!(
-            matches!(refused, Err(ClientError::UnexpectedReply)),
-            "{case}"
-        );
+        let refused = join(&invite(&server, false), new_profile(&dir), None, None).await;
+        assert!(matches!(refused, Err(ClientError::MaybeJoined)), "{case}");
         assert_eq!(key_files(&dir), 0, "{case}");
     }
+}
+
+/// Gives the server a place once it has turned a client away.
+async fn make_room(server: &TestServer) {
+    while server.seen.lock().connections < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    server.mode.send_replace(Mode::Serve);
+}
+
+#[tokio::test]
+async fn a_join_waits_for_a_place_at_the_server_and_is_sent_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for full in [Mode::Down, Mode::BreakLogin] {
+        let server = TestServer::start(full).await;
+        let mut seat = invite(&server, false);
+        seat.kind = InviteFor::Seat;
+        let person = Person {
+            first_name: "Carol".to_owned(),
+            last_name: "Jones".to_owned(),
+            username: "carol".to_owned(),
+        };
+        let join = || Box::pin(join(&seat, new_profile(&dir), Some(person.clone()), None));
+        *server.answer.lock() = answer("200 OK", r#"{"login":"acme/carol","is_admin":false}"#);
+        let both = async { tokio::join!(join(), make_room(&server)) };
+        let (joined, ()) = in_time("a place", both).await;
+        let profile = joined.expect("joined");
+        assert_eq!(profile.username, "acme/carol", "{full:?}");
+        let request = std::mem::take(&mut server.seen.lock().join_request);
+        let sent = r#""person":{"first_name":"Carol","last_name":"Jones","username":"carol"}}"#;
+        assert!(request.ends_with(sent), "{request}");
+
+        // It hangs up without an answer: the seat may be taken.
+        server.answer.lock().clear();
+        let before = server.seen.lock().connections;
+        let lost = in_time("the end", join()).await;
+        assert!(matches!(lost, Err(ClientError::MaybeJoined)), "{full:?}");
+        assert_eq!(server.seen.lock().connections, before + 1, "{full:?}");
+    }
+}
+
+/// Cuts the waits between the attempts of a client short. Not the attempts: they have a time limit
+/// of their own, by the same clock.
+async fn skip_waits(server: &TestServer) -> ! {
+    let mut tried = 0;
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let connections = server.seen.lock().connections;
+        if connections == tried {
+            skip(Duration::from_millis(100)).await;
+        } else {
+            tried = connections;
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_a_place_is_asked_for_15_seconds_and_one_that_is_not_there_once() {
+    let server = TestServer::start(Mode::Down).await;
+    let mut invite = invite(&server, false);
+    let since = Instant::now();
+    let asked = async {
+        tokio::select! {
+            end = Box::pin(look_up(&invite)) => end,
+            never = skip_waits(&server) => never,
+        }
+    };
+    let end = timeout(Duration::from_secs(20), asked).await;
+    let end = end.expect("it gives up");
+    assert!(matches!(end, Err(ClientError::Connection(_))));
+    let waited = since.elapsed().as_secs();
+    assert!((15..20).contains(&waited), "{waited} s");
+    let connections = server.seen.lock().connections;
+    assert!(connections >= 5, "{connections} attempts");
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    invite.port = listener
+        .expect("a free port")
+        .local_addr()
+        .expect("bound")
+        .port();
+    let since = Instant::now();
+    let refused = look_up(&invite).await;
+    assert!(matches!(refused, Err(ClientError::Connection(_))));
+    assert!(since.elapsed().as_secs() < 10, "no second attempt");
+}
+
+#[tokio::test]
+async fn a_look_at_an_invite_tells_whose_it_is() {
+    let server = TestServer::start(Mode::Serve).await;
+    let invite = invite(&server, false);
+    let longest = "é".repeat(100);
+    let named = |name: &str| format!(r#"{{"organization":"{name}"}}"#);
+    for (reply, expected) in [
+        (named("Acme"), Ok(Some("Acme"))),
+        (r#"{"organization":null}"#.to_owned(), Ok(None)),
+        (named(r"a\u001b[2Jb"), Err(())),
+        (named(&longest), Ok(Some(longest.as_str()))),
+        (named(&format!("{longest}x")), Err(())),
+    ] {
+        *server.answer.lock() = answer("200 OK", &reply);
+        let preview = look_up(&invite).await;
+        let request = std::mem::take(&mut server.seen.lock().join_request);
+        assert!(
+            request.starts_with("POST /join/preview HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let organization = match &preview {
+            Ok(preview) => Ok(preview.organization.as_deref()),
+            Err(ClientError::UnexpectedReply) => Err(()),
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(organization, expected, "{reply}");
+    }
+}
+
+/// An event with one limit of which `used` is used.
+fn limits_event(used: u64) -> String {
+    let limit = r#"{"id":"b:user:7:budget","source":"policy","name":"Team","kind":"budget","#;
+    let rest = r#""month":"2027-01","resets_at":1801440000000,"warn_percent":80,"state":"ok"}"#;
+    format!("data: [{limit}\"shared\":false,\"limit\":100,\"used\":{used},{rest}]\n\n")
+}
+
+/// The start of a stream of events, with the first one.
+fn limits_stream(used: u64) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{}",
+        limits_event(used)
+    )
+}
+
+#[tokio::test]
+async fn the_limits_are_followed_on_one_stream_that_is_opened_again_when_it_fails() {
+    const STREAM: &str = "GET /gatekeeper/api/me/budgets/events HTTP/1.1";
+    let mut server = TestServer::start(Mode::Answer).await;
+    *server.answer.lock() = limits_stream(1);
+    let tunnel = start(server.profile());
+    let mut limits = tunnel.limits();
+    assert_eq!(used_at_once(&mut limits).await, 1);
+    send_more(&mut server, limits_event(2) + &limits_event(3)).await;
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 3, "the newest of two");
+    for sent in 4..=8 {
+        send_more(&mut server, limits_event(sent)).await;
+        assert_eq!(used_while(&mut limits, skip(LONGEST)).await, sent);
+    }
+
+    // However fast the server sends, the pauses have grown to at least 15 s by now.
+    let meanwhile = async {
+        // More than the HTTP library reads in one piece.
+        for sent in 9..=100 {
+            send_more(&mut server, limits_event(sent)).await;
+        }
+        // Its answer comes after them, so all have arrived, and the client has read them.
+        *server.answer.lock() = answer("200 OK", "");
+        request_other(&tunnel).await;
+        skip(Duration::from_secs(10)).await;
+        // The client has to run to close the channel, so the pauses that have run out are seen.
+        channels_ended(&mut server, 1).await;
+    };
+    tokio::select! {
+        early = limits.next() => panic!("before the pause was over: {early:?}"),
+        () = meanwhile => {}
+    }
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 100, "only the newest of those that came in the pause");
+    // After a silence longer than the pause, the next list is not held back.
+    skip(LONGEST).await;
+    send_more(&mut server, limits_event(101)).await;
+    assert_eq!(used_at_once(&mut limits).await, 101);
+    let requests = std::mem::take(&mut server.seen.lock().requests);
+    assert_eq!(requests, [STREAM, OTHER]);
+
+    let refusal = r#"{"error":{"message":"No.","code":"forbidden"}}"#;
+    let refusal = answer("403 Forbidden", refusal);
+    let ok = vec![limits_stream(6)];
+    for (ended, case, text, answers) in [
+        (2, "the end", "", ok.clone()),
+        (3, "no list", "data: {}\n\n", ok),
+        (
+            4,
+            "the end and a refusal",
+            "",
+            vec![refusal, limits_stream(6)],
+        ),
+    ] {
+        send_more(&mut server, text.to_owned()).await;
+        let used = used_after_failure(&mut server, &mut limits, ended, answers).await;
+        assert_eq!(used, 6, "{case}");
+    }
+    let too_large = format!("data: {}\n\n", " ".repeat(1 << 20));
+    send_more(&mut server, too_large + &limits_event(7)).await;
+    let used = used_while(&mut limits, skip(LONGEST)).await;
+    assert_eq!(used, 7, "a too large event is passed over");
+
+    // It ends in the pause, with a list that waits.
+    send_more(&mut server, limits_event(99)).await;
+    send_more(&mut server, String::new()).await;
+    let used = used_after_failure(&mut server, &mut limits, 6, vec![limits_stream(6)]).await;
+    assert_eq!(used, 6, "a failure drops the list that waits");
+
+    // A failure is followed by a pause too.
+    skip(LONGEST).await;
+    send_more(&mut server, String::new()).await;
+    let meanwhile = async {
+        channels_ended(&mut server, 7).await;
+        skip(Duration::from_secs(2)).await;
+        *server.answer.lock() = answer("200 OK", "");
+        request_other(&tunnel).await;
+    };
+    tokio::select! {
+        early = limits.next() => panic!("{early:?}"),
+        () = meanwhile => {}
+    }
+    *server.answer.lock() = limits_stream(8);
+    assert_eq!(used_while(&mut limits, skip(LONGEST)).await, 8);
+    let requests = std::mem::take(&mut server.seen.lock().requests);
+    assert_eq!(requests[..5], [STREAM; 5]);
+    assert_eq!(requests[5..], [OTHER, STREAM]);
+
+    server.mode.send_replace(Mode::Down);
+    reached(&tunnel, "lost", is_reconnecting).await;
+    *server.answer.lock() = limits_stream(9);
+    server.mode.send_replace(Mode::Answer);
+    assert_eq!(used_at_once(&mut limits).await, 9, "after a reconnect");
+    send_more(&mut server, limits_event(10)).await;
+    let used = used_at_once(&mut limits).await;
+    assert_eq!(used, 10, "the pauses start over");
+
+    // `limits` has an open stream and nobody waits for it.
+    tunnel.stop().await;
+    let closed = server.open_connections.wait_for(|count| *count == 0);
+    let closed = in_time("the end of the connection", closed).await;
+    closed.expect("the server runs");
+    assert_eq!(in_time("the end", limits.next()).await, None);
+}
+
+#[tokio::test]
+async fn a_request_for_limits_without_an_answer_leaves_no_channel_and_holds_up_no_stop() {
+    for mode in [Mode::Answer, Mode::HoldChannelOpen] {
+        let mut server = TestServer::start(mode).await;
+        let tunnel = start(server.profile());
+        let mut limits = tunnel.limits();
+        let unanswered = async {
+            let held = server.stalled.wait_for(|count| *count == 1);
+            in_time("the request", held).await.expect("the server runs");
+            // The time limit passes before the server opens the channel: with the clock paused,
+            // the client's timer fires before the longer one of the test.
+            pause();
+            sleep(Duration::from_secs(21)).await;
+            resume();
+            server.release.notify_one();
+            channels_ended(&mut server, 1).await;
+        };
+        tokio::select! {
+            _ = limits.next() => panic!("{mode:?}: no answer was sent"),
+            () = unanswered => {}
+        }
+        assert!(is_connected(&tunnel.state().borrow()), "{mode:?}");
+        tunnel.stop().await;
+        assert_eq!(in_time("the end", limits.next()).await, None, "{mode:?}");
+    }
+
+    let mut server = TestServer::start(Mode::Answer).await;
+    // One that is waiting for an answer, and one that nobody waits for.
+    let tunnel = start(server.profile());
+    let (mut waiting, _idle) = (tunnel.limits(), tunnel.limits());
+    let stopped = async {
+        let held = server.stalled.wait_for(|count| *count == 1);
+        held.await.expect("the server runs");
+        tunnel.stop().await;
+    };
+    let both = async { tokio::join!(waiting.next(), stopped) };
+    let (over, ()) = in_time("the stop", both).await;
+    assert_eq!(over, None);
+    let closed = server.open_connections.wait_for(|count| *count == 0);
+    let closed = in_time("the end of the connection", closed).await;
+    closed.expect("the server runs");
+}
+
+#[tokio::test]
+async fn a_service_admin_is_not_asked_for_limits() {
+    let server = TestServer::start(Mode::Answer).await;
+    *server.answer.lock() = answer("200 OK", "[]");
+    let tunnel = start(Profile {
+        username: "service/anna".to_owned(),
+        ..server.profile()
+    });
+    let mut limits = tunnel.limits();
+    let connected = async {
+        reached(&tunnel, "connected", is_connected).await;
+        // Its channel is opened after one for the limits would be.
+        request_other(&tunnel).await;
+    };
+    tokio::select! {
+        answered = limits.next() => panic!("{answered:?}"),
+        () = connected => {}
+    }
+    assert_eq!(server.seen.lock().requests, [OTHER]);
+    tunnel.stop().await;
+    assert_eq!(in_time("the end", limits.next()).await, None);
 }

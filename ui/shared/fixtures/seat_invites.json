@@ -1,0 +1,39 @@
+[
+  {
+    "id": 2,
+    "seats": 30,
+    "expires_at": 1799971200000,
+    "access_ends_at": null,
+    "group_ids": [
+      1
+    ],
+    "used": 2,
+    "created_at": 1796169600000,
+    "created_by": "alice",
+    "closed_at": null,
+    "joined": [
+      {
+        "username": "bob",
+        "joined_at": 1796206400000,
+        "deleted": false
+      },
+      {
+        "username": "eli",
+        "joined_at": 1796210000000,
+        "deleted": true
+      }
+    ]
+  },
+  {
+    "id": 1,
+    "seats": 20,
+    "expires_at": 1793491200000,
+    "access_ends_at": 1796083200000,
+    "group_ids": [],
+    "used": 0,
+    "created_at": 1790812800000,
+    "created_by": null,
+    "closed_at": 1791417600000,
+    "joined": []
+  }
+]
