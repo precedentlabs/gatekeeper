@@ -679,13 +679,34 @@ async fn a_connection_is_audited_from_login_to_close() {
         });
         assert_eq!(detail(&login), expected);
 
-        let mut received = 0;
-        for _ in 0..2 {
+        let send_404 = async |request: &str, expected_body: &str| {
             let local = client.tunnel.local_addr().expect("bound");
             let local = TcpStream::connect(local).await.expect("connects");
-            let answer = exchange(local, REQUEST).await;
+            let answer = exchange(local, request).await;
             assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
-            received += answer.len();
+            let (_, body) = answer.split_once("\r\n\r\n").expect("HTTP headers");
+            assert_eq!(body, expected_body);
+        };
+        for _ in 0..2 {
+            send_404(
+                REQUEST,
+                r#"{"error":{"message":"Not found.","type":"invalid_request_error","param":null,"code":"not_found"}}"#,
+            )
+            .await;
+        }
+        let mut sent = REQUEST.len() * 2;
+        if n == 1 {
+            let payload = format!(r#"{{"model":"missing","pad":"{}"}}"#, "x".repeat(16 << 10));
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            send_404(
+                &request,
+                r#"{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+            )
+            .await;
+            sent += request.len();
         }
         client.tunnel.stop().await;
         let closed = server
@@ -699,8 +720,15 @@ async fn a_connection_is_audited_from_login_to_close() {
         );
         let closed = detail(&closed);
         assert_eq!(closed["reason"], "client");
-        assert_eq!(closed["bytes_in"], REQUEST.len() * 2);
-        assert_eq!(closed["bytes_out"], received);
+        let bytes_in = closed["bytes_in"].as_u64().expect("bytes_in");
+        let bytes_out = closed["bytes_out"].as_u64().expect("bytes_out");
+        assert!(bytes_in > 0 && bytes_out > 0, "{closed}");
+        if n == 1 {
+            assert!(
+                bytes_in < (sent / 2) as u64,
+                "expected compressed bytes_in ({bytes_in}) < half of {sent}"
+            );
+        }
     }
     server.stop().await;
 }
