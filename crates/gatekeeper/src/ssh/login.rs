@@ -4,7 +4,7 @@
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::Context as _;
-use gk_proto::{JOIN_HOST, TUNNEL_HOST, login};
+use gk_proto::{ChannelMode, JOIN_HOST, TUNNEL_HOST, TUNNEL_ZSTD_HOST, login};
 use jiff::{SignedDuration, Timestamp};
 use russh::keys::PublicKey;
 use serde_json::Map;
@@ -213,7 +213,12 @@ impl Handler {
 
     pub(super) fn join_only(&mut self, key: PublicKey) {
         let peer = JoinPeer::new(key, self.ip);
-        self.access = Some(Access::new(JOIN_HOST, 1, &self.server.join, peer));
+        self.access = Some(Access::new(
+            &[(JOIN_HOST, ChannelMode::Plain)],
+            1,
+            &self.server.join,
+            peer,
+        ));
     }
 
     pub(super) async fn log_in(&mut self, verified: Verified, client: &[u8]) -> anyhow::Result<()> {
@@ -301,7 +306,10 @@ impl Handler {
             ]),
         });
         self.access = Some(Access::new(
-            TUNNEL_HOST,
+            &[
+                (TUNNEL_HOST, ChannelMode::Plain),
+                (TUNNEL_ZSTD_HOST, ChannelMode::Zstd),
+            ],
             MAX_CHANNELS,
             &realm.router,
             identity.clone(),
