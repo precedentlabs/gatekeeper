@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::anyhow;
 use axum::{Extension, Router};
 use foldhash::HashMap;
 use gk_proto::{JOIN_USER, TUNNEL_PORT, crypto};
@@ -51,6 +52,10 @@ use crate::{
 
 /// Channels at once on a logged-in connection. A join-only connection needs one.
 const MAX_CHANNELS: usize = 256;
+
+/// How much a join-only connection may send on its channels in all: anyone can open one, and what
+/// the server has not read stays in memory. A join takes a few KiB.
+const MAX_JOIN_DATA: usize = 64 << 10;
 
 /// Time limits. Not configurable; tests replace them.
 #[derive(Clone, Copy)]
@@ -231,6 +236,8 @@ struct Handler {
     running: HashMap<ChannelId, AbortHandle>,
     /// Tells the connection's task about the login; never used by a join-only connection.
     login: Option<oneshot::Sender<Login>>,
+    /// What a join-only connection has sent on its channels.
+    join_data: usize,
 }
 
 impl Handler {
@@ -249,6 +256,7 @@ impl Handler {
             channels,
             running: HashMap::default(),
             login: Some(login),
+            join_data: 0,
         }
     }
 
@@ -357,6 +365,40 @@ impl russh::server::Handler for Handler {
         };
         reply.reject(failure).await;
         Ok(())
+    }
+
+    fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> impl Future<Output = anyhow::Result<()>> {
+        let is_join_only = self.login.is_some();
+        if is_join_only {
+            self.join_data += data.len();
+        }
+        ready(if self.join_data > MAX_JOIN_DATA {
+            Err(anyhow!("a join-only connection sent too much"))
+        } else {
+            Ok(())
+        })
+    }
+
+    /// Clients have no use for it, and russh keeps a record for each change between it and data,
+    /// which is many times larger than a short packet.
+    fn extended_data(
+        &mut self,
+        _channel: ChannelId,
+        _code: u32,
+        _data: &[u8],
+        _session: &mut Session,
+    ) -> impl Future<Output = anyhow::Result<()>> {
+        let is_join_only = self.login.is_some();
+        ready(if is_join_only {
+            Err(anyhow!("a join-only connection sent extended data"))
+        } else {
+            Ok(())
+        })
     }
 
     /// The client reads no more answers. A task that waits to write one would never notice.

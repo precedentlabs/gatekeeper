@@ -346,11 +346,21 @@ export type AuditDetails = {
   };
   /** `channel` is the SSH channel or request type; `host` and `port` only for a TCP forward. */
   "tunnel.refused": { channel: string; host?: string; port?: number } | MergedDetail;
-  /** The actor is the creating admin; none for `gatekeeper invite` on the server host. */
-  "invite.created": { is_admin: boolean };
-  /** `key_fingerprint` is the joining key. */
-  "invite.used": { is_admin: boolean };
-  /** `is_admin` only when the code names an invite. */
+  /**
+   * The actor is the creating admin; none for `gatekeeper invite` on the server host. The entry of a
+   * seat code has no target, but the code's id and what it gives.
+   */
+  "invite.created": {
+    is_admin: boolean;
+    seat_invite?: number;
+    seats?: number;
+    expires_at?: number;
+    access_ends_at?: number | null;
+    groups?: string[];
+  };
+  /** `key_fingerprint` is the joining key; the last two name the seat code and who created it. */
+  "invite.used": { is_admin: boolean; seat_invite?: number; created_by?: string | null };
+  /** `is_admin` only when the code names an invite, the last two only for a seat code. */
   "invite.refused":
     | {
         reason:
@@ -368,6 +378,8 @@ export type AuditDetails = {
           | "quota";
         is_admin?: boolean;
         since?: number;
+        seat_invite?: number;
+        created_by?: string | null;
       }
     | TooManySources;
   /** `value` is the refused `Host` or `Origin`. */
@@ -377,8 +389,18 @@ export type AuditDetails = {
   /** An API key and the contact fields of a tenant appear only as `"changed"` in `new`. */
   "admin.changed": Changes & {
     object:
-      "user" | "key" | "group" | "provider" | "endpoint" | "model" | "price" | "policy" | "setting" | "tenant"
-      | "assignment";
+      | "user"
+      | "key"
+      | "group"
+      | "provider"
+      | "endpoint"
+      | "model"
+      | "price"
+      | "policy"
+      | "setting"
+      | "tenant"
+      | "assignment"
+      | "seat_invite";
   };
   /** Written by admins and users. A token appears only as `token: "set"` or `"changed"`. */
   "token.changed": Changes & { object: "token" };

@@ -230,6 +230,8 @@ export function read(path: string, params: URLSearchParams): unknown {
       return golden.assigned_providers;
     case "admin/access-review":
       return { ...golden.access_review, generated_at: Date.now() };
+    case "admin/seat-invites":
+      return golden.seat_invites;
     case "admin/settings":
       return settings(
         params.size === 0
@@ -259,7 +261,11 @@ export function change(method: string, path: string, body: Body): unknown {
   if (providerId) return changeToken(method, Number(providerId));
   const segments = path.split("/");
   const last = segments.at(-1)!;
-  if (last === "invites") return golden.invite_created;
+  if (last === "invites" || last === "seat-invites") return golden.invite_created;
+  if (last === "close") {
+    const code = golden.seat_invites.find((invite) => String(invite.id) === segments.at(-2));
+    return { ...code, closed_at: Date.now() };
+  }
   if (last === "test") return golden.endpoint_test;
   if (last === "discover") return allEndpoints().find((e) => String(e.id) === segments.at(-2));
   if (method === "POST") {

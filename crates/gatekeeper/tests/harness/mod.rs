@@ -15,7 +15,7 @@ pub mod gateway;
 pub mod management;
 pub mod upstream;
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 use gatekeeper::{
     audit::{Actor, Kind, Record},
@@ -33,6 +33,7 @@ use gatekeeper::{
     tenants::Served,
 };
 use gk_client::{
+    join::NewProfile,
     profile::Profile,
     tunnel::{Tunnel, TunnelState},
 };
@@ -153,6 +154,18 @@ impl Server {
     fn whose<'a>(&self, login: &'a str) -> (Arc<AppState>, &'a str) {
         let (realm, username) = login.split_once('/').unwrap_or((TENANT, login));
         (self.realm(realm), username)
+    }
+
+    /// Changes the row of a tenant and puts it into force.
+    pub async fn change_tenant(&self, slug: &'static str, change: &str) {
+        let sql = format!("UPDATE tenant SET {change} WHERE slug = ?1");
+        let service = self.realm(login::SERVICE);
+        let tenant = write(&service, move |t| {
+            t.execute(&sql, [slug])?;
+            tenants::get(t, tenants::by_slug(t, slug)?)
+        });
+        let standing = Arc::new((&tenant.await).into());
+        self.realm(slug).standing.store(standing);
     }
 
     pub async fn write<T: Send + 'static>(
@@ -347,6 +360,17 @@ pub async fn refusal(request: RequestBuilder) -> (u16, String) {
     let body: Value = serde_json::from_slice(&body).expect("JSON");
     let code = body["error"]["code"].as_str().expect("an error");
     (status, code.to_owned())
+}
+
+/// The choices of a user who joins, whose key goes to `dir`.
+pub fn new_profile(dir: &Path) -> NewProfile<'_> {
+    NewProfile {
+        dir,
+        name: "Work",
+        key_name: "laptop",
+        bind_addr: Ipv4Addr::LOCALHOST.into(),
+        bind_port: 0,
+    }
 }
 
 pub fn new_key() -> Arc<PrivateKey> {

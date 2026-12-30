@@ -33,8 +33,7 @@ export function AddConnection({ onSaved, onClose }: AddConnectionProps) {
       const preview = await backend.previewInvite(next);
       if (latest.current !== next) return;
       setInvite(preview);
-      // As the command line names them, so that the two of one server differ.
-      setName(preview.is_admin ? `${preview.server_host}-admin` : preview.server_host);
+      setName(preview.name);
       address.setAddr(preview.bind_addr);
       address.setPort(String(preview.bind_port));
     } catch (reason) {

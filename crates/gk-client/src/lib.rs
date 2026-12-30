@@ -22,6 +22,8 @@ pub enum ClientError {
     Listen { addr: SocketAddr, error: io::Error },
     #[error("a passphrase is required")]
     PassphraseRequired,
+    #[error("a seat code needs your first name, last name and username")]
+    PersonRequired,
     #[error("the passphrase is wrong or the key file is damaged")]
     WrongPassphrase,
     #[error("the server's host key is not the one from the invite")]
@@ -41,6 +43,12 @@ pub enum ClientError {
     Refused { code: String, message: String },
     #[error("the server gave an unexpected answer")]
     UnexpectedReply,
+    /// A join was sent, and it is not known what became of it.
+    #[error(
+        "the server's answer was lost; you may have joined already, ask your admin before you try \
+         again"
+    )]
+    MaybeJoined,
 }
 
 impl From<russh::Error> for ClientError {

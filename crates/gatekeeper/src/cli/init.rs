@@ -171,9 +171,9 @@ mod tests {
             assert_eq!((invite.host.as_str(), invite.port), ("2001:db8::1", 2222));
             assert_eq!(invite.fingerprint, invites[0].fingerprint);
         }
-        let whom = invites.iter().map(|invite| {
-            let InviteFor::Person { username, is_admin } = &invite.kind;
-            (&*invite.tenant, &**username, *is_admin)
+        let whom = invites.iter().map(|invite| match &invite.kind {
+            InviteFor::Person { username, is_admin } => (&*invite.tenant, &**username, *is_admin),
+            InviteFor::Seat => panic!("for one person"),
         });
         assert_eq!(
             whom.collect::<Vec<_>>(),

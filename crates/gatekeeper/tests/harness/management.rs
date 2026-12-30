@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::{Client, in_time};
 
 /// Every admin route, with ids that exist in no database.
-pub const ADMIN_ROUTES: [(Method, &str); 43] = [
+pub const ADMIN_ROUTES: [(Method, &str); 46] = [
     (Method::GET, "users"),
     (Method::POST, "users"),
     (Method::PUT, "users/99"),
@@ -28,6 +28,9 @@ pub const ADMIN_ROUTES: [(Method, &str); 43] = [
     (Method::POST, "providers"),
     (Method::PUT, "providers/99"),
     (Method::DELETE, "providers/99"),
+    (Method::GET, "seat-invites"),
+    (Method::POST, "seat-invites"),
+    (Method::POST, "seat-invites/99/close"),
     (Method::POST, "endpoints"),
     (Method::PUT, "endpoints/99"),
     (Method::DELETE, "endpoints/99"),

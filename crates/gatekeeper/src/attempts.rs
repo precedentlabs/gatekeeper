@@ -19,8 +19,8 @@ const MAX_KEYS: u64 = 10_000;
 pub struct Attempts<K> {
     limit: usize,
     window: Duration,
-    /// When the attempts allowed within the last `window` were made, oldest first.
-    allowed: Cache<K, Arc<Mutex<VecDeque<Instant>>>>,
+    /// When the attempts that count within the last `window` were made, oldest first.
+    counted: Cache<K, Arc<Mutex<VecDeque<Instant>>>>,
 }
 
 impl<K: Clone + Eq + Hash + Send + Sync + 'static> Attempts<K> {
@@ -28,7 +28,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Attempts<K> {
         Self {
             limit,
             window,
-            allowed: Cache::builder()
+            counted: Cache::builder()
                 .max_capacity(MAX_KEYS)
                 .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .time_to_idle(window)
@@ -38,17 +38,31 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Attempts<K> {
 
     /// Whether the attempt is allowed. One that is not does not count.
     pub fn allow(&self, key: &K, now: Instant) -> bool {
-        let allowed = self.allowed.get_with_by_ref(key, Arc::default);
-        let mut allowed = allowed.lock();
-        while allowed
+        let counted = self.counted.get_with_by_ref(key, Arc::default);
+        let mut counted = counted.lock();
+        self.forget_old(&mut counted, now);
+        let is_allowed = counted.len() < self.limit;
+        if is_allowed {
+            counted.push_back(now);
+        }
+        is_allowed
+    }
+
+    /// Whether [`Self::allow`] would refuse an attempt. For one whose outcome decides whether it
+    /// counts: ask before it, and call [`Self::allow`] afterwards.
+    pub fn is_full(&self, key: &K, now: Instant) -> bool {
+        self.counted.get(key).is_some_and(|counted| {
+            let mut counted = counted.lock();
+            self.forget_old(&mut counted, now);
+            counted.len() >= self.limit
+        })
+    }
+
+    fn forget_old(&self, counted: &mut VecDeque<Instant>, now: Instant) {
+        while counted
             .pop_front_if(|at| now.duration_since(*at) >= self.window)
             .is_some()
         {}
-        let is_allowed = allowed.len() < self.limit;
-        if is_allowed {
-            allowed.push_back(now);
-        }
-        is_allowed
     }
 }
 
@@ -78,6 +92,8 @@ mod tests {
             ("a", 90, true),
         ] {
             let now = start + Duration::from_secs(second);
+            let is_full = attempts.is_full(&key, now);
+            assert_eq!(is_full, !expected, "{key} at {second} s, only asked");
             assert_eq!(attempts.allow(&key, now), expected, "{key} at {second} s");
         }
     }

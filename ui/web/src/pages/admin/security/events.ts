@@ -172,6 +172,7 @@ const OBJECTS: Words<"admin.changed" | "token.changed", "object"> = {
   setting: "settings",
   tenant: "organization",
   assignment: "assignment",
+  seat_invite: "seat code",
   token: "token",
 };
 
@@ -363,6 +364,8 @@ export function sentence(event: AuditEvent): string {
     return `Unrecognised event ${quote(kind)}${by}${on}${from}`;
   }
   const admin = detail.is_admin === true ? "admin " : "";
+  const seatCode =
+    detail.seat_invite === undefined ? null : `seat code ${quote(detail.seat_invite)}`;
   switch (kind) {
     case "login.accepted": {
       const key = admin && " with an admin key";
@@ -391,14 +394,18 @@ export function sentence(event: AuditEvent): string {
       return `Refused ${who ?? "a client"}${from} ${asked}`;
     }
     case "invite.created":
+      if (seatCode) return `${who} created ${seatCode} with ${number(detail.seats, formatCount)} seats`;
       return who === null
         ? `An ${admin}invite for ${quote(target)} was created on the server host`
         : `${who} created an ${admin}invite for ${quote(target)}`;
     case "invite.used":
-      return `An ${admin}invite for ${quote(target)} was used${from}`;
+      return seatCode
+        ? `${quote(target)} joined with ${seatCode} of ${show(detail.created_by)}${from}`
+        : `An ${admin}invite for ${quote(target)} was used${from}`;
     case "invite.refused": {
-      const invite = target === null ? "an invite" : `the ${admin}invite for ${quote(target)}`;
-      return `Refused ${invite}${from}: ${word(INVITE, detail.reason)}`;
+      const whom = target === null ? "" : ` for ${quote(target)}`;
+      const invite = seatCode ?? (target === null ? "an invite" : `the ${admin}invite`);
+      return `Refused ${invite}${whom}${from}: ${word(INVITE, detail.reason)}`;
     }
     case "guard.blocked": {
       const value = detail.value === undefined ? "" : ` ${quote(detail.value)}`;
@@ -413,7 +420,8 @@ export function sentence(event: AuditEvent): string {
     }
     case "admin.changed":
     case "token.changed":
-      return changed(event, who ?? "The server host");
+      // Only a join with a seat code has a key but no user.
+      return changed(event, who ?? (event.key_fingerprint === null ? "The server host" : "A seat code"));
     case "access.refused":
       return `Refused ${who}${from} the model ${quote(target)}: ${word(ACCESS, detail.reason)}`;
     case "admin.opened":

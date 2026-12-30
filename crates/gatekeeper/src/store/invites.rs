@@ -1,12 +1,17 @@
-//! Invites: a one-time code that registers a key for a user.
+//! Codes that register a key: an invite is for one person, once; a seat code ([`seats`]) is for
+//! several, who become users with it.
 
-use gk_proto::invite::{Invite, InviteFor, code_hash};
+use gk_proto::{
+    invite::{Invite, InviteFor, code_hash},
+    join::Person,
+    login,
+};
 use jiff::{SignedDuration, Timestamp};
-use rusqlite::{OptionalExtension as _, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use russh::keys::{PublicKey, ssh_key::Fingerprint};
 use serde_json::{Map, Value};
 
-use super::{keys, severity, users};
+use super::{keys, seats, severity, users};
 use crate::{
     audit::{self, Actor, Event, Kind},
     config::PublicAddress,
@@ -29,6 +34,9 @@ pub struct NewInvite<'a> {
 /// Holds the code, so it has no `Debug`.
 pub struct Created {
     pub invite: Invite,
+    /// Whom it is for.
+    pub login: String,
+    pub is_admin: bool,
     pub expires_at: Timestamp,
 }
 
@@ -57,9 +65,11 @@ pub fn create(
         now,
         actor,
         Kind::InviteCreated,
-        (&user.username, new.is_admin),
+        (Some(&user.username), detail(new.is_admin)),
     )?;
     Ok(Created {
+        login: login::format(new.tenant, &user.username),
+        is_admin: new.is_admin,
         invite: Invite {
             host: new.address.host.clone(),
             port: new.address.port,
@@ -75,39 +85,75 @@ pub fn create(
     })
 }
 
-/// Someone presenting a code, with the key to register.
-pub struct Redemption<'a> {
-    pub code: &'a [u8; 32],
-    pub key_name: &'a str,
-    pub public_key: &'a PublicKey,
+/// A code that is not accepted. Nothing was changed. The caller audits it: refusals are subject to
+/// flood control.
+pub struct Refused {
+    pub reason: &'static str,
+    /// Whom the invite is for, or who asked for a seat.
+    pub target: Option<String>,
+    /// What else the audit log says about the invite.
+    pub detail: Map<String, Value>,
+    /// The answer.
+    pub error: ApiError,
 }
 
-pub enum Redeemed {
-    Joined {
+pub enum Failed {
+    Refused(Box<Refused>),
+    Error(ApiError),
+}
+
+impl Refused {
+    /// A code that leads nowhere, whatever the reason: the answer does not tell it.
+    pub fn invalid(reason: &'static str) -> Self {
+        Self {
+            reason,
+            target: None,
+            detail: Map::new(),
+            error: ApiError::InvalidInvite,
+        }
+    }
+}
+
+impl From<Refused> for Failed {
+    fn from(refused: Refused) -> Self {
+        Self::Refused(Box::new(refused))
+    }
+}
+
+impl From<ApiError> for Failed {
+    fn from(error: ApiError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<rusqlite::Error> for Failed {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Error(error.into())
+    }
+}
+
+/// What a code that works leads to.
+pub enum Usable {
+    Person {
+        id: i64,
+        user_id: i64,
         username: String,
         is_admin: bool,
     },
-    /// Nothing was changed. The caller audits it: refusals are subject to flood control.
-    Refused {
-        reason: &'static str,
-        /// Username and admin flag, when the code names an invite.
-        invite: Option<(String, bool)>,
-    },
+    Seat(seats::Open),
 }
 
-/// Uses up the invite with this code and registers the key for its user.
-pub fn redeem(
-    transaction: &Transaction<'_>,
-    now: Timestamp,
-    actor: Actor<'_>,
-    redemption: &Redemption<'_>,
-) -> Result<Redeemed, ApiError> {
-    let invite = transaction
+/// The invite with this [`code_hash`], if it can be used now.
+pub fn find(conn: &Connection, now: Timestamp, hash: &[u8; 48]) -> Result<Usable, Failed> {
+    if let Some(seat) = seats::find(conn, now, hash)? {
+        return Ok(Usable::Seat(seat));
+    }
+    let invite = conn
         .prepare_cached(
             "SELECT invite.id, user_id, username, is_admin, expires_at, used_at IS NOT NULL, \
              enabled, ends_at FROM invite JOIN user ON user.id = user_id WHERE code_hash = ?1",
         )?
-        .query_row([code_hash(redemption.code)], |row| {
+        .query_row([hash], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -122,59 +168,122 @@ pub fn redeem(
         .optional()?;
     let Some((id, user_id, username, is_admin, expires_at, is_used, enabled, ends_at)) = invite
     else {
-        return Ok(Redeemed::Refused {
-            reason: "unknown",
-            invite: None,
-        });
+        return Err(Refused::invalid("unknown").into());
     };
-    let now_ms = now.as_millisecond();
-    let refusal = if is_used {
-        Some("used")
-    } else if expires_at <= now_ms {
-        Some("expired")
+    let reason = if is_used {
+        "used"
+    } else if expires_at <= now.as_millisecond() {
+        "expired"
     } else if !enabled || end_date::is_over(ends_at, now) {
-        Some("user_disabled")
+        "user_disabled"
     } else {
-        None
-    };
-    if let Some(reason) = refusal {
-        return Ok(Redeemed::Refused {
-            reason,
-            invite: Some((username, is_admin)),
+        return Ok(Usable::Person {
+            id,
+            user_id,
+            username,
+            is_admin,
         });
-    }
-    transaction
-        .prepare_cached("UPDATE invite SET used_at = ?2 WHERE id = ?1")?
-        .execute(params![id, now_ms])?;
-    let key = keys::NewKey {
-        name: redemption.key_name,
-        public_key: redemption.public_key,
-        is_admin,
     };
-    keys::insert(transaction, now, user_id, &key)?;
-    append(
-        transaction,
-        now,
-        actor,
-        Kind::InviteUsed,
-        (&username, is_admin),
-    )?;
-    Ok(Redeemed::Joined { username, is_admin })
+    let refused = Refused {
+        target: Some(username),
+        detail: detail(is_admin),
+        ..Refused::invalid(reason)
+    };
+    Err(refused.into())
 }
 
-fn append(
+/// Someone with a code that works, and the key to register.
+pub struct Redemption<'a> {
+    pub key_name: &'a str,
+    pub public_key: &'a PublicKey,
+    /// Who takes the seat.
+    pub person: Option<&'a Person>,
+    /// The tenant's quota.
+    pub max_users: Option<u32>,
+}
+
+pub struct Joined {
+    pub username: String,
+    pub is_admin: bool,
+}
+
+impl Usable {
+    /// Uses up the invite or a seat and registers the key for its user.
+    pub fn redeem(
+        self,
+        transaction: &Transaction<'_>,
+        now: Timestamp,
+        actor: Actor<'_>,
+        redemption: &Redemption<'_>,
+    ) -> Result<Joined, Failed> {
+        let (user_id, joined, detail) = match (self, redemption.person) {
+            (
+                Self::Person {
+                    id,
+                    user_id,
+                    username,
+                    is_admin,
+                },
+                None,
+            ) => {
+                transaction
+                    .prepare_cached("UPDATE invite SET used_at = ?2 WHERE id = ?1")?
+                    .execute(params![id, now.as_millisecond()])?;
+                let joined = Joined { username, is_admin };
+                (user_id, joined, detail(is_admin))
+            }
+            (Self::Seat(seat), Some(person)) => {
+                let who = (person, redemption.max_users);
+                let user_id = seat.take(transaction, now, actor, who)?;
+                let joined = Joined {
+                    username: person.username.clone(),
+                    is_admin: false,
+                };
+                (user_id, joined, seat.detail())
+            }
+            _ => {
+                return Err(ApiError::InvalidRequest(
+                    "A seat code needs first name, last name and username, and an invite for one \
+                     person takes none.",
+                )
+                .into());
+            }
+        };
+        let key = keys::NewKey {
+            name: redemption.key_name,
+            public_key: redemption.public_key,
+            is_admin: joined.is_admin,
+        };
+        keys::insert(transaction, now, user_id, &key)?;
+        append(
+            transaction,
+            now,
+            actor,
+            Kind::InviteUsed,
+            (Some(&joined.username), detail),
+        )?;
+        Ok(joined)
+    }
+}
+
+/// What every audit entry about an invite says.
+pub(super) fn detail(is_admin: bool) -> Map<String, Value> {
+    Map::from_iter([("is_admin".to_owned(), Value::Bool(is_admin))])
+}
+
+pub(super) fn append(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
     kind: Kind,
-    (username, is_admin): (&str, bool),
+    (username, detail): (Option<&str>, Map<String, Value>),
 ) -> rusqlite::Result<()> {
     let event = Event {
         kind,
-        severity: severity(is_admin),
+        severity: severity(detail["is_admin"] == true),
         actor,
-        target: Some(username.into()),
-        detail: Map::from_iter([("is_admin".to_owned(), Value::Bool(is_admin))]),
+        target: username.map(Into::into),
+        detail,
     };
     audit::append(transaction, now, &event).map(drop)
 }
@@ -187,23 +296,34 @@ mod tests {
     };
     use crate::db::Db;
 
+    async fn try_join(
+        db: &Db,
+        code: [u8; 32],
+        now: Timestamp,
+        key_name: &'static str,
+    ) -> Result<Joined, Failed> {
+        let public_key = key();
+        let redeemed = db.write(move |t| {
+            let redemption = Redemption {
+                key_name,
+                public_key: &public_key,
+                person: None,
+                max_users: None,
+            };
+            find(t, now, &code_hash(&code))?.redeem(t, now, Actor::default(), &redemption)
+        });
+        redeemed.await
+    }
+
     /// `joined` or the reason why not.
     async fn join(db: &Db, code: [u8; 32], now: Timestamp) -> &'static str {
-        let public_key = key();
-        let redeemed = write(db, move |t| {
-            let redemption = Redemption {
-                code: &code,
-                key_name: "laptop",
-                public_key: &public_key,
-            };
-            redeem(t, now, Actor::default(), &redemption)
-        });
-        match redeemed.await.expect("no error") {
-            Redeemed::Joined { username, .. } => {
-                assert_eq!(username, "bob");
+        match try_join(db, code, now, "laptop").await {
+            Ok(joined) => {
+                assert_eq!(joined.username, "bob");
                 "joined"
             }
-            Redeemed::Refused { reason, .. } => reason,
+            Err(Failed::Refused(refused)) => refused.reason,
+            Err(Failed::Error(error)) => panic!("{error}"),
         }
     }
 
@@ -263,16 +383,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
         let code = invite(&db, NOW, false).await.expect("creates").invite.code;
-        let public_key = key();
-        let result = write(&db, move |t| {
-            let redemption = Redemption {
-                code: &code,
-                key_name: "\n",
-                public_key: &public_key,
-            };
-            redeem(t, NOW, Actor::default(), &redemption)
-        });
-        assert!(matches!(result.await, Err(ApiError::InvalidRequest(_))));
+        let result = try_join(&db, code, NOW, "\n").await;
+        assert!(matches!(
+            result,
+            Err(Failed::Error(ApiError::InvalidRequest(_)))
+        ));
         assert_eq!(join(&db, code, NOW).await, "joined");
     }
 }

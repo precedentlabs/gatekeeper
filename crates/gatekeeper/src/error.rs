@@ -243,10 +243,16 @@ impl ApiError {
         }
     }
 
-    pub fn render(&self, dialect: Dialect) -> Response {
+    /// Logs an internal error with its source. [`Self::render`] does it; this is for a task whose
+    /// request may be gone, and with it the answer.
+    pub fn log(&self, what: &'static str) {
         if let Self::Internal(error) = self {
-            tracing::error!(error = format!("{error:#}"), "internal error");
+            tracing::error!(error = format!("{error:#}"), "{what}");
         }
+    }
+
+    pub fn render(&self, dialect: Dialect) -> Response {
+        self.log("internal error");
         let (status, code) = self.status_and_code();
         let message = &self.to_string();
         let mut response = match dialect {

@@ -8,7 +8,6 @@ use http::{StatusCode, request::Parts};
 use jiff::Timestamp;
 use rusqlite::{Connection, Transaction};
 use tokio::{runtime::Handle, time::sleep};
-use tracing::Instrument as _;
 
 use super::extract::Caller;
 use crate::{
@@ -16,6 +15,7 @@ use crate::{
     conns::Conns,
     end_date,
     error::ApiError,
+    own_task::in_own_task,
     realm::Realm,
     ssh::Identity,
     state::AppState,
@@ -151,19 +151,10 @@ impl<R: Right> Commit<R> {
             let answer = step(written).await;
             let reloaded = state.reload().await;
             let answer = answer.and_then(|answer| reloaded.map(|()| answer));
-            answer.inspect_err(|error| log("a change is stored but not in force", error))
+            answer.inspect_err(|error| error.log("a change is stored but not in force"))
         })
         .await
     }
-}
-
-/// Runs `work` to its end: the request is dropped when its client goes away.
-async fn in_own_task<T: Send + 'static>(
-    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
-) -> Result<T, ApiError> {
-    // Detached when the request goes away; it ends by itself.
-    let task = tokio::spawn(work.in_current_span());
-    task.await.map_err(anyhow::Error::from)?
 }
 
 /// Closes the connections that a committed change ends. A login that comes now asks the database.
@@ -216,7 +207,7 @@ async fn write<R: Right, T: Send + 'static>(
     written.inspect_err(|error| match error {
         // Here, because the connection is being closed, and the request goes with it.
         ApiError::AdminKeyRequired => caller.note_denied(&state.audit),
-        _ => log("a change failed", error),
+        _ => error.log("a change failed"),
     })
 }
 
@@ -284,13 +275,6 @@ fn usable_key(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<
         Ok(key)
     } else {
         Err(ApiError::NotFound)
-    }
-}
-
-/// For a task whose request may be gone, and with it the answer that would log the error.
-fn log(what: &'static str, error: &ApiError) {
-    if let ApiError::Internal(error) = error {
-        tracing::error!(error = format!("{error:#}"), "{what}");
     }
 }
 

@@ -212,6 +212,30 @@ test.each([
     "An invite for “eve” was created on the server host",
   ],
   [
+    "a new seat code",
+    event("invite.created", { ...alice, detail: { is_admin: false, seat_invite: 3, seats: 20 } }),
+    "alice created seat code “3” with 20 seats",
+  ],
+  [
+    "a join with a seat code",
+    event("invite.used", {
+      ip: "10.0.0.2",
+      target: "eve",
+      detail: { is_admin: false, seat_invite: 3, created_by: "alice" },
+    }),
+    "“eve” joined with seat code “3” of alice from 10.0.0.2",
+  ],
+  [
+    "a seat code without a free seat",
+    event("invite.refused", { detail: { reason: "full", seat_invite: 3, created_by: "alice" } }),
+    "Refused seat code “3”: all seats are used",
+  ],
+  [
+    "a username that is taken",
+    event("invite.refused", { target: "eve", detail: { reason: "name_taken", seat_invite: 3 } }),
+    "Refused seat code “3” for “eve”: the username is taken",
+  ],
+  [
     "a refused channel",
     event("tunnel.refused", { ...bob, detail: { channel: "session" } }),
     "Refused bob from 10.0.0.2 a “session” channel",
@@ -480,6 +504,24 @@ test.each([
       detail: { object: "user", old: { enabled: true }, new: null },
     }),
     "The server host deleted user “eve”",
+  ],
+  [
+    "a user whom a seat code created",
+    event("admin.changed", {
+      key_fingerprint: "SHA512:x",
+      target: "eve",
+      detail: { object: "user", old: null, new: { enabled: true } },
+    }),
+    "A seat code created user “eve”",
+  ],
+  [
+    "a closed seat code",
+    event("admin.changed", {
+      ...alice,
+      target: "3",
+      detail: { object: "seat_invite", old: { closed: false }, new: { closed: true } },
+    }),
+    "alice changed seat code “3”: closed no → yes",
   ],
   [
     "an endpoint created on a new host",

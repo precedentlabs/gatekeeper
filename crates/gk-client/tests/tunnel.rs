@@ -7,7 +7,7 @@ use std::{
 
 use gk_client::{
     ClientError,
-    join::{NewProfile, join},
+    join::{NewProfile, join, look_up},
     keys::load_key,
     profile::{Profile, Profiles},
     session::Algorithms,
@@ -16,6 +16,7 @@ use gk_client::{
 use gk_proto::{
     crypto,
     invite::{Invite, InviteFor},
+    join::Person,
 };
 use harness::{
     Mode, TestServer, connect, in_time, is_connected, is_failed, is_reconnecting, key_files,
@@ -25,7 +26,7 @@ use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    time::{Instant, pause, timeout},
+    time::{Instant, pause, sleep, timeout},
 };
 
 const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\n";
@@ -740,7 +741,7 @@ async fn join_registers_a_key_that_then_connects() {
             &format!(r#"{{"login":"acme/alice","is_admin":{is_admin}}}"#),
         );
         let invite = invite(&server, is_admin);
-        let profile = join(&invite, new_profile(&dir), passphrase)
+        let profile = join(&invite, new_profile(&dir), None, passphrase)
             .await
             .expect("joined");
         assert_eq!(
@@ -751,7 +752,8 @@ async fn join_registers_a_key_that_then_connects() {
         assert!(request.starts_with("POST /join HTTP/1.1\r\n"), "{request}");
         assert!(request.contains("\r\nhost: localhost\r\n"), "{request}");
         let code = ["7"; 32].join(",");
-        let body = format!(r#"{{"tenant":"acme","code":[{code}],"key_name":"laptop"}}"#);
+        let body =
+            format!(r#"{{"tenant":"acme","code":[{code}],"key_name":"laptop","person":null}}"#);
         assert!(request.ends_with(&body), "{request}");
         assert_eq!(profile.username, "acme/alice");
         assert_eq!(profile.host_fingerprint, server.fingerprint);
@@ -785,19 +787,23 @@ async fn a_failed_join_leaves_no_key() {
     let dir = tempfile::tempdir().expect("temp dir");
 
     for passphrase in [None, Some("")] {
-        let refused = join(&invite(&server, true), new_profile(&dir), passphrase).await;
+        let refused = join(&invite(&server, true), new_profile(&dir), None, passphrase).await;
         assert!(matches!(refused, Err(ClientError::PassphraseRequired)));
     }
+    let mut seat = invite(&server, false);
+    seat.kind = InviteFor::Seat;
+    let refused = join(&seat, new_profile(&dir), None, None).await;
+    assert!(matches!(refused, Err(ClientError::PersonRequired)));
     assert_eq!(
         server.seen.lock().connections,
         0,
-        "admin without passphrase"
+        "admin without passphrase, seat without a person"
     );
 
     let mut wrong_host = invite(&server, false);
     let other_key = crypto::generate_key().expect("a key");
     wrong_host.fingerprint = crypto::fingerprint(other_key.public_key());
-    let refused = join(&wrong_host, new_profile(&dir), None).await;
+    let refused = join(&wrong_host, new_profile(&dir), None, None).await;
     assert!(matches!(refused, Err(ClientError::HostKeyMismatch)));
     assert!(server.seen.lock().logins.is_empty(), "nothing was sent");
     assert_eq!(key_files(&dir), 0, "wrong host key");
@@ -806,7 +812,7 @@ async fn a_failed_join_leaves_no_key() {
         "400 Bad Request",
         r#"{"error":{"message":"Ask for a new invite","type":"invalid_request_error","param":null,"code":"invalid_invite"}}"#,
     );
-    let refused = join(&invite(&server, false), new_profile(&dir), None).await;
+    let refused = join(&invite(&server, false), new_profile(&dir), None, None).await;
     assert!(
         matches!(&refused, Err(ClientError::Refused { code, message })
             if code == "invalid_invite" && message == "Ask for a new invite"),
@@ -831,13 +837,128 @@ async fn a_failed_join_leaves_no_key() {
             "an admin key without a passphrase",
             answer("200 OK", r#"{"login":"acme/alice","is_admin":true}"#),
         ),
+        (
+            "a text that a terminal would obey",
+            answer(
+                "400 Bad Request",
+                r#"{"error":{"message":"a\u001b[2Jb","code":"invalid_invite"}}"#,
+            ),
+        ),
     ] {
         *server.answer.lock() = reply;
-        let refused = join(&invite(&server, false), new_profile(&dir), None).await;
-        assert!(
-            matches!(refused, Err(ClientError::UnexpectedReply)),
-            "{case}"
-        );
+        let refused = join(&invite(&server, false), new_profile(&dir), None, None).await;
+        assert!(matches!(refused, Err(ClientError::MaybeJoined)), "{case}");
         assert_eq!(key_files(&dir), 0, "{case}");
+    }
+}
+
+/// Gives the server a place once it has turned a client away.
+async fn make_room(server: &TestServer) {
+    while server.seen.lock().connections < 2 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    server.mode.send_replace(Mode::Serve);
+}
+
+#[tokio::test]
+async fn a_join_waits_for_a_place_at_the_server_and_is_sent_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for full in [Mode::Down, Mode::BreakLogin] {
+        let server = TestServer::start(full).await;
+        let mut seat = invite(&server, false);
+        seat.kind = InviteFor::Seat;
+        let person = Person {
+            first_name: "Carol".to_owned(),
+            last_name: "Jones".to_owned(),
+            username: "carol".to_owned(),
+        };
+        let join = || Box::pin(join(&seat, new_profile(&dir), Some(person.clone()), None));
+        *server.answer.lock() = answer("200 OK", r#"{"login":"acme/carol","is_admin":false}"#);
+        let both = async { tokio::join!(join(), make_room(&server)) };
+        let (joined, ()) = in_time("a place", both).await;
+        let profile = joined.expect("joined");
+        assert_eq!(profile.username, "acme/carol", "{full:?}");
+        let request = std::mem::take(&mut server.seen.lock().join_request);
+        let sent = r#""person":{"first_name":"Carol","last_name":"Jones","username":"carol"}}"#;
+        assert!(request.ends_with(sent), "{request}");
+
+        // It hangs up without an answer: the seat may be taken.
+        server.answer.lock().clear();
+        let before = server.seen.lock().connections;
+        let lost = in_time("the end", join()).await;
+        assert!(matches!(lost, Err(ClientError::MaybeJoined)), "{full:?}");
+        assert_eq!(server.seen.lock().connections, before + 1, "{full:?}");
+    }
+}
+
+/// Cuts the waits between the attempts of a client short. Not the attempts: they have a time limit
+/// of their own, by the same clock.
+async fn skip_waits(server: &TestServer) -> ! {
+    let mut tried = 0;
+    loop {
+        sleep(Duration::from_millis(5)).await;
+        let connections = server.seen.lock().connections;
+        if connections == tried {
+            skip(Duration::from_millis(100)).await;
+        } else {
+            tried = connections;
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_a_place_is_asked_for_15_seconds_and_one_that_is_not_there_once() {
+    let server = TestServer::start(Mode::Down).await;
+    let mut invite = invite(&server, false);
+    let since = Instant::now();
+    let asked = async {
+        tokio::select! {
+            end = Box::pin(look_up(&invite)) => end,
+            never = skip_waits(&server) => never,
+        }
+    };
+    let end = timeout(Duration::from_secs(20), asked).await;
+    let end = end.expect("it gives up");
+    assert!(matches!(end, Err(ClientError::Connection(_))));
+    let waited = since.elapsed().as_secs();
+    assert!((15..20).contains(&waited), "{waited} s");
+    let connections = server.seen.lock().connections;
+    assert!(connections >= 5, "{connections} attempts");
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    invite.port = listener
+        .expect("a free port")
+        .local_addr()
+        .expect("bound")
+        .port();
+    let since = Instant::now();
+    let refused = look_up(&invite).await;
+    assert!(matches!(refused, Err(ClientError::Connection(_))));
+    assert!(since.elapsed().as_secs() < 10, "no second attempt");
+}
+
+#[tokio::test]
+async fn a_look_at_an_invite_tells_whose_it_is() {
+    let server = TestServer::start(Mode::Serve).await;
+    let invite = invite(&server, false);
+    for (reply, expected) in [
+        (r#"{"organization":"Acme"}"#, Ok(Some("Acme"))),
+        (r#"{"organization":null}"#, Ok(None)),
+        (r#"{"organization":"a\u001b[2Jb"}"#, Err(())),
+    ] {
+        *server.answer.lock() = answer("200 OK", reply);
+        let preview = look_up(&invite).await;
+        let request = std::mem::take(&mut server.seen.lock().join_request);
+        assert!(
+            request.starts_with("POST /join/preview HTTP/1.1\r\n"),
+            "{request}"
+        );
+        let organization = match &preview {
+            Ok(preview) => Ok(preview.organization.as_deref()),
+            Err(ClientError::UnexpectedReply) => Err(()),
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(organization, expected, "{reply}");
     }
 }

@@ -555,7 +555,9 @@ async fn accounts_look_like_the_fixtures() {
     let before = Timestamp::now();
     let created = post(&admin, "admin/users/2/invites", &json!({"is_admin": false})).await;
     let invite = Invite::decode(created["invite"].as_str().expect("an invite")).expect("valid");
-    let InviteFor::Person { username, is_admin } = &invite.kind;
+    let InviteFor::Person { username, is_admin } = &invite.kind else {
+        panic!("for one person")
+    };
     assert_eq!(
         (&*invite.tenant, &**username, *is_admin),
         ("a", "bob", false)

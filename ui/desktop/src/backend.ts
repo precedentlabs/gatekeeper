@@ -37,6 +37,7 @@ export type Connection = { profile: Profile; url: string; status: Status };
 
 export type InvitePreview = Pick<
   Profile,
+  | "name"
   | "server_host"
   | "server_port"
   | "username"

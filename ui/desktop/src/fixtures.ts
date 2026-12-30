@@ -107,6 +107,7 @@ function preview(invite: string): InvitePreview | Promise<never> {
     username: "alice",
     host_fingerprint: FINGERPRINT,
     is_admin,
+    name: is_admin ? "acme-admin" : "acme",
     bind_addr: "127.0.0.1",
     bind_port: is_admin ? 8081 : 8080,
   };

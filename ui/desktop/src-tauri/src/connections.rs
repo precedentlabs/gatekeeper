@@ -10,7 +10,7 @@ use foldhash::HashMap;
 use gethostname::gethostname;
 use gk_client::{
     ClientError,
-    join::{NewProfile, join},
+    join::{NewProfile, default_name, join},
     keys::load_key,
     profile::{Profile, Profiles},
     tunnel::{Tunnel, TunnelState},
@@ -57,6 +57,8 @@ pub enum Change {
 /// What an invite says, for the user to check. The code stays here.
 #[derive(Serialize)]
 pub struct InvitePreview {
+    /// What to call the connection.
+    name: String,
     server_host: String,
     server_port: u16,
     username: String,
@@ -225,11 +227,17 @@ impl Connections {
     pub async fn preview(&self, invite: &Secret) -> Result<InvitePreview, AppError> {
         let invite = Invite::decode(invite.as_str())?;
         let dir = self.dir.clone();
-        let InviteFor::Person { username, is_admin } = invite.kind;
+        let name = default_name(&invite);
+        let InviteFor::Person { username, is_admin } = invite.kind else {
+            return Err(AppError::Invalid(
+                "This invite is a seat code. Joining with one needs the next version of this app.",
+            ));
+        };
         let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
             bind_addr: Ipv4Addr::LOCALHOST.into(),
             bind_port,
+            name,
             server_host: invite.host,
             server_port: invite.port,
             username: login::format(&invite.tenant, &username),
@@ -241,7 +249,7 @@ impl Connections {
     /// Redeems an invite, saves the connection and starts it. Returns what [`Self::connect`] does.
     pub async fn join(&self, new: NewConnection) -> Result<bool, AppError> {
         let invite = Invite::decode(new.invite.as_str())?;
-        let InviteFor::Person { is_admin, .. } = invite.kind;
+        let is_admin = matches!(invite.kind, InviteFor::Person { is_admin: true, .. });
         if new.remember && is_admin {
             return Err(AppError::AdminPassphrase);
         }
@@ -256,7 +264,7 @@ impl Connections {
         // A damaged file has to show before the invite is used up.
         self.profiles().await?;
         let passphrase = new.passphrase.as_ref().map(Secret::as_str);
-        let profile = Box::pin(join(&invite, choice, passphrase)).await?;
+        let profile = Box::pin(join(&invite, choice, None, passphrase)).await?;
         let id = profile.id.clone();
         self.write_joined(profile).await?;
         self.connect(&id, new.passphrase, new.remember).await
@@ -1032,6 +1040,18 @@ mod tests {
             .await
             .expect("saved");
         assert_eq!(app.only().await.status.state, TunnelState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn a_seat_code_is_refused_before_the_form() {
+        let app = App::with_profile("other", false, &key(None)).await;
+        let mut seat = Invite::decode(&invite(false)).expect("valid");
+        seat.kind = InviteFor::Seat;
+        let refused = app.connections.preview(&secret(&seat.encode())).await;
+        let Err(AppError::Invalid(message)) = refused else {
+            panic!("the form has no fields for it")
+        };
+        assert!(message.contains("seat code"), "{message}");
     }
 
     #[tokio::test]

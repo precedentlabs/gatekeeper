@@ -15,6 +15,7 @@ mod models;
 mod policies;
 mod prices;
 mod providers;
+mod seats;
 mod service;
 mod settings;
 mod tokens;
@@ -88,6 +89,7 @@ fn admin_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .merge(policies::routes())
         .merge(prices::routes())
         .merge(providers::routes())
+        .merge(seats::routes())
         .merge(settings::routes())
         .merge(tokens::routes())
         .merge(usage::routes())

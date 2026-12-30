@@ -62,9 +62,9 @@ struct NewInviteFor {
 }
 
 #[derive(Serialize)]
-struct InviteCreated {
-    invite: String,
-    expires_at: i64,
+pub(super) struct InviteCreated {
+    pub(super) invite: String,
+    pub(super) expires_at: i64,
 }
 
 pub(super) fn routes() -> Router<Arc<AppState>> {

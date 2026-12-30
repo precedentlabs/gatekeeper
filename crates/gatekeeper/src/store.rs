@@ -16,6 +16,7 @@ mod name;
 pub mod policies;
 pub mod prices;
 pub mod providers;
+pub mod seats;
 mod secret;
 pub mod settings;
 pub mod tenants;

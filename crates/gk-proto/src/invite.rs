@@ -29,7 +29,12 @@ pub struct Invite {
 
 /// Whom an invite is for.
 pub enum InviteFor {
-    Person { username: String, is_admin: bool },
+    Person {
+        username: String,
+        is_admin: bool,
+    },
+    /// Whoever takes one of its seats, as a new user who says who they are.
+    Seat,
 }
 
 /// Never carries the input, because that contains the code.
@@ -55,10 +60,11 @@ struct Wire<'a> {
     tenant: Cow<'a, str>,
     #[serde(rename = "c")]
     code: Cow<'a, str>,
-    #[serde(rename = "u")]
-    username: Cow<'a, str>,
-    #[serde(rename = "a")]
-    is_admin: bool,
+    /// With `is_admin` for one person, without both for seats.
+    #[serde(rename = "u", skip_serializing_if = "Option::is_none")]
+    username: Option<Cow<'a, str>>,
+    #[serde(rename = "a", skip_serializing_if = "Option::is_none")]
+    is_admin: Option<bool>,
 }
 
 impl Invite {
@@ -67,15 +73,18 @@ impl Invite {
         reason = "strings, a number and a flag always serialise"
     )]
     pub fn encode(&self) -> String {
-        let InviteFor::Person { username, is_admin } = &self.kind;
+        let (username, is_admin) = match &self.kind {
+            InviteFor::Person { username, is_admin } => (Some(username.into()), Some(*is_admin)),
+            InviteFor::Seat => (None, None),
+        };
         let json = serde_json::to_vec(&Wire {
             host: self.host.as_str().into(),
             port: self.port,
             fingerprint: self.fingerprint.to_string().into(),
             tenant: self.tenant.as_str().into(),
             code: URL_SAFE_NO_PAD.encode(self.code).into(),
-            username: username.as_str().into(),
-            is_admin: *is_admin,
+            username,
+            is_admin,
         })
         .expect("strings, a number and a flag always serialise");
         let mut invite = PREFIX.to_owned();
@@ -99,11 +108,20 @@ impl Invite {
         let fingerprint: Fingerprint = wire.fingerprint.parse().ok()?;
         if !fingerprint.is_sha512()
             || !(wire.tenant == login::SERVICE || username::is_valid_slug(&wire.tenant))
-            || !username::is_valid(&wire.username)
             || !is_valid_address(&wire.host, wire.port)
         {
             return None;
         }
+        let kind = match (wire.username, wire.is_admin) {
+            (Some(username), Some(is_admin)) if username::is_valid(&username) => {
+                InviteFor::Person {
+                    username: username.into_owned(),
+                    is_admin,
+                }
+            }
+            (None, None) => InviteFor::Seat,
+            _ => return None,
+        };
         Some(Self {
             host: wire.host.into_owned(),
             port: wire.port,
@@ -114,10 +132,7 @@ impl Invite {
                 .ok()?
                 .try_into()
                 .ok()?,
-            kind: InviteFor::Person {
-                username: wire.username.into_owned(),
-                is_admin: wire.is_admin,
-            },
+            kind,
         })
     }
 }
@@ -155,15 +170,22 @@ mod tests {
 
     #[test]
     fn encodes_the_documented_format_and_reads_it_back() {
-        let expected = invite(&json("2222", SHA512, "alice", CODE));
+        let person = json("2222", SHA512, "alice", CODE);
+        let expected = invite(&person);
         let decoded = Invite::decode(&format!(" {expected}\n")).expect("a valid invite");
         assert_eq!(decoded.host, "gate.example");
         assert_eq!(decoded.port, 2222);
         assert_eq!(decoded.fingerprint.to_string(), SHA512);
         assert_eq!(decoded.tenant, "acme");
         assert_eq!(decoded.code, [7; 32]);
-        let InviteFor::Person { username, is_admin } = &decoded.kind;
-        assert_eq!((username.as_str(), *is_admin), ("alice", true));
+        assert!(
+            matches!(&decoded.kind, InviteFor::Person { username, is_admin: true } if username == "alice")
+        );
+        assert_eq!(decoded.encode(), expected);
+
+        let expected = invite(&person.replace(r#","u":"alice","a":true"#, ""));
+        let decoded = Invite::decode(&expected).expect("a valid seat code");
+        assert!(matches!(decoded.kind, InviteFor::Seat));
         assert_eq!(decoded.encode(), expected);
     }
 
@@ -173,6 +195,7 @@ mod tests {
         let with_host =
             |host| invite(&json("2222", SHA512, "alice", CODE).replace("gate.example", host));
         let of_tenant = |slug| invite(&json("2222", SHA512, "alice", CODE).replace("acme", slug));
+        let without = |field| invite(&json("2222", SHA512, "alice", CODE).replace(field, ""));
         assert!(Invite::decode(&of_tenant("service")).is_ok());
         for end in 0..good.len() {
             assert!(Invite::decode(&good[..end]).is_err(), "cut at {end}");
@@ -196,6 +219,16 @@ mod tests {
             (
                 "missing field",
                 invite(r#"{"h":"gate.example","p":2222}"#),
+                InviteError::Malformed,
+            ),
+            (
+                "a flag without a username",
+                without(r#","u":"alice""#),
+                InviteError::Malformed,
+            ),
+            (
+                "a username without a flag",
+                without(r#","a":true"#),
                 InviteError::Malformed,
             ),
             (

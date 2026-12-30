@@ -28,8 +28,9 @@ use crate::{
     store::keys,
 };
 
-const MAX_UNAUTHENTICATED: usize = 64;
-const MAX_UNAUTHENTICATED_PER_IP: usize = 8;
+/// The clients of a class all join at the same moment, from one address.
+const MAX_UNAUTHENTICATED: usize = 256;
+const MAX_UNAUTHENTICATED_PER_IP: usize = 32;
 
 /// How long a connection that has to end may take to say goodbye.
 const DISCONNECT_GRACE: Duration = Duration::from_millis(500);
@@ -275,12 +276,12 @@ mod tests {
     fn unauthenticated_connections_are_limited_by_ip_and_in_total() {
         let preauth = Arc::default();
         let take = |last| Permit::take(&preauth, IpAddr::from([192, 0, 2, last]));
-        let mut permits: Vec<_> = (0..8).map(|_| take(1).expect("below the limit")).collect();
+        let mut permits: Vec<_> = (0..32).map(|_| take(1).expect("below the limit")).collect();
         assert_eq!(take(1).err(), Some("ip_limit"));
         permits.pop();
         permits.push(take(1).expect("a place is free again"));
 
-        permits.extend((8..64).map(|n| take(n / 8 + 1).expect("below the limit")));
+        permits.extend((32..=255).map(|n| take(n / 32 + 1).expect("below the limit")));
         assert_eq!(take(1).err(), Some("ip_limit"));
         assert_eq!(take(9).err(), Some("total_limit"));
         drop(permits);
@@ -288,7 +289,7 @@ mod tests {
 
         // The interface half of an IPv6 address is the client's to choose.
         let take = |ip: &str| Permit::take(&preauth, ip.parse().expect("an IP"));
-        let permits: Vec<_> = (0..8)
+        let permits: Vec<_> = (0..32)
             .map(|n| take(&format!("2001:db8::{n}:1")).expect("below the limit"))
             .collect();
         assert_eq!(take("2001:db8::ffff:0:0:1").err(), Some("ip_limit"));

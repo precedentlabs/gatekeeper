@@ -44,6 +44,9 @@ const MAX_ALL_REPORTS: usize = 8;
 const MAX_USER_LISTS: usize = 16;
 /// The same for all realms together.
 const MAX_ALL_USER_LISTS: usize = 32;
+/// Joins and looks at invites at once. Each waits for its turn at the realm's database, also after
+/// its client has hung up.
+const MAX_JOINS: usize = 32;
 
 #[expect(
     clippy::disallowed_types,
@@ -130,6 +133,9 @@ pub struct AppState {
     pub user_lists_at_once: Arc<Semaphore>,
     /// Those lists, for the lists of models that `GateKeeper` shows.
     pub user_lists: UserLists,
+    /// A join or a look at an invite holds a permit until its answer is worked out. There is no
+    /// second one of all realms: a realm whose database is stuck must not hold up the others.
+    pub joins: Arc<Semaphore>,
     pub cipher: Arc<Cipher>,
     /// What the policies have counted; goes on over a [`Self::reload`].
     pub counters: Counters,
@@ -165,6 +171,7 @@ impl AppState {
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
             user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
             user_lists: UserLists::default(),
+            joins: Arc::new(Semaphore::new(MAX_JOINS)),
             cipher: Arc::new(cipher),
             counters: Counters::default(),
             balancer,

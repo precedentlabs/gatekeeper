@@ -12,22 +12,26 @@ use gatekeeper::{
     ssh::{self, Timing},
     store::{
         keys, providers,
+        seats::{self, NewSeats},
         users::{self, UserUpdate},
     },
     tenants::{Served, Tenants},
 };
 use gk_client::{
     ClientError,
-    join::{NewProfile, join},
+    join::join,
     keys::load_key,
     profile::{Profile, Profiles},
     session::Algorithms,
     tunnel::{Tunnel, TunnelState},
 };
-use gk_proto::{JOIN_USER, crypto, invite::Invite};
+use gk_proto::{
+    JOIN_USER, crypto,
+    invite::{Invite, InviteFor},
+};
 use harness::{
-    Client, Server, audit as audit_of, detail, in_time, is_failed, new_key, refusal, until, within,
-    write,
+    Client, Server, audit as audit_of, detail, in_time, is_failed, new_key, new_profile, refusal,
+    until, within, write,
 };
 use http::{
     Method,
@@ -178,14 +182,11 @@ pub mod raw {
         let output = run(&connect[..3], folder, "")
             .await
             .expect_err("two connections");
-        assert!(
-            output.contains(r#"["127.0.0.1", "127.0.0.1-admin"]"#),
-            "{output}"
-        );
+        assert!(output.contains(r#"["a", "a-admin"]"#), "{output}");
         let output = run(&[&connect[..], &["x"]].concat(), folder, "").await;
         let output = output.expect_err("an unknown name");
         assert!(output.contains("there is no such connection"), "{output}");
-        let admin = [&connect[..], &["127.0.0.1-admin"]].concat();
+        let admin = [&connect[..], &["a-admin"]].concat();
         let mut tunnel = Process::start(&admin, folder, "secret").await;
         let url = tunnel.line("Local address: ").await;
         assert!(url.starts_with("http://127.0.0.1:"), "{url}");
@@ -207,7 +208,7 @@ pub mod raw {
                 ..everyday
             })
             .expect("saved");
-        let output = run(&[&connect[..], &["127.0.0.1"]].concat(), folder, "").await;
+        let output = run(&[&connect[..], &["a"]].concat(), folder, "").await;
         let output = output.expect_err("the port is taken");
         assert!(
             output.contains(&format!("Port {bind_port} is already in use")),
@@ -612,14 +613,7 @@ async fn an_invite_registers_one_key_of_its_kind() {
     let server = Server::start().await;
     let dir = tempfile::tempdir().expect("temp dir");
     let join = async |invite: &Invite, passphrase| {
-        let new = NewProfile {
-            dir: dir.path(),
-            name: "Work",
-            key_name: "laptop",
-            bind_addr: Ipv4Addr::LOCALHOST.into(),
-            bind_port: 0,
-        };
-        Box::pin(join(invite, new, passphrase)).await
+        Box::pin(join(invite, new_profile(dir.path()), None, passphrase)).await
     };
 
     let mut invite = server.invite("bob", false).await;
@@ -1067,13 +1061,57 @@ async fn channels_are_limited_until_their_tasks_have_ended() {
 }
 
 #[tokio::test]
+async fn a_connection_that_may_only_join_sends_little() {
+    let server = Server::start().await;
+    let key = new_key();
+    server.add_key("bob", &key, false).await;
+    let address = server.running().address();
+    let head = REQUEST.trim_end();
+    let request = |size: usize| {
+        let padding = "x".repeat(size - head.len() - "\r\nX: \r\n\r\n".len());
+        format!("{head}\r\nX: {padding}\r\n\r\n")
+    };
+    let half = 32 << 10;
+    for (username, host, size, is_extended, is_served) in [
+        (JOIN_USER, "join", half, false, true),
+        (JOIN_USER, "join", half + 1, false, false),
+        (JOIN_USER, "join", 1 << 10, true, false),
+        ("a/bob", "gatekeeper", half + 1, true, true),
+    ] {
+        let case = format!("{username}, {size} bytes more, extended: {is_extended}");
+        let (ssh, is_accepted) = log_in(address, username, &key, 65536).await;
+        assert!(is_accepted, "{case}");
+        let open = || ssh.channel_open_direct_tcpip(host, 80, "127.0.0.1", 1);
+        let first = open().await.expect("a free channel").into_stream();
+        let first = exchange(first, &request(half)).await;
+        assert!(first.starts_with("HTTP/1.1 404 "), "{case}: {first}");
+
+        // What was sent on the first channel still counts.
+        let second = Box::pin(until("a free channel", async || open().await.ok())).await;
+        if is_extended {
+            second.extended_data_bytes(1, "x").await.expect("sent");
+        }
+        // Fails when the server has hung up already.
+        let _ = second.data_bytes(request(size)).await;
+        let mut answer = String::new();
+        let mut second = second.into_stream();
+        let read = in_time(&case, second.read_to_string(&mut answer)).await;
+        read.expect("readable");
+        assert_eq!(answer.starts_with("HTTP/1.1 404 "), is_served, "{case}");
+        if !is_served {
+            until(&case, async || ssh.is_closed().then_some(())).await;
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn ten_refused_logins_are_a_burst() {
     let server = Server::start().await;
     let address = server.running().address();
     // `join` takes any key of the required type, and only that type.
     let weak = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("supported");
     let weak = Arc::new(weak);
-    // Two attempts each, because an IP may have only 8 connections before the login.
     let clients = [(); 5].map(|()| async {
         let (mut ssh, is_accepted) = log_in(address, JOIN_USER, &weak, 65536).await;
         let again = PrivateKeyWithHashAlg::new(Arc::clone(&weak), None);
@@ -1122,11 +1160,11 @@ async fn unauthenticated_connections_are_few_and_short() {
     let (joining, is_accepted) = log_in(address, JOIN_USER, &new_key(), 65536).await;
     assert!(is_accepted, "any key");
     let mut silent = Vec::new();
-    for n in 1..=8 {
+    for n in 1..=32 {
         let mut stream = TcpStream::connect(address).await.expect("connects");
         assert_eq!(
             greeting(&mut stream).await > 0,
-            n < 8,
+            n < 32,
             "number {n} beside the joining one"
         );
         silent.push(stream);
@@ -1365,12 +1403,7 @@ async fn a_login_is_checked_in_the_realm_that_it_names() {
     drop(anna);
 
     // One more than the tenant may have. It is tried again later.
-    write(&service, |t| {
-        Ok(t.execute("UPDATE tenant SET max_connections = 1", [])?)
-    })
-    .await;
-    let tenant = write(&service, |t| gatekeeper::store::tenants::get(t, 2)).await;
-    b.standing.store(Arc::new((&tenant).into()));
+    server.change_tenant("b", "max_connections = 1").await;
     let _first = server.connect("b/bob", false).await;
     let second = new_key();
     server.add_key("b/bob", &second, false).await;
@@ -1459,13 +1492,14 @@ async fn the_command_line_leads_from_init_to_a_request() {
         .await
         .expect("joins");
     assert!(output.contains("Joined as a/root."), "{output}");
-    assert!(output.contains(&next("127.0.0.1")), "{output}");
+    assert!(output.contains("You are joining Tenant a\n"), "{output}");
+    assert!(output.contains(&next("a")), "{output}");
     let output = join(&[&admin], "").await.expect_err("no passphrase");
     assert!(output.contains("a passphrase is required"), "{output}");
     let output = join(&[&admin], "secret")
         .await
         .expect("the invite is unused");
-    assert!(output.contains(&next("127.0.0.1-admin")), "{output}");
+    assert!(output.contains(&next("a-admin")), "{output}");
     let output = join(&[&everyday], "").await.expect_err("the same name");
     assert!(output.contains("already"), "{output}");
     let damaged = &admin[..admin.len() - 1];
@@ -1486,14 +1520,10 @@ async fn the_command_line_leads_from_init_to_a_request() {
     if cfg!(target_os = "linux") {
         let unused = invite(&["invite", "a/root"]).await;
         let output = run(&["join", &unused], folder, "").await.expect("joins");
-        assert!(
-            output.ends_with("connect --profile \"127.0.0.1\"\n"),
-            "{output}"
-        );
+        assert!(output.ends_with("connect --profile \"a\"\n"), "{output}");
     }
 
-    // Next to the two saved connections, a further one gets a port of its own. It is the fifth
-    // and last join that the server allows in a minute.
+    // Next to the two saved connections, a further one gets a port of its own.
     std::fs::create_dir(folder.join("third")).expect("created");
     let saved = folder.join("client/client.toml");
     std::fs::copy(saved, folder.join("third/client.toml")).expect("copied");
@@ -1508,6 +1538,72 @@ async fn the_command_line_leads_from_init_to_a_request() {
     let log = rusqlite::Connection::open(database_path(&config, Realm::Tenant(1))).expect("opens");
     let entries = audit::verify(&log).expect("readable").expect("one chain");
     assert!(entries >= 7, "{entries}");
+    serve.stop().await;
+}
+
+#[tokio::test]
+async fn without_a_terminal_a_seat_code_needs_the_whole_person_before_anything_is_registered() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let folder = dir.path();
+    let (serve, of_init, config) = init_and_serve(folder).await;
+    let tenant = files::database(&config, Realm::Tenant(1)).expect("opens beside the server");
+    let code = tenant.write(|t| {
+        let now = Timestamp::now();
+        let new = NewSeats {
+            seats: 1,
+            expires_at: now.as_millisecond() + 60_000,
+            access_ends_at: None,
+            group_ids: Vec::new(),
+        };
+        seats::create(t, now, Actor::default(), &new)
+    });
+    let code = code.await.expect("a new code");
+    let invite = Invite {
+        tenant: "a".to_owned(),
+        code,
+        kind: InviteFor::Seat,
+        ..of_init
+    };
+    let invite = invite.encode();
+    let who = [
+        "--first-name",
+        "Carol",
+        "--last-name",
+        "Jones",
+        "--username",
+        "carol",
+    ];
+    let join = async |who: &[&str]| {
+        let args = [&["join", &invite, "--dir", "client"], who].concat();
+        run(&args, folder, "").await
+    };
+    let users = async || tenant.read(users::count).await.expect("a valid query");
+    for missing in [0, 2, 4] {
+        let mut who = who.to_vec();
+        who.drain(missing..missing + 2);
+        let output = join(&who).await.expect_err("incomplete");
+        assert!(
+            output.contains("--first-name, --last-name and --username"),
+            "{output}"
+        );
+    }
+    let taken = [&who[..5], &["root"]].concat();
+    let output = join(&taken).await.expect_err("there is a root");
+    assert!(output.contains("already taken"), "{output}");
+    assert_eq!(users().await, 1);
+    let output = join(&who).await.expect("the seat is free");
+    assert!(output.contains("You are joining Tenant a\n"), "{output}");
+    assert!(output.contains("Joined as a/carol."), "{output}");
+    assert_eq!(users().await, 2);
+
+    let person = invite_in(folder, &["invite", "a/root"]).await;
+    let args = [
+        &["join", &person, "--dir", "client", "--profile", "b"],
+        &who[..],
+    ]
+    .concat();
+    let output = run(&args, folder, "").await.expect_err("it names root");
+    assert!(output.contains("names the user already"), "{output}");
     serve.stop().await;
 }
 

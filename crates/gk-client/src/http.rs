@@ -3,6 +3,7 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use bytes::Bytes;
+use gk_proto::display;
 use http::{
     HeaderValue, Method, Request, StatusCode, Uri,
     header::{CONTENT_TYPE, HOST},
@@ -32,7 +33,7 @@ struct RefusalDetail {
 
 /// Sends `method path`, with `body` as JSON, to `host` in the server and decodes the answer of a
 /// 200. The server's error answer is [`ClientError::Refused`], anything else that cannot be
-/// decoded [`ClientError::UnexpectedReply`].
+/// decoded or shown [`ClientError::UnexpectedReply`].
 ///
 /// A channel that the server opens only after the time limit stays open until `session` is
 /// dropped.
@@ -62,8 +63,10 @@ pub(super) async fn exchange<T: DeserializeOwned>(
         match serde_json::from_slice(&body) {
             Ok(Refusal {
                 error: RefusalDetail { code, message },
-            }) => Err(ClientError::Refused { code, message }),
-            Err(_) => Err(ClientError::UnexpectedReply),
+            }) if !message.contains(display::is_unsafe) => {
+                Err(ClientError::Refused { code, message })
+            }
+            _ => Err(ClientError::UnexpectedReply),
         }
     };
     timeout(REPLY_TIMEOUT, answer)

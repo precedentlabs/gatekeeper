@@ -45,7 +45,7 @@ None. The pinned seams below take its place.
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
 | `login.rs` | `<realm>/<name>`: `SERVICE`, `parse`, `format` |
-| `join.rs` | Body and answer of `POST /join` |
+| `join.rs` | Bodies and answers of `POST /join/preview` and `POST /join` |
 | `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` |
 | `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log |
 | `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
@@ -74,7 +74,7 @@ None. The pinned seams below take its place.
 | `http.rs` | One HTTP request on an own channel of a `Session` and its decoded answer |
 | `tunnel.rs` | Listener, reconnect loop, status |
 | `backoff.rs` | Delay sequence |
-| `join.rs` | Join exchange |
+| `join.rs` | Preview of an invite and join exchange, `default_name` |
 
 **`crates/gatekeeper/src/`** (lib plus a thin `main.rs`; `tests/` needs the lib target)
 
@@ -87,6 +87,7 @@ None. The pinned seams below take its place.
 | `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`, `remove_tenant`: a tenant's row, folder and database |
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
 | `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |
+| `own_task.rs` | `in_own_task`: work of a request that goes on when its client hangs up |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
@@ -105,6 +106,7 @@ None. The pinned seams below take its place.
 | `store/monthly_use.rs` | What the policies counted per month: written with the usage rows, restored at start, purged; the `limit.*` audit entries |
 | `store/assignments.rs` | What the service assigns to tenants: terms and chosen models |
 | `store/mirror.rs` | The mirrors of assigned providers and models in a tenant's database; the only writer of them |
+| `store/seats.rs` | Seat codes and who joined with them; one that is taken creates a user |
 | `catalog.rs` | In-memory models, endpoints, prices |
 | `public_ip.rs` | Which addresses are public; the DNS resolver and the URL check for endpoints that may not be internal |
 | `discovery.rs`, `discovery/user_lists.rs` | 5-minute model polling, the one `GET /models`; per-token lists, their cache, `Shown` and Check |
@@ -128,6 +130,7 @@ None. The pinned seams below take its place.
 | `api/assigned.rs` | `/admin/assigned-providers` |
 | `api/service/assignments.rs` | `/service/tenants/{slug}/assignments` |
 | `api/service/tenants.rs` | `/service/tenants` |
+| `api/seats.rs` | `/admin/seat-invites` |
 | `web.rs`, `../build.rs` | Embedded UI |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
@@ -153,13 +156,11 @@ None. The pinned seams below take its place.
 ```rust
 // gk-proto
 pub fn preferred() -> russh::Preferred;
-pub struct Invite { pub host: String, pub port: u16, pub fingerprint: Fingerprint,
-                    pub username: String, pub code: [u8; 32], pub is_admin: bool }   // no Debug
+pub struct Invite { … }                                                 // section 9; no Debug
 impl Invite { pub fn encode(&self) -> String; pub fn decode(s: &str) -> Result<Self, InviteError>; }
 pub fn code_hash(code: &[u8; 32]) -> [u8; 48];
 pub fn is_valid_address(host: &str, port: u16) -> bool;                 // invite.rs; also for `public_address`
-pub struct JoinRequest { pub code: [u8; 32], pub key_name: String }     // join.rs, body of POST /join; no Debug
-pub struct JoinReply { pub username: String, pub is_admin: bool }
+pub struct JoinRequest { … }     // join.rs, body of POST /join: section 9; no Debug
 pub mod private_file { pub fn create(..); pub fn replace(path: &Path, contents: &[u8]) -> io::Result<()>; pub fn read(path: &Path) -> io::Result<..>; } // read refuses a file others can access (Unix)
 ```
 
@@ -326,7 +327,7 @@ impl Tunnel {
 pub struct NewProfile<'a> { pub dir: &'a Path, pub name: &'a str, pub key_name: &'a str,
     pub bind_addr: IpAddr, pub bind_port: u16 }
 /// Creates and registers the key; the caller saves the returned profile.
-pub async fn join(invite: &Invite, new: NewProfile<'_>, passphrase: Option<&str>) -> Result<Profile, ClientError>;
+pub async fn join(…) -> Result<Profile, ClientError>;     // section 9
 // paths: gk_client::{profile::{Profile, Profiles, default_dir}, keys::load_key, tunnel::Tunnel, join::join}; Tunnel::start needs a Tokio runtime
 ```
 
@@ -616,7 +617,7 @@ impl Audit {                                                                    
 }
 ```
 
-`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as the model's name), a user token as `<username>/<provider>` (`token.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
+`target` is the attempted username (`login.refused`), the username (`login.burst` by username), the invited user (`invite.*`; of a seat code the username that was asked for, none when it is created), the changed object's name (`admin.changed`; a key as `<username>/<key name>`, an endpoint as `<provider>/<endpoint>`, a price as the model's name, a seat code as its id), a user token as `<username>/<provider>` (`token.changed`) or the requested model (`access.refused`), else `null`. Keys of `detail`:
 
 | Kind | `detail` |
 |---|---|
@@ -626,12 +627,12 @@ impl Audit {                                                                    
 | `login.preauth_dropped` | `reason`: `timeout`, `ip_limit`, `total_limit` |
 | `connection.closed` | `reason`: `client`, `keepalive`, `disabled`, `key_removed`, `shutdown`; `duration_ms`, `bytes_in`, `bytes_out` as seen by the server |
 | `tunnel.refused` | `channel`, `host?`, `port?` |
-| `invite.created` | `is_admin`; the actor is the creator, none for the command line |
-| `invite.used` | `is_admin`; the joining key is in `key_fingerprint` |
-| `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?` |
+| `invite.created` | `is_admin`; of a seat code also `seat_invite` (its id), `seats`, `expires_at`, `access_ends_at`, `groups`; the actor is the creator, none for the command line |
+| `invite.used` | `is_admin`; of a seat code also `seat_invite` and `created_by`; the joining key is in `key_fingerprint` |
+| `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?`; of a seat code also `seat_invite` and `created_by`; more reasons in section 9 |
 | `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
 | `admin.denied` | `method`, `path` |
-| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
+| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`, `seat_invite`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
 | `token.changed` | `object`: `token`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null`; written by `store::Change` with its `kind` |
 | `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy`, `no_token` |
 | `audit.purged` | `entries`, `from`, `to` (ms), `anchor` (id of the last removed entry) |
@@ -816,7 +817,8 @@ pub struct Shared {
 pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
-    /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm */
+    /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
+       joins: Arc<Semaphore>, 32 per realm and no limit for all */
     // `Snapshot` gains warn_percent: u8, the tenant's setting
     tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
 
@@ -1129,9 +1131,9 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 
 ## Join limits for a class of 20
 
-- **Attempts:** `allow` counts before the outcome is known, so the sixth person is refused. Split it into `is_full` (before) and `count` (after an invalid code or body).
-- **A valid code** is limited separately to 60 calls per minute, because `name_taken` tells which login names exist.
-- **Pre-auth:** 8 per IP and 64 in total. Twenty people clicking at once exceed 8. Use 32 per IP and 256 in total, the same ratio as today.
+- **Attempts:** `allow` counts before the outcome is known, so the sixth person is refused. Ask `is_full` before and call `allow` after an invalid code or body. The code is looked up and counted in a task of its own, so hanging up saves no attempt. At most 32 of them run at once per realm (`AppState.joins`). There is no limit for all realms together: a realm whose database is stuck would use it up and hold up the joins of the others.
+- **Refused joins with a working code:** 60 per code and minute, whatever the reason, then every join with that code is 429 before its name is looked at, because the answers tell which login names exist. Previews and joins that succeed do not count: a class of any size can join at once.
+- **Pre-auth:** 8 per IP and 64 in total. Twenty people clicking at once exceed 8. Use 32 per IP and 256 in total, the same ratio as today. A join-only connection is closed once it has sent more than 64 KiB on its channels in all, and with the first extended data, for which russh keeps far more memory than was sent. 256 of them with all their data unread take about 50 MiB (measured); the 20 s limit frees it.
 
 ## Resolved details
 

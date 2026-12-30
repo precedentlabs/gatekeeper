@@ -38,6 +38,7 @@ const ADMIN: Profile = {
   is_admin: true,
 };
 const INVITE: InvitePreview = {
+  name: "acme",
   server_host: "gate.example",
   server_port: 2222,
   username: "alice",
@@ -133,7 +134,7 @@ test("a valid invite shows whom it connects to, and joins with the choices", asy
     {
       connection: {
         invite: "gk1_something",
-        name: "gate.example",
+        name: "acme",
         passphrase: "secret",
         remember: true,
         bind_addr: "127.0.0.1",
@@ -154,10 +155,10 @@ test("a bad invite shows why, and no further questions", async () => {
 });
 
 test("an admin invite gets a name of its own, needs a passphrase and never remembers it", async () => {
-  await start({ preview_invite: () => ({ ...INVITE, is_admin: true }) });
+  await start({ preview_invite: () => ({ ...INVITE, name: "acme-admin", is_admin: true }) });
   await pasteInvite();
   const passphrase = await screen.findByLabelText<HTMLInputElement>("New passphrase");
-  expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("gate.example-admin");
+  expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("acme-admin");
   expect(passphrase.required).toBe(true);
   await userEvent.type(passphrase, "secret");
   expect(screen.queryByLabelText(/Remember it/)).toBeNull();

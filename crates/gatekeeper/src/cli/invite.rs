@@ -3,7 +3,7 @@
 use std::{io::Write, path::PathBuf};
 
 use anyhow::Context as _;
-use gk_proto::{crypto, invite::InviteFor, login};
+use gk_proto::{crypto, login};
 use jiff::Timestamp;
 
 use crate::{
@@ -78,13 +78,16 @@ impl Args {
 
 /// The invite is on a line of its own.
 pub(super) fn print(out: &mut impl Write, created: &Created) -> anyhow::Result<()> {
-    let Created { invite, expires_at } = created;
-    let InviteFor::Person { username, is_admin } = &invite.kind;
+    let Created {
+        invite,
+        login,
+        is_admin,
+        expires_at,
+    } = created;
     let kind = if *is_admin { "Admin" } else { "Everyday" };
     writeln!(
         out,
-        "{kind} invite for {}, valid once until {expires_at:.0}:\n{}\n",
-        login::format(&invite.tenant, username),
+        "{kind} invite for {login}, valid once until {expires_at:.0}:\n{}\n",
         invite.encode()
     )
     .context("printing the invite")
