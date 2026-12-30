@@ -227,8 +227,11 @@ impl From<ToolCall> for Text {
 impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = <&RawValue>::deserialize(deserializer)?.get();
-        if !value.starts_with('"') {
+        let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
             return Ok(Self(0));
+        };
+        if memchr::memchr(b'\\', inner.as_bytes()).is_none() {
+            return Ok(Self(inner.len() as u64));
         }
         // As bytes: a text split between two events may hold half a surrogate pair.
         serde_json::Deserializer::from_str(value)
@@ -563,6 +566,47 @@ mod tests {
             for api in [Api::Chat, Api::Completions] {
                 let extra = UsageReader::new(api).read(json.as_bytes());
                 assert_eq!(extra, expected, "{json}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_length_matches_json_bytes_across_fast_and_slow_paths() {
+        let long_ascii = format!(r#""{}""#, "a".repeat(70));
+        let bs_first = format!(r#""\n{}""#, "a".repeat(70));
+        let bs_last = format!(r#""{}\\""#, "a".repeat(70));
+        let bs_at_31 = format!(r#""{}\n{}""#, "a".repeat(31), "b".repeat(40));
+        let bs_at_63 = format!(r#""{}\n{}""#, "a".repeat(63), "b".repeat(10));
+        let bs_at_64 = format!(r#""{}\n{}""#, "a".repeat(64), "b".repeat(10));
+        for (case, raw, expected) in [
+            ("empty string", r#""""#, 0),
+            ("short ascii", r#""hello""#, 5),
+            ("long ascii (>64B)", long_ascii.as_str(), 70),
+            ("multi-byte utf8", r#""café🚀""#, 9),
+            ("escaped quote", r#""a\"b""#, 3),
+            ("escaped backslash", r#""a\\b""#, 3),
+            ("escaped newline", r#""a\nb""#, 3),
+            ("escaped unicode", r#""\u00e9""#, 2),
+            ("backslash at first byte", bs_first.as_str(), 71),
+            ("backslash at last byte", bs_last.as_str(), 71),
+            ("backslash at 31 (32B boundary)", bs_at_31.as_str(), 72),
+            ("backslash at 63 (64B boundary)", bs_at_63.as_str(), 74),
+            ("backslash at 64 (64B boundary)", bs_at_64.as_str(), 75),
+            ("half surrogate pair", r#""\ud83d""#, 3),
+            ("null", "null", 0),
+            ("bool", "true", 0),
+            ("number", "7", 0),
+            ("array", "[]", 0),
+            ("object", "{}", 0),
+        ] {
+            let actual = serde_json::from_str::<Text>(raw).expect(case).0;
+            assert_eq!(actual, expected, "{case}");
+            if raw.starts_with('"') {
+                let via_serde = serde_json::Deserializer::from_str(raw)
+                    .deserialize_bytes(Length)
+                    .expect(case)
+                    .0;
+                assert_eq!(actual, via_serde, "{case}: matches serde Length");
             }
         }
     }
