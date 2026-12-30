@@ -45,7 +45,7 @@ use self::{
 };
 use crate::{
     audit::{Event, Kind, REASON, Severity},
-    catalog::{Api, Model, Route, UserToken},
+    catalog::{Api, EndpointRoute, Model, Route, UserToken},
     error::{ApiError, Dialect},
     ssh::Identity,
     state::{AppState, Snapshot},
@@ -66,7 +66,7 @@ pub struct ProxyState {
 /// A route that is passed through.
 pub struct Operation {
     /// Below `/v1/`, here and at the endpoint.
-    path: &'static str,
+    route: EndpointRoute,
     api: Api,
     /// In usage records.
     name: &'static str,
@@ -75,22 +75,22 @@ pub struct Operation {
 }
 
 const OPERATIONS: [Operation; 7] = [
-    Operation::new("chat/completions", Api::Chat, "chat"),
-    Operation::new("completions", Api::Completions, "completions"),
-    Operation::new("responses", Api::Responses, "responses"),
-    Operation::new("messages", Api::Messages, "messages"),
-    Operation::new("embeddings", Api::Embeddings, "embeddings"),
-    Operation::new("rerank", Api::Rerank, "rerank"),
+    Operation::new(EndpointRoute::ChatCompletions, Api::Chat, "chat"),
+    Operation::new(EndpointRoute::Completions, Api::Completions, "completions"),
+    Operation::new(EndpointRoute::Responses, Api::Responses, "responses"),
+    Operation::new(EndpointRoute::Messages, Api::Messages, "messages"),
+    Operation::new(EndpointRoute::Embeddings, Api::Embeddings, "embeddings"),
+    Operation::new(EndpointRoute::Rerank, Api::Rerank, "rerank"),
     Operation {
         is_limited: false,
-        ..Operation::new("messages/count_tokens", Api::Messages, COUNT_TOKENS)
+        ..Operation::new(EndpointRoute::CountTokens, Api::Messages, COUNT_TOKENS)
     },
 ];
 
 impl Operation {
-    const fn new(path: &'static str, api: Api, name: &'static str) -> Self {
+    const fn new(route: EndpointRoute, api: Api, name: &'static str) -> Self {
         Self {
-            path,
+            route,
             api,
             name,
             is_limited: true,
@@ -114,7 +114,7 @@ pub fn routes() -> Router<Arc<AppState>> {
                 .await
                 .unwrap_or_else(|error| error.render(dialect))
         };
-        routes = routes.route(&format!("/v1/{}", operation.path), post(handler));
+        routes = routes.route(&format!("/v1/{}", operation.route.path()), post(handler));
     }
     routes
         .method_not_allowed_fallback(unsupported)

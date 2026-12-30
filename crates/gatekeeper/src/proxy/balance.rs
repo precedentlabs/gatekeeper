@@ -1041,7 +1041,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        catalog::{self, ApiSet, Credential, Kind, Route},
+        catalog::{self, ApiSet, Credential, EndpointUrls, Kind, Route},
         prices::Prices,
         store::assignments::testing,
     };
@@ -1083,7 +1083,7 @@ mod tests {
                 id: server.id,
                 name: "e".into(),
                 kind: Kind::Vllm,
-                base_url: "http://upstream/v1".parse().expect("a URL"),
+                urls: EndpointUrls::new("http://upstream/v1".parse().expect("a URL")),
                 credential: Credential::None,
                 apis: ApiSet::from(vec![Api::Chat]),
                 priority: server.priority,

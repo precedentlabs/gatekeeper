@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::{
-    catalog::{Endpoint, Kind, UserToken},
+    catalog::{Endpoint, EndpointRoute, Kind, UserToken},
     error::ApiError,
     proxy::{headers, upstream},
     public_ip::NotPublic,
@@ -220,7 +220,7 @@ async fn ask(
     token: Option<&UserToken>,
     timeout: Duration,
 ) -> Result<reqwest::Response, Failure> {
-    let mut url = endpoint.url("models");
+    let mut url = endpoint.url(EndpointRoute::Models).clone();
     if endpoint.kind == Kind::Anthropic {
         // It lists 20 models unless told otherwise.
         url.set_query(Some("limit=1000"));

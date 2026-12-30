@@ -146,13 +146,94 @@ pub enum Kind {
     Custom,
 }
 
+/// Fixed routes below an endpoint's base URL, pre-computed once on [`Endpoint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRoute {
+    ChatCompletions,
+    Completions,
+    Responses,
+    Messages,
+    Embeddings,
+    Rerank,
+    CountTokens,
+    Models,
+}
+
+impl EndpointRoute {
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat/completions",
+            Self::Completions => "completions",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+            Self::Embeddings => "embeddings",
+            Self::Rerank => "rerank",
+            Self::CountTokens => "messages/count_tokens",
+            Self::Models => "models",
+        }
+    }
+}
+
+/// Pre-computed URLs for an endpoint's base and every fixed [`EndpointRoute`].
+pub struct EndpointUrls {
+    base: Url,
+    chat_completions: Url,
+    completions: Url,
+    responses: Url,
+    messages: Url,
+    embeddings: Url,
+    rerank: Url,
+    count_tokens: Url,
+    models: Url,
+}
+
+impl EndpointUrls {
+    /// Pre-computes route URLs from `base`, which must have no query or fragment.
+    pub fn new(base: Url) -> Self {
+        Self {
+            chat_completions: join_path(&base, EndpointRoute::ChatCompletions.path()),
+            completions: join_path(&base, EndpointRoute::Completions.path()),
+            responses: join_path(&base, EndpointRoute::Responses.path()),
+            messages: join_path(&base, EndpointRoute::Messages.path()),
+            embeddings: join_path(&base, EndpointRoute::Embeddings.path()),
+            rerank: join_path(&base, EndpointRoute::Rerank.path()),
+            count_tokens: join_path(&base, EndpointRoute::CountTokens.path()),
+            models: join_path(&base, EndpointRoute::Models.path()),
+            base,
+        }
+    }
+
+    const fn base(&self) -> &Url {
+        &self.base
+    }
+
+    const fn route(&self, route: EndpointRoute) -> &Url {
+        match route {
+            EndpointRoute::ChatCompletions => &self.chat_completions,
+            EndpointRoute::Completions => &self.completions,
+            EndpointRoute::Responses => &self.responses,
+            EndpointRoute::Messages => &self.messages,
+            EndpointRoute::Embeddings => &self.embeddings,
+            EndpointRoute::Rerank => &self.rerank,
+            EndpointRoute::CountTokens => &self.count_tokens,
+            EndpointRoute::Models => &self.models,
+        }
+    }
+}
+
+fn join_path(base: &Url, path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
+    url
+}
+
 /// One upstream server. Holds its credential, so it has no `Debug`.
 pub struct Endpoint {
     pub id: i64,
     pub name: Box<str>,
     pub kind: Kind,
-    /// Without a query or fragment: [`Self::url`] appends to its path.
-    pub base_url: Url,
+    /// Pre-computed base (without query or fragment) and fixed route addresses.
+    pub urls: EndpointUrls,
     pub credential: Credential,
     pub apis: ApiSet,
     /// 0 is tried first.
@@ -164,11 +245,14 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// The address of `path`, such as `chat/completions`, below the base URL.
-    pub fn url(&self, path: &str) -> Url {
-        let mut url = self.base_url.clone();
-        url.set_path(&format!("{}/{path}", url.path().trim_end_matches('/')));
-        url
+    /// The base URL, without a query or fragment.
+    pub const fn base_url(&self) -> &Url {
+        self.urls.base()
+    }
+
+    /// The pre-computed address of `route` below the base URL.
+    pub const fn url(&self, route: EndpointRoute) -> &Url {
+        self.urls.route(route)
     }
 }
 
@@ -303,5 +387,50 @@ mod tests {
             Kind::Custom,
         ];
         assert_eq!(kinds, expected);
+    }
+
+    #[test]
+    fn endpoint_urls_precompute_all_routes() {
+        let cases = [
+            (
+                "no trailing slash",
+                "http://upstream/v1",
+                "http://upstream/v1/",
+            ),
+            (
+                "trailing slash",
+                "http://upstream/v1/",
+                "http://upstream/v1/",
+            ),
+            ("root without slash", "http://upstream", "http://upstream/"),
+            ("root with slash", "http://upstream/", "http://upstream/"),
+            (
+                "nested prefix",
+                "https://api.example.com/openai/v1",
+                "https://api.example.com/openai/v1/",
+            ),
+        ];
+        let routes = [
+            (EndpointRoute::ChatCompletions, "chat/completions"),
+            (EndpointRoute::Completions, "completions"),
+            (EndpointRoute::Responses, "responses"),
+            (EndpointRoute::Messages, "messages"),
+            (EndpointRoute::Embeddings, "embeddings"),
+            (EndpointRoute::Rerank, "rerank"),
+            (EndpointRoute::CountTokens, "messages/count_tokens"),
+            (EndpointRoute::Models, "models"),
+        ];
+        for (case, base, prefix) in cases {
+            let parsed: Url = base.parse().expect("valid URL");
+            let urls = EndpointUrls::new(parsed.clone());
+            assert_eq!(urls.base(), &parsed, "{case}: base");
+            for (route, suffix) in routes {
+                assert_eq!(
+                    urls.route(route).as_str(),
+                    format!("{prefix}{suffix}"),
+                    "{case}: {route:?}"
+                );
+            }
+        }
     }
 }

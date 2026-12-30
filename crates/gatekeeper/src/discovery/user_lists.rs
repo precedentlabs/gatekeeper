@@ -345,7 +345,7 @@ mod tests {
         *,
     };
     use crate::{
-        catalog::{ApiSet, Catalog, Kind},
+        catalog::{ApiSet, Catalog, EndpointUrls, Kind},
         prices::Prices,
         server::testing::{Log, state},
         store::{
@@ -605,7 +605,7 @@ mod tests {
                     id,
                     name: "gpu".into(),
                     kind: Kind::Custom,
-                    base_url: "http://gpu/v1".parse().expect("a URL"),
+                    urls: EndpointUrls::new("http://gpu/v1".parse().expect("a URL")),
                     credential: Credential::PerUser(AuthStyle::Bearer),
                     apis: ApiSet::default(),
                     priority: 0,

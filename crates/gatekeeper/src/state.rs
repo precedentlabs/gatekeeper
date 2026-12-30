@@ -247,7 +247,7 @@ impl AppState {
             return Ok(any);
         }
         // The resolver of the client sees names only.
-        public_ip::check_url(&endpoint.base_url)?;
+        public_ip::check_url(endpoint.base_url())?;
         Ok(public)
     }
 

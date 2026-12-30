@@ -138,8 +138,13 @@ async fn reach(
     };
     let render = || request.body.render(&route.upstream_name);
     let body = off_runtime(request.body_bytes, render)?;
-    let mut url = endpoint.url(request.operation.path);
-    url.set_query(request.query);
+    let route_url = endpoint.url(request.operation.route);
+    let with_query = request.query.map(|query| {
+        let mut url = route_url.clone();
+        url.set_query(Some(query));
+        url
+    });
+    let url = with_query.as_ref().unwrap_or(route_url);
     for is_retry in [false, true] {
         if is_retry {
             sleep(RETRY_PAUSE).await;
