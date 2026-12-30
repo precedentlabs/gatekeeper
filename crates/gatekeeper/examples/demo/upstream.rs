@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 /// The folder of each endpoint below the server's address, and its models.
-const MODELS: [(&str, &[&str]); 5] = [
+const MODELS: [(&str, &[&str]); 6] = [
     (
         "openai",
         &[
@@ -33,6 +33,7 @@ const MODELS: [(&str, &[&str]); 5] = [
     ("anthropic", &["claude-haiku-4-5", "claude-sonnet-4-5"]),
     ("gpu-01", &["openai/gpt-oss-120b", "Qwen/Qwen3-Coder"]),
     ("gpu-02", &["Qwen/Qwen3-Coder"]),
+    ("cloud-01", &["mistralai/Mistral-Small", "zai-org/GLM-4.6"]),
     // Only for the browser test of per-user tokens.
     ("litellm", &["team-small"]),
 ];

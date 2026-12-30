@@ -1,6 +1,6 @@
-import type { Me, Policy, Provider } from "@gatekeeper/shared/api";
+import type { Me, Provider } from "@gatekeeper/shared/api";
 
-import { api, expect, modelsOf, opened, test, UNLIMITED } from "../fixtures";
+import { api, expect, grant, modelServer, modelsOf, opened, remove, test } from "../fixtures";
 
 // Names that no other test uses: all of them share one server.
 const PROVIDER = "LiteLLM";
@@ -13,12 +13,8 @@ const TOKEN = "sk-demo-user";
 test.use({ expectedErrors: /status of 400/ });
 
 test.afterEach(async ({ request }) => {
-  for (const { id, name } of await api<Policy[]>(request, "GET", "policies")) {
-    if (name === POLICY) await api(request, "DELETE", `policies/${id}`);
-  }
-  for (const { id, name } of await api<Provider[]>(request, "GET", "providers")) {
-    if (name === PROVIDER) await api(request, "DELETE", `providers/${id}`);
-  }
+  await remove(api, request, "policies", POLICY);
+  await remove(api, request, "providers", PROVIDER);
 });
 
 test("a provider that requires user tokens serves a user with their own", async ({
@@ -30,9 +26,7 @@ test("a provider that requires user tokens serves a user with their own", async 
     (await modelsOf(everyday)).filter((id) => MODELS.includes(id));
   const data = { model: "team-small", messages: [{ role: "user", content: "Hello" }] };
 
-  const before = await api<Provider[]>(request, "GET", "providers");
-  const gpu = before.flatMap((p) => p.endpoints).find((e) => e.name === "gpu-01")!;
-  const server = new URL(gpu.base_url);
+  const server = new URL(await modelServer(api, request));
 
   await page.goto("/gatekeeper/admin/providers");
   await page.getByRole("button", { name: "New provider" }).click();
@@ -58,15 +52,7 @@ test("a provider that requires user tokens serves a user with their own", async 
     });
   }
   const me: Me = await (await everyday.get("/gatekeeper/api/me")).json();
-  const [user, provider] = ["1", "2"].map((n) => `6f1f7a52-5d0f-4f0e-9a51-3f1f5f3d000${n}`);
-  await api(request, "POST", "policies", {
-    ...{ name: POLICY, timezone: "UTC", enabled: true, sort: 10 },
-    blocks: [
-      { id: user, kind: "user", user_id: me.user_id, settings: UNLIMITED, x: 0, y: 0 },
-      { id: provider, kind: "provider", provider_id, settings: UNLIMITED, x: 320, y: 0 },
-    ],
-    edges: [{ from: user, to: provider }],
-  });
+  await grant(api, request, everyday, POLICY, provider_id);
 
   await page.reload();
   const card = page.getByRole("region", { name: PROVIDER, exact: true });

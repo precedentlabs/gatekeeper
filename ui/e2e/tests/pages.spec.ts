@@ -23,6 +23,16 @@ const ADMIN_PAGES = [
   ["admin/settings", "Settings"],
 ] as const;
 
+const SERVICE_PAGES = [
+  ["service/tenants", "Tenants"],
+  ["service/providers", "Providers"],
+  ["service/prices", "Prices"],
+  ["service/invoices", "Invoices"],
+  ["service/users", "Service admins"],
+  ["service/security", "Security"],
+  ["service/settings", "Settings"],
+] as const;
+
 /** Every control has a name that a screen reader can say. */
 async function expectNames(part: Locator) {
   const roles = "button|checkbox|combobox|dialog|group|link|option|searchbox|spinbutton|switch|textbox";
@@ -31,11 +41,17 @@ async function expectNames(part: Locator) {
   expect(tree.split("\n").filter((line) => nameless.test(line))).toEqual([]);
 }
 
-for (const [tunnel, pages] of [
-  ["EVERYDAY", USER_PAGES],
-  ["ADMIN", ADMIN_PAGES],
+for (const [where, tunnel, pages] of [
+  ["with the everyday key", "EVERYDAY", USER_PAGES],
+  ["with the admin key", "ADMIN", ADMIN_PAGES],
+  ["with the service key", "SERVICE", SERVICE_PAGES],
+  [
+    "in an organization opened by a service admin",
+    "SERVICE",
+    ADMIN_PAGES.map(([path, title]) => [`service/tenants/acme/${path}`, title] as const),
+  ],
 ] as const) {
-  test.describe(`with the ${tunnel.toLowerCase()} key`, () => {
+  test.describe(where, () => {
     test.use({ tunnel });
 
     for (const [path, title] of pages) {

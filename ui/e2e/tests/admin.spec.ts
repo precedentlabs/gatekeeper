@@ -1,7 +1,4 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-import { expect, opened, test } from "../fixtures";
+import { expect, join, opened, test } from "../fixtures";
 
 test("a new price counts for the next request", async ({ page, everyday }) => {
   await page.goto("/gatekeeper/admin/prices");
@@ -36,14 +33,8 @@ test("a new user joins with the invite", async ({ page }, testInfo) => {
   const dialog = page.getByRole("dialog", { name: "Invite for ida.berg" });
   const invite = await dialog.getByText(/^gk2_/).innerText();
 
-  const run = promisify(execFile);
-  const metadata = await run("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
-    maxBuffer: 1 << 24,
-  });
-  const gatekeeper = `${JSON.parse(metadata.stdout).target_directory}/debug/gatekeeper`;
-  const join = run(gatekeeper, ["join", invite, "--dir", testInfo.outputPath("client")]);
-  join.child.stdin!.end("\n"); // no passphrase
-  expect((await join).stdout).toContain("Joined as acme/ida.berg.");
+  const joined = await join(invite, testInfo.outputPath("client"));
+  expect(joined).toContain("Joined as acme/ida.berg.");
 
   await dialog.getByRole("button", { name: "Done" }).click();
   await expect(page.getByRole("row", { name: "Ida Berg" })).toContainText("Research");

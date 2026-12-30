@@ -62,7 +62,7 @@ None. The pinned seams below take its place.
 | `counters.rs` | `Counters`, `Permit`: running slots, RPM log and monthly use of blocks and assignments |
 | `month.rs` | `Month`, `Monthly`, `MonthlyKind`: what is limited per calendar month |
 | `admit.rs` | Check order and path choice |
-| `describe.rs` | Effective limits, current use, QoS class |
+| `describe.rs` | Effective limits, current use, priority class |
 
 **`crates/gk-client/src/`**
 
@@ -538,7 +538,7 @@ PATH: bolt-on
 
 ---
 
-# 7. Amendments: prices, QoS queue
+# 7. Amendments: prices, queue
 
 This section applies where it differs from sections 1-6. Monthly limits on cost and tokens, and one set of prices per model, came later: section 9.
 
@@ -574,7 +574,7 @@ InvalidPrice { model_id: i64 }
 | P5 | Unknown or repeated models in one `PUT` are undefined | 400 `invalid_price` naming the row; nothing is applied |
 | P8 | Embeddings and rerank have no output tokens, but an empty output price still flags them | Follow the spec; the page hints to enter `0` |
 
-## QoS queue
+## Queue
 
 The queue is part of the balancer, because both decide which endpoint a request gets, under one lock.
 
@@ -585,7 +585,7 @@ pub max_running: Option<NonZeroU32>
 // gatekeeper/src/proxy/balance.rs: replaces `pick` of section 2
 pub enum NoSlot { NoEndpoint, Busy }               // 503 no_endpoint_available, 429 endpoint_busy
 impl Balancer {
-    /// Waits for a slot by class of the tenant, turns between tenants, QoS, then arrival (section 9). Dropping the future leaves the queue.
+    /// Waits for a slot by class of the tenant, turns between tenants, priority class, then arrival (section 9). Dropping the future leaves the queue.
     pub async fn acquire(self: &Arc<Self>, w: &Want<'_>, qos: Qos, deadline: Instant) -> Result<Pick, NoSlot>;
     /// Never waits: `count_tokens` (takes no slot) and the retry after 429/529.
     pub fn try_pick(self: &Arc<Self>, w: &Want<'_>, slot: bool) -> Result<Pick, NoSlot>;
@@ -902,7 +902,7 @@ impl Balancer {
 - `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
 - **Health:** an endpoint has one for all and, while a tenant's last answers were 502, 503 or 504, one for that tenant, each with its own pause. It serves a tenant if both allow it. After a pause each tenant has one trial at a time. A good answer ends the first and that tenant's own. A tenant waits for its trial at an endpoint that the others keep full only when no other endpoint is usable, and, if the endpoint is unhealthy for all, only while another tenant has a trial there.
 - **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans once per event, not once per answer, and once more only when a moved pin concerns a request it has passed, so 200 × 256 waiters would mean a long scan under the lock.
-- **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as QoS does today.
+- **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as with the priority class of requests today.
 
 ## Catalog and proxy
 

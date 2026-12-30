@@ -126,17 +126,22 @@ mod tests {
         config::Config,
         files,
         realm::Realm,
-        store::testing::{add_user, write},
+        server,
+        store::testing::{add_user, audit, write},
     };
 
-    async fn run(config: &Path, args: &[&str]) -> anyhow::Result<Vec<Invite>> {
+    async fn output(config: &Path, args: &[&str]) -> anyhow::Result<String> {
         let config = config.to_str().expect("a UTF-8 path");
         let args = std::iter::once(&"gatekeeper").chain(args);
         let mut out = Vec::new();
         Cli::try_parse_from(args.chain(&["--config", config]))?
             .run(&mut out)
             .await?;
-        let out = String::from_utf8(out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    async fn run(config: &Path, args: &[&str]) -> anyhow::Result<Vec<Invite>> {
+        let out = output(config, args).await?;
         let invites = out.lines().filter(|line| line.starts_with("gk2_"));
         invites.map(|line| Ok(Invite::decode(line)?)).collect()
     }
@@ -198,13 +203,51 @@ mod tests {
         assert_eq!((moved.host.as_str(), moved.port), ("moved.example", 22));
 
         for (login, expected) in [
-            ("acme-gmbh/nobody", "looking up the user"),
             ("other/alice", "looking up the organization"),
             ("alice", "organization/name"),
         ] {
             let error = run(&config, &["invite", login]).await.err();
             let error = format!("{:#}", error.expect("unknown"));
             assert!(error.contains(expected), "{login}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invite_creates_a_missing_user_within_the_quota() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("gatekeeper.toml");
+        let config = server::testing::config(&dir);
+        config.save(&path).expect("a new file");
+        let service = files::database(&config, Realm::Service).expect("opens");
+        let set = "UPDATE tenant SET max_users = 2";
+        let set = write(&service, move |t| Ok(t.execute(set, [])?)).await;
+        set.expect("a valid statement");
+
+        for (args, is_new) in [
+            (&["invite", "acme/alice", "--admin"][..], true),
+            (&["invite", "acme/alice", "--admin"], false),
+            (&["invite", "acme/bob"], true),
+            (&["invite", "acme/bob"], false),
+            // The quota is the organization's.
+            (&["invite", "service/anna"], true),
+            (&["invite", "service/bert"], true),
+            (&["invite", "service/carl"], true),
+        ] {
+            let out = output(&path, args).await.expect("invited");
+            let created = format!("Created the user {}.\n", args[1]);
+            assert_eq!(out.contains(&created), is_new, "{args:?}: {out}");
+        }
+        let error = output(&path, &["invite", "acme/carol"]).await;
+        let error = format!("{:#}", error.expect_err("two users are the most"));
+        assert!(error.contains("quota of users"), "{error}");
+
+        let acme = files::database(&config, Realm::Tenant(1)).expect("opens");
+        let log = audit(&acme).await;
+        let is_user = |entry: &&String| entry.contains(r#""object":"user""#);
+        let users: Vec<_> = log.iter().filter(is_user).collect();
+        assert_eq!(users.len(), 2, "{log:?}");
+        for (entry, name) in users.iter().zip(["alice", "bob"]) {
+            assert!(entry.contains(name), "{entry}");
         }
     }
 

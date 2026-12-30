@@ -551,11 +551,14 @@ struct Started {
 /// while the key is derived.
 fn start(
     profile: Profile,
-    passphrase: Option<Secret>,
+    mut passphrase: Option<Secret>,
     remember: bool,
 ) -> Result<Option<Started>, AppError> {
     let is_asked = passphrase.is_none();
-    let passphrase = passphrase.or_else(|| remembered(&profile));
+    // The keychain may be locked and wait for the user, so only a key that needs it asks it.
+    if is_asked && needs_passphrase(&profile)? {
+        passphrase = remembered(&profile);
+    }
     let key = match load_key(&profile, passphrase.as_ref().map(Secret::as_str)) {
         // A remembered passphrase no longer fits when the key file was changed.
         Err(ClientError::PassphraseRequired | ClientError::WrongPassphrase) if is_asked => {
@@ -833,6 +836,14 @@ mod tests {
         assert!(user.only().await.status.passphrase_needed, "forgotten");
         connections.disconnect("user").await;
         assert!(!user.only().await.status.passphrase_needed, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_passphrase_does_not_ask_the_keychain() {
+        let app = App::with_profile(secrets::NEVER_ASKED, false, &key(None)).await;
+        let connected = app.connections.connect(secrets::NEVER_ASKED, None, false);
+        connected.await.expect("the keychain is not asked");
+        assert!(is_active(&app.only().await.status.state));
     }
 
     #[tokio::test]

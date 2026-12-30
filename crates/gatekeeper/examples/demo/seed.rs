@@ -1,4 +1,5 @@
-//! Puts the made-up company of `company.json` into the database, with what has happened so far.
+//! Puts the made-up service of `company.json` and its two organizations into the databases, with what
+//! has happened so far.
 
 use std::{
     collections::hash_map::Entry,
@@ -16,17 +17,23 @@ use gatekeeper::{
     error::ApiError,
     prices::Prices,
     seal::Cipher,
-    server::FirstTenant,
+    server::{FirstTenant, create_tenant},
     state::AppState,
     store::{
+        self,
+        assignments::{self, AssignmentUpdate},
         groups::{self, GroupUpdate},
         keys::{self, NewKey},
+        mirror,
         models::{self, ModelUpdate, ServedBy},
         policies,
         prices::{self, PriceRow},
         providers::{self, ApiKeyUpdate, EndpointUpdate},
+        seats::{self, NewSeats},
+        tenants::TenantUpdate,
         usage, users,
     },
+    tenants::Tenants,
 };
 use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
 use gk_proto::crypto;
@@ -47,9 +54,25 @@ pub const ORGANIZATION: FirstTenant<'_> = FirstTenant {
     name: "Acme",
 };
 
-/// The first of the people is the admin, the second one has the everyday tunnel.
+const SCHOOL: FirstTenant<'_> = FirstTenant {
+    slug: "lakeside",
+    name: "Lakeside School",
+};
+
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "'de: 'static"))] // it borrows from `include_str!`
+struct Demo {
+    #[serde(flatten)]
+    company: Company,
+    /// What both organizations can use, on the terms of `assignments`.
+    service: Company,
+    assignments: Vec<(String, AssignmentUpdate)>,
+    school: Company,
+}
+
+/// The first of the people is the admin, the second one has the everyday tunnel.
+#[derive(Default, Deserialize)]
+#[serde(default, bound(deserialize = "'de: 'static"))] // it borrows from `include_str!`
 struct Company {
     people: Vec<Person>,
     groups: Vec<&'static str>,
@@ -128,47 +151,117 @@ pub struct Login {
     pub is_admin: bool,
 }
 
-/// Stores everything and puts it into force. Returns the logins of the everyday and admin tunnel.
-pub async fn fill(state: &AppState, server: SocketAddr) -> anyhow::Result<[Login; 2]> {
-    let company: Company = serde_json::from_str(include_str!("company.json"))?;
-    let new_key = || crypto::generate_key().map(Arc::new);
-    let admin = Login {
-        username: company.people[0].username,
-        key: new_key()?,
-        is_admin: true,
-    };
-    let everyday = Login {
-        username: company.people[1].username,
-        key: new_key()?,
-        is_admin: false,
-    };
-    let mut keys = Vec::with_capacity(company.people.len() + 1);
-    for person in &company.people {
-        let is_shown = person.username == everyday.username;
-        let key = if is_shown {
-            Arc::clone(&everyday.key)
-        } else {
-            new_key()?
-        };
-        keys.push((*person, key, false));
-    }
-    keys.push((company.people[0], Arc::clone(&admin.key), true));
-
+/// Fills the service and both organizations. Returns the logins of the everyday, admin and service
+/// tunnel.
+pub async fn fill(tenants: &Tenants, server: SocketAddr) -> anyhow::Result<[Login; 3]> {
+    let demo: Demo = serde_json::from_str(include_str!("company.json"))?;
     let now = Timestamp::now();
+    let at = now - days(120);
+    let service = &tenants.service.state;
+    let service_login = service_admin(service, at).await?;
+    found(service, demo.service, Vec::new(), (server, at)).await?;
+
+    let shared = Arc::clone(&service.shared);
+    let add_school = move |t: &Transaction<'_>| {
+        let (by, terms) = (Actor::default(), TenantUpdate::new(SCHOOL.name, true));
+        let id = create_tenant(&shared.config, t, (at, by), SCHOOL.slug, &terms)?;
+        for provider in providers::list(t)? {
+            for (slug, terms) in &demo.assignments {
+                assignments::put(t, at, by, (slug, provider.id), terms)?;
+            }
+        }
+        store::tenants::get(t, id)
+    };
+    let school = service.db.write(add_school).await?;
+    tenants.open(&school).await?;
+    service.reload().await?;
+
+    let [everyday, admin] = live(tenants, ORGANIZATION.slug, demo.company, (server, now)).await?;
+    live(tenants, SCHOOL.slug, demo.school, (server, now)).await?;
+    let school = tenants.get(SCHOOL.slug).context("the school is a tenant")?;
+    let add_seats = move |t: &Transaction<'_>| {
+        let groups = groups::list(t)?.into_iter();
+        let seats = NewSeats {
+            seats: 20,
+            expires_at: (now + days(30)).as_millisecond(),
+            access_ends_at: Some((now + days(180)).as_millisecond()),
+            group_ids: groups
+                .filter(|group| group.name == "Course")
+                .map(|group| group.id)
+                .collect(),
+        };
+        seats::create(t, now, Actor::default(), &seats)
+    };
+    school.state.db.write(add_seats).await?;
+    Ok([everyday, admin, service_login])
+}
+
+/// Sets the organization up and stores what its people have done until `now`. Returns the logins of
+/// the second one's everyday key and the first one's admin key.
+async fn live(
+    tenants: &Tenants,
+    slug: &str,
+    company: Company,
+    (server, now): (SocketAddr, Timestamp),
+) -> anyhow::Result<[Login; 2]> {
+    let tenant = tenants.get(slug).context("the organization is a tenant")?;
+    let state = &tenant.state;
+    let everyday = company.people.iter().map(|person| (person, false));
+    let admin = company.people.first().map(|person| (person, true));
+    let mut keys = Vec::with_capacity(company.people.len() + 1);
+    for (person, is_admin) in everyday.chain(admin) {
+        keys.push((*person, Arc::new(crypto::generate_key()?), is_admin));
+    }
+    let logins = [1, keys.len() - 1].map(|index| {
+        let (person, key, is_admin) = &keys[index];
+        Login {
+            username: person.username,
+            key: Arc::clone(key),
+            is_admin: *is_admin,
+        }
+    });
+    let people = found(state, company, keys, (server, now - days(120))).await?;
+
+    // Always the same numbers, so that two screenshots differ only by the date.
+    let mut rng = StdRng::seed_from_u64(20);
+    let shifts = past::shifts(&mut rng, now, &people)?;
+    let catalog = &state.live.load().catalog;
+    let used = past::usage(&mut rng, now, &shifts, (state.realm, catalog))?;
+    for completion in &used {
+        state.shared.ledger.add(completion);
+    }
+    let logins_at: Vec<_> = shifts.iter().map(|s| (s.who.key_id, s.from)).collect();
+    let write = move |t: &Transaction<'_>| {
+        for (key_id, at) in logins_at {
+            keys::set_last_used(t, key_id, at)?; // the last one stays
+        }
+        Ok::<_, ApiError>(usage::insert(t, &used)?)
+    };
+    state.db.write(write).await?;
+    Ok(logins)
+}
+
+/// Stores the company, puts it into force and looks for the models of its endpoints. Returns its
+/// people.
+async fn found(
+    state: &AppState,
+    company: Company,
+    keys: Vec<(Person, Arc<PrivateKey>, bool)>,
+    (server, at): (SocketAddr, Timestamp),
+) -> anyhow::Result<Vec<Who>> {
     let cipher = Arc::clone(&state.cipher);
     let found = move |t: &Transaction<'_>| {
-        let at = now - days(120);
         let people = add_people(t, at, &keys)?;
         let by = people
             .last()
             .map_or_else(Actor::default, |admin| admin.actor(at));
-        Founding {
-            t,
-            at,
-            by,
-            ids: HashMap::default(),
+        let mut ids = HashMap::default();
+        for provider in mirror::list(t)? {
+            let models = provider.models.into_iter();
+            ids.extend(models.map(|model| (("model", model.public_name), model.id)));
+            ids.insert(("provider", provider.name), provider.id);
         }
-        .add(&company, &people, server, &cipher)?;
+        Founding { t, at, by, ids }.add(&company, &people, server, &cipher)?;
         Ok::<_, ApiError>(people)
     };
     let people = state.db.write(found).await?;
@@ -176,41 +269,27 @@ pub async fn fill(state: &AppState, server: SocketAddr) -> anyhow::Result<[Login
     for provider in state.db.read(providers::list).await? {
         for endpoint in provider.endpoints {
             let found = discovery::discover(state, endpoint.id).await?;
-            let store = move |t: &Transaction<'_>| found.store(t, now, endpoint.id);
+            let store = move |t: &Transaction<'_>| found.store(t, at, endpoint.id);
             state.db.write(store).await?;
         }
     }
-
-    // Always the same numbers, so that two screenshots differ only by the date.
-    let mut rng = StdRng::seed_from_u64(20);
-    let shifts = past::shifts(&mut rng, now, &people)?;
-    let used = past::usage(&mut rng, now, &shifts, &state.live.load().catalog)?;
-    let logins: Vec<_> = shifts.iter().map(|s| (s.who.key_id, s.from)).collect();
-    let write = move |t: &Transaction<'_>| {
-        for (key_id, at) in logins {
-            keys::set_last_used(t, key_id, at)?; // the last one stays
-        }
-        Ok::<_, ApiError>(usage::insert(t, &used)?)
-    };
-    state.db.write(write).await?;
-    state.reload().await?;
-    Ok([everyday, admin])
+    Ok(people)
 }
 
 /// Stores a service admin and returns the login.
-pub async fn service_admin(state: &AppState) -> anyhow::Result<Login> {
+async fn service_admin(state: &AppState, at: Timestamp) -> anyhow::Result<Login> {
     let username = "anna.berger";
     let key = Arc::new(crypto::generate_key()?);
     let public_key = key.public_key().clone();
     let add = move |t: &Transaction<'_>| {
-        let (now, by) = (Timestamp::now(), Actor::default());
-        let user_id = users::create(t, now, by, (username, "Anna Berger", None), None)?;
+        let by = Actor::default();
+        let user_id = users::create(t, at, by, (username, "Anna Berger", None), None)?;
         let key = NewKey {
             name: "laptop",
             public_key: &public_key,
             is_admin: true,
         };
-        keys::add(t, now, by, user_id, &key)
+        keys::add(t, at, by, user_id, &key)
     };
     state.db.write(add).await?;
     Ok(Login {
@@ -286,12 +365,12 @@ struct Founding<'a> {
     at: Timestamp,
     by: Actor<'a>,
     /// By kind and name.
-    ids: HashMap<(&'static str, &'static str), i64>,
+    ids: HashMap<(&'static str, String), i64>,
 }
 
 impl Founding<'_> {
     fn id(&self, kind: &'static str, name: &'static str) -> Result<i64, ApiError> {
-        let id = self.ids.get(&(kind, name)).copied();
+        let id = self.ids.get(&(kind, name.to_owned())).copied();
         let id = id.with_context(|| format!("company.json: no {kind} {name}"));
         Ok(id?)
     }
@@ -307,7 +386,7 @@ impl Founding<'_> {
         self.ids.extend(
             people
                 .iter()
-                .map(|who| (("user", who.username), who.user_id)),
+                .map(|who| (("user", who.username.to_owned()), who.user_id)),
         );
         for name in &company.groups {
             let is_member = |who: &&Who| who.group == Some(name) && !who.is_admin;
@@ -319,8 +398,10 @@ impl Founding<'_> {
                     .map(|who| who.user_id)
                     .collect(),
             };
-            self.ids
-                .insert(("group", name), groups::create(t, at, by, &group)?);
+            self.ids.insert(
+                ("group", (*name).to_owned()),
+                groups::create(t, at, by, &group)?,
+            );
         }
         for endpoint in &company.endpoints {
             self.add_endpoint(endpoint, server, cipher)?;
@@ -350,7 +431,7 @@ impl Founding<'_> {
             weight,
             max_running,
         } = endpoint;
-        if let Entry::Vacant(entry) = self.ids.entry(("provider", provider)) {
+        if let Entry::Vacant(entry) = self.ids.entry(("provider", provider.to_owned())) {
             entry.insert(providers::create(t, at, by, provider, None)?);
         }
         let update = EndpointUpdate {
@@ -372,7 +453,7 @@ impl Founding<'_> {
             enabled: true,
         };
         let id = providers::create_endpoint(t, at, by, self.id("provider", provider)?, &update)?;
-        self.ids.insert(("endpoint", name), id);
+        self.ids.insert(("endpoint", name.to_owned()), id);
         Ok(())
     }
 
@@ -392,7 +473,7 @@ impl Founding<'_> {
             endpoints: served_by.collect(),
         };
         let model_id = models::create(t, at, by, self.id("provider", model.provider)?, &update)?;
-        self.ids.insert(("model", model.name), model_id);
+        self.ids.insert(("model", model.name.to_owned()), model_id);
         let [input, cache_read, cache_write, output] = model.prices;
         let prices = Prices {
             input,

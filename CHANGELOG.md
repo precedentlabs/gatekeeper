@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** The data of 0.1.0 and 0.2.0 cannot be taken over. Move `gatekeeper.toml` and the `data` folder away, run `gatekeeper init`, which now needs `--organization`, install the new version of the program or desktop app on every computer, and invite everyone again.
+- **Breaking:** `gatekeeper init` creates a service admin, who invites the organization's admin, and prints one invite.
+- **Breaking:** Logins are `<organization>/<name>`, also for `gatekeeper invite`, and service admins are `service/<name>`. Invites that start with `gk1_` are refused; new ones start with `gk2_`.
+- **Breaking:** A model has one set of prices instead of one per endpoint. `GET /admin/prices` is gone, the models carry their prices, and `PUT /admin/prices` takes no `endpoint_id`.
+- The public address in invites is a setting of the service, which only a service admin can change.
+- "New user" on the Users page is now "Invite people", for one person or several.
+- "QoS class" is now called "Priority class".
+- `gatekeeper invite` creates a user who does not exist, and says so.
+- Every line of the audit export `audit.jsonl` names its organization in `tenant`, `null` for the service. The `id` counts from 1 in each of them, so a log collector needs `tenant`, `stream` and `id` to tell lines apart.
+- `gatekeeper audit verify` checks the log of every organization. A damaged database does not stop the check of the others.
+
+### Added
+
+- **Several organizations on one server:** a service admin creates tenants, each with users, providers, policies, logs and a database of its own, sets how many users, connections and own providers they may have and when their access ends, and suspends or deletes them. A server for one company works as before, with one tenant.
+- **Providers of the service:** a service admin assigns providers to tenants, with requests per minute and at once, a budget, input and output tokens per month and a priority class for each. The tenant's admin uses their models in policies like own ones, without seeing address or API key.
+- **Monthly limits:** any block of a policy can limit the money, input tokens and output tokens of a calendar month. Used-up limits refuse requests with 403 `monthly_limit_reached` until the month ends.
+- **Warnings before a monthly limit is used up:** limits and their use are on the Overview page, a banner above every page names those that reached the warning level, and the desktop app shows a notification.
+- **Seat codes:** one code with which several people join, each with an account of their own. The admin sets the number of people, how long the code is valid, the groups they join and when their access ends, sees who joined and can close it.
+- **End of access:** a user's access can end on a date.
+- **Invoices:** what each tenant used of the service's models per month, with a CSV file.
+- `gatekeeper join` and the desktop app show whose organization an invite is for before anything is registered.
+
+### Fixed
+
+- The desktop app connects with a key that has no passphrase without asking the system's keychain, so a locked keychain no longer holds it up.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

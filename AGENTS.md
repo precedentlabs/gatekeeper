@@ -30,7 +30,7 @@ compiler; on Linux the desktop app also needs `pkg-config` and the libraries tha
 | UI types and tests (gate) | `npm run typecheck --prefix ui && npm test --prefix ui` |
 | Browser for the end-to-end tests (once, and after a Playwright update) | `npm exec --prefix ui -- playwright install chromium` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
-| Server with a made-up company's data, on ports 8080 to 8082 | `cargo run -p gatekeeper --example demo` |
+| Server with the data of a made-up company and a school, on ports 8080 to 8082 | `cargo run -p gatekeeper --example demo` |
 | README screenshots, from that server (after a visible UI change) | `npm run screenshots --workspace @gatekeeper/e2e --prefix ui` |
 | Desktop app, release build (after `npm ci --ignore-scripts --prefix ui`) | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |

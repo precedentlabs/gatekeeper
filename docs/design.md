@@ -120,8 +120,8 @@ A model has one set of prices, whichever endpoint serves it: integer micro-USD p
 |---|---|
 | `gatekeeper init --config F --public-address H:P --organization NAME [--tenant SLUG] --admin NAME` | Creates config, host key, master key, the service's database with the service admin NAME, and the first tenant (SLUG by default made from the organization's name); prints one invite, for the service admin. Refuses if the data folder has a database. Secret files 0600 on Unix |
 | `gatekeeper serve --config F` | Runs the server |
-| `gatekeeper invite TENANT/NAME [--admin] --config F` | New invite on the server host for a user of a tenant; recovery path for a lost admin key. `service/NAME` invites a service admin and creates one that does not exist |
-| `gatekeeper audit verify --config F` | Checks the hash chain of the service's audit log and of every tenant's; names the first broken entry and exits non-zero |
+| `gatekeeper invite TENANT/NAME [--admin] --config F` | New invite on the server host for a user of a tenant, or with `service/NAME` for a service admin; recovery path for a lost admin key. Creates a user who does not exist, without groups and within the tenant's quota, and says so |
+| `gatekeeper audit verify --config F` | Checks the hash chain of the service's audit log and of every tenant's; names the first broken entry of each, goes on after a broken log or a database that cannot be opened, and exits non-zero at the end |
 | `gatekeeper join INVITE [--profile P] [--dir D]` | Creates a key, registers it, saves a connection called P (default: the tenant's slug, `<host>-service` for the service, with `-admin` for a tenant's admin key) in D (default: `gatekeeper` in the user's configuration folder). A seat code asks for first name, last name and login name, or takes `--first-name`, `--last-name` and `--username`; without a terminal a missing one ends the command before anything is registered |
 | `gatekeeper connect [--profile P] [--dir D]` | Runs the tunnel in the foreground, for headless machines and tests; P is needed when there are several connections. Without a terminal, both read the passphrase as one line of standard input |
 

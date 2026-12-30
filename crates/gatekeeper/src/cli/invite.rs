@@ -21,8 +21,8 @@ use crate::{
 /// Create an invite on the server host, also while the server runs.
 #[derive(clap::Args)]
 pub(super) struct Args {
-    /// The user to invite as organization/name, or a service admin as service/name, who is created
-    /// when there is none.
+    /// The user to invite as organization/name, or a service admin as service/name. One who does not
+    /// exist is created.
     #[arg(value_name = "TENANT/NAME")]
     login: String,
     /// Register an admin key, which a service admin always gets.
@@ -41,12 +41,13 @@ impl Args {
         let host_fingerprint = crypto::fingerprint(files::host_key(&config)?.public_key());
         let service_db = files::database(&config, Realm::Service)?;
         let address = service_db.read_blocking(|conn| settings::public_address(conn, &config))?;
-        let realm = if realm_name == login::SERVICE {
-            Realm::Service
+        let (realm, max_users) = if realm_name == login::SERVICE {
+            (Realm::Service, None)
         } else {
-            let id = service_db.read_blocking(|conn| tenants::by_slug(conn, realm_name));
-            let id = id.with_context(|| format!("looking up the organization {realm_name:?}"))?;
-            Realm::Tenant(id)
+            let tenant = service_db
+                .read_blocking(|conn| tenants::get(conn, tenants::by_slug(conn, realm_name)?))
+                .with_context(|| format!("looking up the organization {realm_name:?}"))?;
+            (Realm::Tenant(tenant.id), tenant.terms.max_users.max())
         };
         let db = match realm {
             Realm::Service => service_db,
@@ -55,24 +56,30 @@ impl Args {
         let (tenant, username) = (realm_name.to_owned(), username.to_owned());
         let created = db.write(move |transaction| {
             let (now, actor) = (Timestamp::now(), Actor::default());
-            let is_service = realm == Realm::Service;
-            let user_id = match users::by_username(transaction, &username) {
-                Err(ApiError::NotFound) if is_service => {
-                    users::create(transaction, now, actor, (&username, &username, None), None)
+            let (user_id, is_new) = match users::by_username(transaction, &username) {
+                Err(ApiError::NotFound) => {
+                    let names = (&*username, &*username, None);
+                    let id = users::create(transaction, now, actor, names, max_users)?;
+                    (id, true)
                 }
-                user => user.map(|user| user.id),
+                user => (user?.id, false),
             };
             let new = NewInvite {
-                user_id: user_id.with_context(|| format!("looking up the user {username:?}"))?,
+                user_id,
                 // Service admins have no other keys.
-                is_admin: self.admin || is_service,
+                is_admin: self.admin || realm == Realm::Service,
                 tenant: &tenant,
                 address: &address,
                 host_fingerprint,
             };
-            anyhow::Ok(invites::create(transaction, now, actor, &new)?)
+            Ok::<_, ApiError>((invites::create(transaction, now, actor, &new)?, is_new))
         });
-        print(out, &created.await?)
+        let created = created.await;
+        let (created, is_new) = created.with_context(|| format!("inviting {}", self.login))?;
+        if is_new {
+            writeln!(out, "Created the user {}.", created.login).context("printing the user")?;
+        }
+        print(out, &created)
     }
 }
 

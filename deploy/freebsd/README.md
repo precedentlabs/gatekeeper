@@ -42,18 +42,20 @@ install -m 0700 deploy.sh /root/deploy-gatekeeper.sh
 ```
 
 `allow.mlock` and the login class `daemon`, which may lock 128 MB, let the server keep its keys out of
-the swap.
+the swap. The class also decides how many files the server may open: five for each organization and one
+for each connection. By default that is the most the system allows (`sysctl kern.maxfilesperproc`).
 
 ## First start
 
 ```sh
-/root/deploy-gatekeeper.sh v0.1.0 UI_DIST.tgz
+/root/deploy-gatekeeper.sh vX.Y.Z UI_DIST.tgz
 jexec -U gatekeeper gatekeeper /opt/gatekeeper/current/gatekeeper init \
-    --config /var/db/gatekeeper/gatekeeper.toml --public-address gate.example.com:2022 --admin alice
+    --config /var/db/gatekeeper/gatekeeper.toml --public-address gate.example.com:2022 \
+    --organization "Example Ltd" --admin alice
 ```
 
-It prints two invites that are valid for 72 hours. Set `listen = "192.0.2.1:2022"` and your `timezone`
-in `/var/db/gatekeeper/gatekeeper.toml`, then:
+It prints an invite for `alice`, the first service admin, that is valid for 72 hours. Set
+`listen = "192.0.2.1:2022"` and your `timezone` in `/var/db/gatekeeper/gatekeeper.toml`, then:
 
 ```sh
 bastille sysrc gatekeeper gatekeeper_enable=YES
@@ -72,6 +74,9 @@ pass in on $ext_if proto tcp to 192.0.2.1 port 2022 flags S/SA keep state
 greeting. It does not renew itself, the rc script or the backup script: install those again when they
 changed.
 
+The data of 0.2.0 and older cannot be taken over. Stop the service, move `/var/db/gatekeeper` away,
+create the folder again as above, install the new backup script and go on with "First start".
+
 To go back to a release in `/opt/gatekeeper/releases`:
 
 ```sh
@@ -86,7 +91,15 @@ If the log then says that the database was written by a newer version of GateKee
 ## Backups
 
 Every night at 03:30, and before each update, to `/var/db/gatekeeper-backups` in the jail, for 14 days.
-They hold the server's keys, but not the audit export `data/audit.jsonl`. Copy them to another machine:
-these are on the same disks. To restore, stop
-the service, delete `data/gatekeeper.db-wal` and `data/gatekeeper.db-shm`, put the files of the archive
-back (`gatekeeper.toml` in `/var/db/gatekeeper`, the rest in its folder `data`), owned by `gatekeeper`.
+They hold the database of the service and of every organization, the config and the server's keys, but
+not the audit export `data/audit.jsonl`. Copy them to another machine: these are on the same disks.
+
+To restore one, as root in the jail:
+
+```sh
+service gatekeeper stop
+mv /var/db/gatekeeper/data /var/db/gatekeeper/data.old
+tar -C /var/db/gatekeeper --strip-components 1 -xzf /var/db/gatekeeper-backups/gatekeeper-NAME.tgz
+chown -R gatekeeper:gatekeeper /var/db/gatekeeper
+service gatekeeper start
+```

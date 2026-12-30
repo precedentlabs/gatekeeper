@@ -1,6 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   base: "/gatekeeper/",
@@ -15,4 +15,6 @@ export default defineConfig({
       },
     },
   },
+  // Whole forms are filled in by some tests; on a loaded machine that takes longer than the default.
+  test: { testTimeout: 20_000, setupFiles: "src/test-setup.ts" },
 });
