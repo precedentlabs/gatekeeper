@@ -9,7 +9,6 @@ use std::{
 use anyhow::Context as _;
 use gethostname::gethostname;
 use gk_client::{
-    ClientError,
     join::{NewProfile, default_name, join, look_up},
     profile::{Profiles, default_dir},
 };
@@ -95,10 +94,10 @@ impl Args {
             };
             let joined = Box::pin(join(&invite, new, person.clone(), Some(&passphrase))).await;
             match (joined, &mut person) {
-                (Err(ClientError::Refused { code, message }), Some(person))
-                    if code == "name_taken" && io::stdin().is_terminal() =>
+                (Err(error), Some(person))
+                    if error.is_name_taken() && io::stdin().is_terminal() =>
                 {
-                    writeln!(out, "{message}").context("printing the refusal")?;
+                    writeln!(out, "{error}").context("printing the refusal")?;
                     person.username = ask_username(out).await?;
                 }
                 (joined, _) => break joined?,

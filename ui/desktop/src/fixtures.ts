@@ -1,7 +1,9 @@
 /**
  * Stands in for the Rust side when the dev server runs with `VITE_FIXTURES=1`. Changes last until
  * reload. `?empty` on the page address starts without connections, `?broken` with an unreadable
- * file. The invites `gk1_user` and `gk1_admin` work, and every passphrase except "wrong".
+ * file. The invites `gk2_user`, `gk2_admin`, `gk2_service` and `gk2_seats` work, the server of
+ * `gk2_unreachable` does not answer, the login name "alice" is taken and every passphrase except
+ * "wrong" works.
  */
 import type {
   Bridge,
@@ -34,17 +36,20 @@ const SAMPLES: [string, TunnelState, Partial<Profile>?][] = [
   ],
   ["Old account", failed("login_rejected", "the server rejected this user name and key"), { bind_port: 8085 }],
   ["Home server", failed("port_in_use", "Port 8080 is already in use")],
+  ["Gate service", { state: "connected" }, { username: "service/anna", is_admin: true, bind_port: 8086 }],
 ];
 
 const connections = new Map<string, Connection>();
 const remembered = new Set<string>();
 const listeners = new Set<(status: Status) => void>();
 
+const urlOf = ({ username, bind_addr, bind_port }: Pick<Profile, "username" | "bind_addr" | "bind_port">) =>
+  username.startsWith("service/") ? null : `http://${bind_addr}:${bind_port}/v1`;
+
 function add(profile: Omit<Profile, "id">, state: TunnelState): string {
   const id = crypto.randomUUID();
-  const url = `http://${profile.bind_addr}:${profile.bind_port}/v1`;
   const status = { id, passphrase_needed: false, ...state };
-  connections.set(id, { profile: { ...profile, id }, url, status });
+  connections.set(id, { profile: { ...profile, id }, url: urlOf(profile), status });
   return id;
 }
 
@@ -56,7 +61,7 @@ if (!params.has("empty")) {
         server_host: "gate.example.com",
         server_port: 2222,
         host_fingerprint: FINGERPRINT,
-        username: "alice",
+        username: "acme/alice",
         key_path: "C:\\Users\\alice\\AppData\\Roaming\\gatekeeper\\keys\\5a0c1e",
         bind_addr: "127.0.0.1",
         bind_port: 8080,
@@ -93,23 +98,38 @@ function connect(id: string, passphrase: string | null, remember: boolean) {
   return true;
 }
 
-function preview(invite: string): InvitePreview | Promise<never> {
-  if (!invite.startsWith("gk1_")) {
-    return fail("this is not a GateKeeper invite: it must start with gk1_");
+type Said = Pick<InvitePreview, "organization" | "name" | "username" | "is_admin">;
+
+/** What the invites that work say. */
+const INVITES: Record<string, Said> = {
+  gk2_user: { organization: "Acme Corporation", name: "acme", username: "acme/alice", is_admin: false },
+  gk2_admin: { organization: "Acme Corporation", name: "acme-admin", username: "acme/alice", is_admin: true },
+  gk2_service: { organization: null, name: "gate.example.com-service", username: "service/anna", is_admin: true },
+  gk2_seats: { organization: "Acme Corporation", name: "acme", username: null, is_admin: false },
+};
+
+function preview(text: string): InvitePreview | Promise<never> {
+  const invite = text.trim();
+  if (invite.startsWith("gk1_")) {
+    return fail("this invite is from an older version of GateKeeper, ask for a new one");
   }
-  const is_admin = invite === "gk1_admin";
-  if (!is_admin && invite !== "gk1_user") {
-    return fail("the invite is damaged or incomplete, copy it again");
+  if (!invite.startsWith("gk2_")) {
+    return fail("this is not a GateKeeper invite: it must start with gk2_");
   }
+  if (invite === "gk2_unreachable") {
+    return fail(
+      "The server gate.example.com cannot be reached. Check your internet connection or ask whoever sent you the invite.",
+    );
+  }
+  const said = INVITES[invite];
+  if (!said) return fail("the invite is damaged or incomplete, copy it again");
   return {
+    ...said,
     server_host: "gate.example.com",
     server_port: 2222,
-    username: "alice",
     host_fingerprint: FINGERPRINT,
-    is_admin,
-    name: is_admin ? "acme-admin" : "acme",
     bind_addr: "127.0.0.1",
-    bind_port: is_admin ? 8081 : 8080,
+    bind_port: said.is_admin ? 8081 : 8080,
   };
 }
 
@@ -121,10 +141,17 @@ const unconfirmed = () =>
 
 async function join(connection: NewConnection) {
   if (isUnconfirmed(connection)) return unconfirmed();
-  const { invite, passphrase, remember, address_confirmed: _, ...choices } = connection;
-  const read = await preview(invite);
+  const { invite, person, passphrase, remember, address_confirmed: _, ...choices } = connection;
+  const { organization: __, username, ...read } = await preview(invite);
+  if (person?.username === "alice") return fail("This name is already taken.", "login_name");
   const id = add(
-    { ...read, ...choices, key_path: "/keys/new", connect_on_start: false },
+    {
+      ...read,
+      ...choices,
+      username: username ?? `acme/${person!.username}`,
+      key_path: "/keys/new",
+      connect_on_start: false,
+    },
     { state: "disconnected" },
   );
   return connect(id, passphrase ?? "", remember);
@@ -136,8 +163,8 @@ function save({ address_confirmed, ...edit }: ProfileEdit, passphrase: Passphras
   if (!isSaved && isUnconfirmed({ ...edit, address_confirmed })) return unconfirmed();
   if (passphrase.action === "remember") remembered.add(edit.id);
   if (passphrase.action === "forget") remembered.delete(edit.id);
-  const url = `http://${edit.bind_addr}:${edit.bind_port}/v1`;
-  connections.set(edit.id, { ...connection, url, profile: { ...connection.profile, ...edit } });
+  const profile = { ...connection.profile, ...edit };
+  connections.set(edit.id, { ...connection, url: urlOf(profile), profile });
 }
 
 type Args = {

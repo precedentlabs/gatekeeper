@@ -47,7 +47,7 @@ None. The pinned seams below take its place.
 | `login.rs` | `<realm>/<name>`: `SERVICE`, `parse`, `format` |
 | `join.rs` | Bodies and answers of `POST /join/preview` and `POST /join` |
 | `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` |
-| `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log |
+| `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log; `NAME_CHARS`: the longest name of an organization |
 | `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
 | `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
 

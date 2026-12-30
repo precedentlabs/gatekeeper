@@ -51,6 +51,13 @@ pub enum ClientError {
     MaybeJoined,
 }
 
+impl ClientError {
+    /// Whether the server refused the login name chosen for a seat code; another one can be tried.
+    pub fn is_name_taken(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if code == "name_taken")
+    }
+}
+
 impl From<russh::Error> for ClientError {
     fn from(error: russh::Error) -> Self {
         Self::Connection(Box::new(error))

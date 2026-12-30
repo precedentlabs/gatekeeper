@@ -942,12 +942,16 @@ async fn a_server_without_a_place_is_asked_for_15_seconds_and_one_that_is_not_th
 async fn a_look_at_an_invite_tells_whose_it_is() {
     let server = TestServer::start(Mode::Serve).await;
     let invite = invite(&server, false);
+    let longest = "é".repeat(100);
+    let named = |name: &str| format!(r#"{{"organization":"{name}"}}"#);
     for (reply, expected) in [
-        (r#"{"organization":"Acme"}"#, Ok(Some("Acme"))),
-        (r#"{"organization":null}"#, Ok(None)),
-        (r#"{"organization":"a\u001b[2Jb"}"#, Err(())),
+        (named("Acme"), Ok(Some("Acme"))),
+        (r#"{"organization":null}"#.to_owned(), Ok(None)),
+        (named(r"a\u001b[2Jb"), Err(())),
+        (named(&longest), Ok(Some(longest.as_str()))),
+        (named(&format!("{longest}x")), Err(())),
     ] {
-        *server.answer.lock() = answer("200 OK", reply);
+        *server.answer.lock() = answer("200 OK", &reply);
         let preview = look_up(&invite).await;
         let request = std::mem::take(&mut server.seen.lock().join_request);
         assert!(

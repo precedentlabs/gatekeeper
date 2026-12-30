@@ -10,14 +10,15 @@ use foldhash::HashMap;
 use gethostname::gethostname;
 use gk_client::{
     ClientError,
-    join::{NewProfile, default_name, join},
+    join::{NewProfile, default_name, join, look_up},
     keys::load_key,
     profile::{Profile, Profiles},
     tunnel::{Tunnel, TunnelState},
 };
 use gk_proto::{
     invite::{Invite, InviteFor, is_valid_address},
-    login,
+    join::Person,
+    login, username,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -43,8 +44,8 @@ pub struct Status {
 #[derive(Serialize)]
 pub struct Connection {
     pub profile: Profile,
-    /// The base URL to enter in a client program.
-    url: String,
+    /// The base URL to enter in a client program. A service admin, who may use no model, has none.
+    pub url: Option<String>,
     pub status: Status,
 }
 
@@ -57,11 +58,14 @@ pub enum Change {
 /// What an invite says, for the user to check. The code stays here.
 #[derive(Serialize)]
 pub struct InvitePreview {
+    /// Whose invite it is, as the server says; `None` is the service.
+    organization: Option<String>,
     /// What to call the connection.
     name: String,
     server_host: String,
     server_port: u16,
-    username: String,
+    /// The login; `None` for a seat code, whose user says who they are.
+    username: Option<String>,
     host_fingerprint: String,
     is_admin: bool,
     bind_addr: IpAddr,
@@ -73,6 +77,8 @@ pub struct NewConnection {
     invite: Secret,
     name: String,
     passphrase: Option<Secret>,
+    /// Who takes the seat of a seat code.
+    person: Option<Person>,
     remember: bool,
     bind_addr: String,
     bind_port: u16,
@@ -200,15 +206,14 @@ impl Connections {
     }
 
     pub async fn list(&self) -> Result<Vec<Connection>, AppError> {
-        let connections = self
-            .profiles()
-            .await?
-            .into_iter()
-            .map(|profile| Connection {
-                url: format!("{}/v1", profile.base_url(profile.bind_port)),
+        let connections = self.profiles().await?.into_iter().map(|profile| {
+            let is_service = matches!(login::parse(&profile.username), Some((login::SERVICE, _)));
+            Connection {
+                url: (!is_service).then(|| format!("{}/v1", profile.base_url(profile.bind_port))),
                 status: self.board.status(&profile.id),
                 profile,
-            });
+            }
+        });
         Ok(connections.collect())
     }
 
@@ -224,23 +229,37 @@ impl Connections {
         blocking(move || Ok(Profiles::open(&dir)?.list().to_vec())).await
     }
 
+    /// Asks the server whose invite this is. Nothing is registered.
     pub async fn preview(&self, invite: &Secret) -> Result<InvitePreview, AppError> {
         let invite = Invite::decode(invite.as_str())?;
+        let preview = Box::pin(look_up(&invite)).await;
+        let preview = preview.map_err(|error| AppError::from_invite_server(&invite.host, error))?;
+        self.offer(invite, preview.organization).await
+    }
+
+    /// The part of [`Self::preview`] that needs no server.
+    async fn offer(
+        &self,
+        invite: Invite,
+        organization: Option<String>,
+    ) -> Result<InvitePreview, AppError> {
         let dir = self.dir.clone();
         let name = default_name(&invite);
-        let InviteFor::Person { username, is_admin } = invite.kind else {
-            return Err(AppError::Invalid(
-                "This invite is a seat code. Joining with one needs the next version of this app.",
-            ));
+        let (username, is_admin) = match invite.kind {
+            InviteFor::Person { username, is_admin } => {
+                (Some(login::format(&invite.tenant, &username)), is_admin)
+            }
+            InviteFor::Seat => (None, false),
         };
         let bind_port = blocking(move || Ok(Profiles::open(&dir)?.free_port(is_admin))).await?;
         Ok(InvitePreview {
+            organization,
             bind_addr: Ipv4Addr::LOCALHOST.into(),
             bind_port,
             name,
             server_host: invite.host,
             server_port: invite.port,
-            username: login::format(&invite.tenant, &username),
+            username,
             host_fingerprint: invite.fingerprint.to_string(),
             is_admin,
         })
@@ -253,6 +272,10 @@ impl Connections {
         if new.remember && is_admin {
             return Err(AppError::AdminPassphrase);
         }
+        let person = new.person.as_ref();
+        if person.is_some_and(|person| !username::is_valid(&person.username)) {
+            return Err(AppError::LoginName);
+        }
         let computer = gethostname();
         let choice = NewProfile {
             dir: &self.dir,
@@ -264,7 +287,8 @@ impl Connections {
         // A damaged file has to show before the invite is used up.
         self.profiles().await?;
         let passphrase = new.passphrase.as_ref().map(Secret::as_str);
-        let profile = Box::pin(join(&invite, choice, None, passphrase)).await?;
+        let joined = Box::pin(join(&invite, choice, new.person, passphrase)).await;
+        let profile = joined.map_err(|error| AppError::from_invite_server(&invite.host, error))?;
         let id = profile.id.clone();
         self.write_joined(profile).await?;
         self.connect(&id, new.passphrase, new.remember).await
@@ -708,19 +732,20 @@ mod tests {
         from_value(text.into()).expect("a string")
     }
 
-    fn invite(is_admin: bool) -> String {
+    fn invite_for(tenant: &str, kind: InviteFor) -> Invite {
         Invite {
             host: "127.0.0.1".to_owned(),
             port: 1,
             fingerprint: fingerprint(),
-            tenant: "acme".to_owned(),
+            tenant: tenant.to_owned(),
             code: [7; 32],
-            kind: InviteFor::Person {
-                username: "alice".to_owned(),
-                is_admin,
-            },
+            kind,
         }
-        .encode()
+    }
+
+    fn invite(is_admin: bool) -> String {
+        let username = "alice".to_owned();
+        invite_for("acme", InviteFor::Person { username, is_admin }).encode()
     }
 
     fn new_connection(invite: &str, bind_addr: &str, remember: bool) -> NewConnection {
@@ -944,7 +969,18 @@ mod tests {
         let mut app = App::with_profile("reply", false, &key(Some(PASSPHRASE))).await;
         let connections = &app.connections;
         let text = invite(false);
-        let preview = connections.preview(&secret(&text)).await.expect("valid");
+        // Port 1 answers nobody.
+        let unreachable = connections
+            .preview(&secret(&text))
+            .await
+            .err()
+            .expect("no server");
+        assert!(matches!(unreachable, AppError::Unreachable(_)));
+        let decoded = Invite::decode(&text).expect("valid");
+        let preview = connections
+            .offer(decoded, Some("Acme".to_owned()))
+            .await
+            .expect("readable");
         let wrong = connections
             .connect("reply", Some(secret("wrong horse")), true)
             .await
@@ -966,6 +1002,7 @@ mod tests {
         let status = reached(&mut app.changes, is_reconnecting).await;
         let list = app.connections.list().await.expect("readable");
         let replies = [
+            to_string(&unreachable),
             to_string(&preview),
             to_string(&wrong),
             to_string(&storage),
@@ -1043,15 +1080,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_seat_code_is_refused_before_the_form() {
+    async fn a_preview_says_whom_the_invite_names() {
         let app = App::with_profile("other", false, &key(None)).await;
-        let mut seat = Invite::decode(&invite(false)).expect("valid");
-        seat.kind = InviteFor::Seat;
-        let refused = app.connections.preview(&secret(&seat.encode())).await;
-        let Err(AppError::Invalid(message)) = refused else {
-            panic!("the form has no fields for it")
+        let person = |is_admin| InviteFor::Person {
+            username: "alice".to_owned(),
+            is_admin,
         };
-        assert!(message.contains("seat code"), "{message}");
+        for (tenant, kind, expected) in [
+            ("acme", person(false), (Some("acme/alice"), false)),
+            ("acme", person(true), (Some("acme/alice"), true)),
+            ("acme", InviteFor::Seat, (None, false)),
+            ("service", person(true), (Some("service/alice"), true)),
+        ] {
+            let invite = invite_for(tenant, kind);
+            let preview = app.connections.offer(invite, None).await.expect("readable");
+            let found = (preview.username.as_deref(), preview.is_admin);
+            assert_eq!(found, expected, "{tenant}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_seat_code_is_redeemed_by_a_person_with_a_login_name() {
+        let app = App::with_profile("other", false, &key(None)).await;
+        let seat = invite_for("acme", InviteFor::Seat).encode();
+        for (login_name, is_sent) in [("jane.doe", true), ("Jane Doe", false), ("", false)] {
+            let mut new = new_connection(&seat, "127.0.0.1", false);
+            new.person = Some(Person {
+                first_name: "Jane".to_owned(),
+                last_name: "Doe".to_owned(),
+                username: login_name.to_owned(),
+            });
+            let refused = app.connections.join(new).await.expect_err("no server");
+            // Only what passes the checks is on its way to the server, which port 1 is not.
+            let was_sent = matches!(refused, AppError::Unreachable(_));
+            assert_eq!(was_sent, is_sent, "{login_name:?}: {refused}");
+            let was_marked = matches!(refused, AppError::LoginName);
+            assert_eq!(was_marked, !is_sent, "{login_name:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_service_admin_has_no_address_for_programs() {
+        let app = App::with_profile("realm", false, &key(None)).await;
+        for (login, has_url) in [
+            ("acme/alice", true),
+            ("service/anna", false),
+            ("services/anna", true),
+        ] {
+            let edit = app.edit(json!({ "username": login })).await;
+            let keep = PassphraseChange::Keep;
+            app.connections.save(edit, keep).await.expect("saved");
+            assert_eq!(app.only().await.url.is_some(), has_url, "{login}");
+        }
     }
 
     #[tokio::test]
@@ -1066,8 +1146,8 @@ mod tests {
             let edit = app.edit(json!({ "bind_port": taken })).await;
             let keep = PassphraseChange::Keep;
             app.connections.save(edit, keep).await.expect("saved");
-            let invite = secret(&invite(is_admin));
-            let preview = app.connections.preview(&invite).await.expect("valid");
+            let invite = Invite::decode(&invite(is_admin)).expect("valid");
+            let preview = app.connections.offer(invite, None).await.expect("readable");
             assert_eq!(
                 preview.bind_port, expected,
                 "admin {is_admin}, {taken} taken"

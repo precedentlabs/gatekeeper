@@ -1,5 +1,8 @@
 //! Text that people see: names, addresses, log entries.
 
+/// The most characters of a name that is chosen for people, such as an organization's.
+pub const NAME_CHARS: usize = 100;
+
 /// Whether `c` could make displayed text look like something else: a control character, a line
 /// separator or a Unicode format character (`Cf`), which is invisible or reorders its line.
 pub fn is_unsafe(c: char) -> bool {

@@ -300,7 +300,7 @@ export const golden = {
 
   invite_created: {
     invite:
-      "gk1_eyJoIjoiZ2F0ZS5leGFtcGxlLmNvbSIsInAiOjIyMjIsImYiOiJTSEE1MTI6ZXhhbXBsZSIsInUiOiJib2IiLCJjIjoiQUFBQSIsImEiOmZhbHNlfQ",
+      "gk2_eyJoIjoiZ2F0ZS5leGFtcGxlLmNvbSIsInAiOjIyMjIsImYiOiJTSEE1MTI6ZXhhbXBsZSIsInQiOiJhY21lIiwidSI6ImJvYiIsImMiOiJBQUFBIiwiYSI6ZmFsc2V9",
     expires_at: 1_798_715_100_000,
   } satisfies InviteCreated,
 

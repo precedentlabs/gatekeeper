@@ -6,7 +6,7 @@ use crate::error::ApiError;
 
 /// The name without surrounding white space.
 pub(super) fn valid(name: &str) -> Result<&str, ApiError> {
-    check(name, 100).ok_or(ApiError::InvalidRequest(
+    check(name, display::NAME_CHARS).ok_or(ApiError::InvalidRequest(
         "A name has 1 to 100 characters and no control or text direction characters.",
     ))
 }

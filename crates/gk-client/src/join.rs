@@ -59,7 +59,7 @@ pub async fn look_up(invite: &Invite) -> Result<Preview, ClientError> {
     let preview: Preview =
         exchange(&session, JOIN_HOST, Method::POST, path, Some(&request)).await?;
     let name = preview.organization.as_deref().unwrap_or_default();
-    if name.contains(display::is_unsafe) {
+    if name.chars().count() > display::NAME_CHARS || name.contains(display::is_unsafe) {
         return Err(ClientError::UnexpectedReply);
     }
     Ok(preview)
