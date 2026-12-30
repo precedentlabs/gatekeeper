@@ -340,9 +340,7 @@ impl MeteredBody {
                 return;
             }
             Format::Held(held) => {
-                let mut answer = JsonAnswer::default();
-                answer.read(held);
-                answer.read(&chunk);
+                let answer = JsonAnswer::filtered(held, &chunk);
                 self.ready.push_back(mem::take(held).into());
                 self.format = Format::Json(answer);
             }
@@ -394,7 +392,7 @@ impl MeteredBody {
         let meter = &mut self.meter;
         meter.is_ended = true;
         match &mut self.format {
-            Format::Json(answer) => _ = meter.read(&answer.kept),
+            Format::Json(answer) => _ = meter.read(answer.as_bytes()),
             Format::Held(held) => {
                 let answer = match meter.edit(held, false) {
                     Edit::Replace(data) => data,
@@ -455,8 +453,71 @@ impl Body for MeteredBody {
 
 /// A JSON answer, of which at most [`MAX_KEPT`] bytes are kept. `null` takes the place of a top-level
 /// value over [`MAX_VALUE`], such as a list of embeddings.
+///
+/// Up to [`MAX_VALUE`] total bytes, no top-level value can exceed [`MAX_VALUE`], so the raw bytes
+/// are kept verbatim without running the byte-by-byte scanner.
 #[derive(Default)]
-struct JsonAnswer {
+enum JsonAnswer {
+    #[default]
+    Empty,
+    Single(Bytes),
+    Multi(Vec<u8>),
+    Filtered(JsonFilter),
+}
+
+impl JsonAnswer {
+    fn filtered(first: &[u8], second: &[u8]) -> Self {
+        let mut filter = JsonFilter::default();
+        filter.read(first);
+        filter.read(second);
+        Self::Filtered(filter)
+    }
+
+    fn read(&mut self, chunk: &Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                if chunk.len() <= MAX_VALUE {
+                    *self = Self::Single(chunk.clone());
+                } else {
+                    *self = Self::filtered(chunk, &[]);
+                }
+            }
+            Self::Single(first) => {
+                if first.len() + chunk.len() <= MAX_VALUE {
+                    let mut buf = Vec::with_capacity(first.len() + chunk.len());
+                    buf.extend_from_slice(first);
+                    buf.extend_from_slice(chunk);
+                    *self = Self::Multi(buf);
+                } else {
+                    *self = Self::filtered(first, chunk);
+                }
+            }
+            Self::Multi(buf) => {
+                if buf.len() + chunk.len() <= MAX_VALUE {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    *self = Self::filtered(buf, chunk);
+                }
+            }
+            Self::Filtered(filter) => filter.read(chunk),
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(chunk) => chunk,
+            Self::Multi(buf) => buf,
+            Self::Filtered(filter) => &filter.kept,
+        }
+    }
+}
+
+#[derive(Default)]
+struct JsonFilter {
     kept: Vec<u8>,
     depth: u32,
     in_string: bool,
@@ -467,8 +528,19 @@ struct JsonAnswer {
     is_skipping: bool,
 }
 
-impl JsonAnswer {
+impl JsonFilter {
     fn read(&mut self, chunk: &[u8]) {
+        if self.kept.len() == MAX_KEPT {
+            return; // what is cut off here is not readable
+        }
+        if !self.is_skipping {
+            let needed =
+                self.kept.len() + chunk.len().min(MAX_KEPT - self.kept.len()).min(MAX_VALUE);
+            if needed > self.kept.capacity() {
+                let target = needed.next_power_of_two().min(MAX_KEPT);
+                self.kept.reserve_exact(target - self.kept.len());
+            }
+        }
         for &byte in chunk {
             if self.kept.len() == MAX_KEPT {
                 return; // what is cut off here is not readable
@@ -517,10 +589,10 @@ mod tests {
         let [whole, small] = [json.len(), 7].map(|length| {
             let mut answer = JsonAnswer::default();
             for chunk in json.as_bytes().chunks(length) {
-                answer.read(chunk);
-                assert!(answer.kept.len() <= MAX_KEPT);
+                answer.read(&Bytes::copy_from_slice(chunk));
+                assert!(answer.as_bytes().len() <= MAX_KEPT);
             }
-            String::from_utf8(answer.kept).expect("UTF-8")
+            String::from_utf8(answer.as_bytes().to_vec()).expect("UTF-8")
         });
         assert!(whole == small, "it depends on the chunks");
         whole
@@ -574,5 +646,226 @@ mod tests {
             let is_json = serde_json::from_str::<serde::de::IgnoredAny>(&kept).is_ok();
             assert_eq!(is_json.then_some(&*kept), expected, "{case}");
         }
+    }
+
+    fn filtered(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut filter = JsonFilter::default();
+        for chunk in chunks {
+            filter.read(chunk);
+            assert!(filter.kept.capacity() <= MAX_KEPT);
+        }
+        filter.kept
+    }
+
+    fn assert_filtered_cap(answer: &JsonAnswer) {
+        let JsonAnswer::Filtered(filter) = answer else {
+            panic!("expected Filtered variant");
+        };
+        assert!(
+            filter.kept.capacity() <= MAX_KEPT,
+            "capacity {} exceeded MAX_KEPT",
+            filter.kept.capacity()
+        );
+    }
+
+    #[test]
+    fn json_answer_fast_paths_and_transitions_match_filter() {
+        assert_eq!(size_of::<JsonAnswer>(), 40);
+        assert_eq!(size_of::<Format>(), 48);
+
+        let empty = Bytes::new();
+
+        // Empty -> Empty on empty chunk, Empty -> Single (zero-copy) <= MAX_VALUE.
+        let mut answer = JsonAnswer::default();
+        answer.read(&empty);
+        assert!(matches!(answer, JsonAnswer::Empty));
+        assert_eq!(answer.as_bytes(), b"");
+
+        let exact = Bytes::from(vec![b'a'; MAX_VALUE]);
+        answer.read(&exact);
+        answer.read(&empty);
+        assert!(matches!(answer, JsonAnswer::Single(_)));
+        assert_eq!(answer.as_bytes().as_ptr(), exact.as_ptr());
+        assert_eq!(answer.as_bytes(), exact.as_ref());
+
+        // Empty -> Filtered at exact MAX_VALUE + 1 boundary.
+        let exact_plus_one = Bytes::from(vec![b'a'; MAX_VALUE + 1]);
+        let mut answer = JsonAnswer::default();
+        answer.read(&exact_plus_one);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), exact_plus_one.as_ref());
+
+        // Single(MAX_VALUE) + 1 byte -> Filtered at exact MAX_VALUE + 1 boundary.
+        let (head, one) = exact_plus_one.split_at(MAX_VALUE);
+        let head = Bytes::copy_from_slice(head);
+        let one = Bytes::copy_from_slice(one);
+        let mut answer = JsonAnswer::default();
+        answer.read(&head);
+        assert!(matches!(answer, JsonAnswer::Single(_)));
+        assert_eq!(answer.as_bytes().as_ptr(), head.as_ptr());
+        answer.read(&one);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), exact_plus_one.as_ref());
+
+        // Empty -> Filtered with oversized JSON value > MAX_VALUE.
+        let large_value = format!(
+            r#"{{"data":"{}","usage":{{"x":3}}}}"#,
+            "x".repeat(MAX_VALUE)
+        );
+        let large_bytes = Bytes::from(large_value.into_bytes());
+        assert!(large_bytes.len() > MAX_VALUE);
+        let mut answer = JsonAnswer::default();
+        answer.read(&large_bytes);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), filtered(&[&large_bytes]).as_slice());
+
+        // Single -> Filtered when second chunk crosses MAX_VALUE.
+        let (head, tail) = large_bytes.split_at(MAX_VALUE / 2);
+        let head = Bytes::copy_from_slice(head);
+        let tail = Bytes::copy_from_slice(tail);
+        let mut answer = JsonAnswer::default();
+        answer.read(&head);
+        assert!(matches!(answer, JsonAnswer::Single(_)));
+        assert_eq!(answer.as_bytes().as_ptr(), head.as_ptr());
+        answer.read(&tail);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), filtered(&[&head, &tail]).as_slice());
+
+        // Single -> Multi (<= MAX_VALUE, including exact boundary) -> Filtered (> MAX_VALUE).
+        let (c1, rest) = large_bytes.split_at(MAX_VALUE / 2);
+        let (c2, c3) = rest.split_at(MAX_VALUE - c1.len());
+        let [c1, c2, c3] = [c1, c2, c3].map(Bytes::copy_from_slice);
+        let mut answer = JsonAnswer::default();
+        answer.read(&c1);
+        assert!(matches!(answer, JsonAnswer::Single(_)));
+        answer.read(&c2);
+        answer.read(&empty);
+        assert!(matches!(answer, JsonAnswer::Multi(_)));
+        assert_eq!(answer.as_bytes().len(), MAX_VALUE);
+        assert_eq!(answer.as_bytes(), [c1.as_ref(), c2.as_ref()].concat());
+        answer.read(&c3);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), filtered(&[&c1, &c2, &c3]).as_slice());
+
+        // Multi -> Filtered when many small values cross MAX_VALUE without truncation.
+        let many_small = format!("{{{}\"usage\":1}}", r#""a":1,"#.repeat(MAX_VALUE / 4));
+        let raw = many_small.as_bytes();
+        assert!(raw.len() > MAX_VALUE && raw.len() < MAX_KEPT);
+        let (p1, rest) = raw.split_at(100);
+        let (p2, p3) = rest.split_at(MAX_VALUE - 200);
+        let [p1, p2, p3] = [p1, p2, p3].map(Bytes::copy_from_slice);
+        let mut answer = JsonAnswer::default();
+        answer.read(&p1);
+        answer.read(&p2);
+        assert!(matches!(answer, JsonAnswer::Multi(_)));
+        answer.read(&p3);
+        assert_filtered_cap(&answer);
+        assert_eq!(answer.as_bytes(), raw);
+    }
+
+    fn check_cap_sequence(bytes: &[u8], sizes: &[usize]) {
+        let mut answer = JsonAnswer::default();
+        let mut offset = 0;
+        for &size in sizes {
+            answer.read(&Bytes::copy_from_slice(&bytes[offset..offset + size]));
+            offset += size;
+            if matches!(answer, JsonAnswer::Filtered(_)) {
+                assert_filtered_cap(&answer);
+            }
+        }
+        assert_eq!(answer.as_bytes(), &bytes[..MAX_KEPT]);
+    }
+
+    #[test]
+    fn json_filter_capacity_stays_within_max_kept() {
+        let non_skipping = r#""a":1,"#.repeat(MAX_KEPT / 2);
+        let bytes = non_skipping.as_bytes();
+        check_cap_sequence(bytes, &[MAX_VALUE - 1, 2, MAX_VALUE, MAX_VALUE, MAX_VALUE]);
+        check_cap_sequence(
+            bytes,
+            &[
+                100_000,
+                MAX_VALUE - 100_001,
+                2,
+                MAX_VALUE,
+                MAX_VALUE,
+                MAX_VALUE,
+            ],
+        );
+        for (first, second) in [(200_000, 900_000), (131_073, 950_000)] {
+            let answer = JsonAnswer::filtered(&bytes[..first], &bytes[first..first + second]);
+            assert_filtered_cap(&answer);
+            assert_eq!(answer.as_bytes(), &bytes[..MAX_KEPT]);
+        }
+    }
+
+    #[tokio::test]
+    async fn format_held_overflow_forwards_and_filters() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let place = state.proxy.records.reserve().await.expect("place");
+        let model = Arc::new(Model {
+            id: 1,
+            provider_id: 1,
+            public_name: "m".into(),
+            display_name: "m".into(),
+            description: "".into(),
+            provider: "p".into(),
+            per_user_token: false,
+            prices: crate::prices::Prices::default(),
+            routes: Arc::from([]),
+            global: None,
+        });
+        let identity = Identity {
+            realm: state.realm,
+            user_id: 1,
+            username: "alice".into(),
+            key_id: 1,
+            key_fingerprint: "SHA512:x".into(),
+            is_admin_key: false,
+            conn_id: 1,
+            ip: [192, 0, 2, 1].into(),
+        };
+        let meter = Meter::new(
+            state,
+            place,
+            Admitted {
+                identity,
+                model,
+                operation: &super::super::OPERATIONS[2],
+                permit: None,
+                now: Timestamp::UNIX_EPOCH,
+                arrived: Instant::now(),
+                request_bytes: 0,
+                user_agent: None,
+            },
+        );
+        let mut body = MeteredBody {
+            upstream: reqwest::Body::from(Vec::new()),
+            format: Format::Held(Vec::new()),
+            ready: VecDeque::new(),
+            meter,
+        };
+
+        let held = Bytes::from(format!(
+            r#"{{"usage":{{"x":3}},"b64":"{}"#,
+            "a".repeat(200_000)
+        ));
+        let overflow = Bytes::from(format!(r#"{}"}}"#, "a".repeat(900_000)));
+        assert!(held.len() <= MAX_KEPT && held.len() + overflow.len() > MAX_KEPT);
+
+        body.read(held.clone());
+        assert_eq!(body.ready, VecDeque::new());
+        assert!(matches!(body.format, Format::Held(_)));
+
+        body.read(overflow.clone());
+        assert_eq!(body.ready.pop_front().as_ref(), Some(&held));
+        assert_eq!(body.ready.pop_front().as_ref(), Some(&overflow));
+        assert_eq!(body.ready, VecDeque::new());
+        let Format::Json(answer) = &body.format else {
+            panic!("expected Format::Json after overflow");
+        };
+        assert_filtered_cap(answer);
+        assert_eq!(answer.as_bytes(), br#"{"usage":{"x":3},"b64":null}"#);
     }
 }
