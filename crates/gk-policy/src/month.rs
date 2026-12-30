@@ -78,7 +78,7 @@ pub struct Month {
 }
 
 impl Month {
-    pub(crate) fn of(now: Timestamp, zone: &TimeZone) -> Self {
+    pub fn of(now: Timestamp, zone: &TimeZone) -> Self {
         zone.to_datetime(now).date().into()
     }
 
@@ -110,7 +110,13 @@ impl FromStr for Month {
     type Err = jiff::Error;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        format!("{text}-01").parse::<Date>().map(Self::from)
+        let month: Self = format!("{text}-01").parse::<Date>()?.into();
+        // A date may be written in other ways too, and with a time.
+        if month.to_string() == text {
+            Ok(month)
+        } else {
+            Err(jiff::Error::from_args(format_args!("not a month")))
+        }
     }
 }
 
@@ -125,7 +131,16 @@ mod tests {
             assert_eq!(parsed, Month { year, month });
             assert_eq!(parsed.to_string(), text);
         }
-        for text in ["", "2027", "2027-13", "2027-1", "2027-01-01"] {
+        for text in [
+            "",
+            "2027",
+            "2027-13",
+            "2027-1",
+            "2027-01-01",
+            "2027-01-05T10",
+            "2027-01-05 10:00",
+            "+002027-01",
+        ] {
             assert!(text.parse::<Month>().is_err(), "{text:?}");
         }
     }

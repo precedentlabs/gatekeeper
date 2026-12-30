@@ -34,8 +34,8 @@ use crate::{
 /// How many tenants are counted at once for the list.
 const AT_ONCE: usize = 16;
 
-/// How long the answer to a deletion waits for the end of it. A failing export can hold that up for
-/// days.
+/// How long the answer to a deletion waits for the end of it. A ledger that cannot be
+/// written or a failing export can hold that up for days.
 const REMOVED_WITHIN: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]

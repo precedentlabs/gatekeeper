@@ -263,7 +263,8 @@ export function Invoices() {
         All amounts are in US dollars (USD), for the service’s models only: what a tenant’s own
         providers cost is not included. “Of them estimated” counts the requests that ended without
         token counts from the provider, so their tokens and cost are estimated from the length of the
-        text.
+        text. In the CSV file, <code className="font-mono">cost_nusd</code> is in billionths of a US
+        dollar: divide by 1,000,000,000.
       </p>
       {month === months[0] && (
         <p role="status">

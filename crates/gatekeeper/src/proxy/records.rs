@@ -74,20 +74,14 @@ mod tests {
     use std::{pin::pin, sync::mpsc::channel, time::Duration};
 
     use futures_util::FutureExt as _;
-    use tokio::{task::yield_now, time::timeout};
+    use tokio::time::timeout;
 
     use super::*;
-    use crate::{db::Db, server::testing::state, store::usage::testing::completion};
-
-    async fn until(is_true: impl Fn() -> bool) {
-        let wait = async {
-            while !is_true() {
-                yield_now().await;
-            }
-        };
-        let end = timeout(Duration::from_secs(20), wait).await;
-        end.expect("too late");
-    }
+    use crate::{
+        db::Db,
+        server::testing::{state, until},
+        store::usage::testing::completion,
+    };
 
     /// Stored records, seen by a write.
     async fn count(db: &Db) -> rusqlite::Result<i64> {

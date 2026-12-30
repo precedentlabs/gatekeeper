@@ -254,3 +254,28 @@ fn audited(conn: &Connection, terms: &AssignmentUpdate) -> rusqlite::Result<Valu
     }
     Ok(fields)
 }
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// All models of the provider, without a limit.
+    pub fn unlimited(provider_id: i64) -> Arc<Assignment> {
+        let terms = AssignmentUpdate {
+            models: Models::All,
+            rpm: Limit::Unlimited,
+            concurrency: Limit::Unlimited,
+            budget: Limit::Unlimited,
+            tokens_in: Limit::Unlimited,
+            tokens_out: Limit::Unlimited,
+            class: Qos::Normal,
+            warn_percent: 80,
+        };
+        Arc::new(Assignment {
+            provider_id,
+            provider: "p".to_owned(),
+            limits: terms.limits(provider_id, TimeZone::UTC),
+            terms,
+        })
+    }
+}

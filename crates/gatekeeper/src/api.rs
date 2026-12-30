@@ -8,6 +8,7 @@ mod access_review;
 mod assigned;
 mod audit;
 mod commit;
+mod csv;
 mod extract;
 mod groups;
 mod limits;
@@ -132,11 +133,7 @@ pub(crate) fn note_denied(audit: &Audit, identity: &Identity, method: &Method, p
 }
 
 /// An answer that a browser saves as a file.
-fn attachment(
-    content_type: &'static str,
-    disposition: &'static str,
-    body: impl IntoResponse,
-) -> Response {
+fn attachment(content_type: &'static str, disposition: &str, body: impl IntoResponse) -> Response {
     let headers = [
         (CONTENT_TYPE, content_type),
         (CONTENT_DISPOSITION, disposition),

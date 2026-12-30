@@ -15,8 +15,8 @@ use gk_policy::{BlockSettings, Counting, Limit, Monthly, Qos, Target, Windows};
 use harness::{
     Client, detail,
     gateway::{
-        Busy, Gateway, OK, PRICES, STREAM, chat, list, listed, max, ok, one_slot, require_tokens,
-        row, running, set_token, settings, spawn, status, text, token_gateway,
+        Busy, Gateway, MESSAGE, OK, PRICES, STREAM, chat, list, listed, max, ok, one_slot,
+        require_tokens, row, running, set_token, settings, spawn, status, text, token_gateway,
     },
     in_time, pass, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
@@ -505,7 +505,7 @@ async fn every_api_has_its_route_and_its_usage() {
         ),
         (
             "messages",
-            r#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#,
+            MESSAGE,
             "messages 200 - 1/3/2/4 45300",
         ),
         (

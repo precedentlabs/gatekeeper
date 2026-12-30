@@ -379,6 +379,9 @@ pub async fn text(request: RequestBuilder) -> (u16, String) {
 
 pub const OK: &str = r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
 
+/// Of the messages API, with a different number for each kind of token.
+pub const MESSAGE: &str = r#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#;
+
 pub fn ok() -> Reply {
     Reply::default().head(200, &[]).send(OK)
 }

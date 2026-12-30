@@ -1,6 +1,7 @@
 //! `/service`: what a service admin manages, and their way into the admin routes of every tenant.
 
 mod assignments;
+mod invoices;
 mod tenants;
 
 use std::sync::{Arc, Weak};
@@ -17,7 +18,8 @@ use tower::ServiceExt as _;
 use tracing::Instrument as _;
 
 use super::{
-    Caller, Commit, Cut, Ids, JsonBody, audit, models, prices, providers, settings, users,
+    Caller, Commit, Cut, Ids, JsonBody, QueryString, audit, models, prices, providers, settings,
+    users,
 };
 use crate::{
     audit::{Event, Kind, Severity},
@@ -33,6 +35,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .merge(assignments::routes())
         .merge(audit::routes())
+        .merge(invoices::routes())
         .merge(models::routes())
         .merge(prices::routes())
         .merge(providers::routes())

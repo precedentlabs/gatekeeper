@@ -131,6 +131,9 @@ test("last month is asked for as text and totalled per tenant before the models"
   ]);
   expect(table("Hooli")[0]!.at(-1)).toBe("$0.000000001");
   expect(screen.queryByText(/may still grow/)).toBeNull();
+  expect(screen.getByText(/^All amounts are in US dollars/).textContent).toContain(
+    "In the CSV file, cost_nusd is in billionths of a US dollar: divide by 1,000,000,000.",
+  );
 });
 
 test("the tenant and the month narrow the page and the CSV file alike", async () => {

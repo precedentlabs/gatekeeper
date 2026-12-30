@@ -7,6 +7,7 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use foldhash::HashMap;
 use futures_util::{StreamExt as _, stream};
+use gk_policy::Month;
 use gk_proto::login;
 use jiff::Timestamp;
 use tokio::{
@@ -19,7 +20,7 @@ use tracing::Instrument as _;
 
 use crate::{
     db::in_time,
-    export, files,
+    export, files, ledger,
     proxy::records,
     realm::{Realm, Standing},
     router,
@@ -57,8 +58,8 @@ pub struct Tenants {
     realms: ArcSwap<Realms>,
     /// See [`Self::turn`].
     changing: Arc<AsyncLock>,
-    /// Those that write the usage records of a tenant, those that close a deleted one, and those of
-    /// [`Self::reload`].
+    /// Those that write the usage records of a tenant, the one that writes the ledger, those that
+    /// close a deleted one, and those of [`Self::reload`].
     tasks: TaskTracker,
     stop: CancellationToken,
 }
@@ -96,6 +97,11 @@ impl Tenants {
         let new = Arc::new(new);
         // A test may serve the same service twice; the first one stays.
         let _ = new.service.state.tenants.set(Arc::downgrade(&new));
+        // Not the server's task: what ends while connections drain is to be written at once.
+        let (service, stop) = (Arc::clone(&new.service.state), new.stop.clone());
+        let span = service.span();
+        let ledger = async move { service.shared.ledger.run(stop).await };
+        new.tasks.spawn(ledger.instrument(span));
         new
     }
 
@@ -233,8 +239,8 @@ impl Tenants {
         })
     }
 
-    /// Stores and exports the last records of a deleted tenant and closes its database. `false` when
-    /// the server stops meanwhile, which then does the same for all realms.
+    /// Stores what a deleted tenant has used last and its last records, exports these and closes its
+    /// database. `false` when the server stops meanwhile, which then does the same for all realms.
     async fn finish(&self, open: Open) -> bool {
         let state = &open.served.state;
         state.conns.close_all();
@@ -245,6 +251,13 @@ impl Tenants {
         open.stop.cancel();
         open.records.close();
         open.records.wait().await;
+        // The usage records go with the folder: then only the ledger knows what the tenant has used.
+        while !state.shared.ledger.flush().await {
+            let pause = sleep(ledger::RETRY);
+            if self.stop.run_until_cancelled(pause).await.is_none() {
+                return false;
+            }
+        }
         state.span().in_scope(|| state.audit.flush());
         let exported = export::catch_up(state).instrument(state.span());
         if self.stop.run_until_cancelled(exported).await.is_none() {
@@ -295,9 +308,9 @@ impl Tenants {
         (slug, open)
     }
 
-    /// Waits until every usage record is queued for its database, no deleted tenant is being closed
-    /// and none is reloaded. Only once no connection is left: one that still ran could not store its
-    /// records.
+    /// Waits until every usage record is queued for its database, the ledger's writer has ended, no
+    /// deleted tenant is being closed and none is reloaded. Only once no connection is left: one that
+    /// still ran could not store its records.
     pub async fn end_records(&self) {
         self.stop.cancel();
         self.tasks.close();
@@ -334,10 +347,15 @@ pub(crate) fn open_tenant(
     let counted = db
         .read_blocking(store::monthly_use::all)
         .with_context(context)?;
+    let month = Month::of(Timestamp::now(), &shared.zone);
+    let assigned = shared
+        .service_db
+        .read_blocking(|conn| store::ledger::spent(conn, id, month))
+        .with_context(|| format!("reading what {slug} has used of global models"))?;
     let cipher = key.cipher(realm);
     let state = AppState::new(shared, (realm, standing), Arc::new(db), cipher);
-    // What the policies have counted goes on where the server stopped.
-    for (of, month, spent) in counted {
+    // What the policies and assignments have counted goes on where the server stopped.
+    for (of, month, spent) in counted.into_iter().chain(assigned) {
         state.counters.restore(of, month, spent);
     }
     Ok(state)

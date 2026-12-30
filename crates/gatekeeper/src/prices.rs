@@ -1,6 +1,7 @@
 //! Prices and the cost formula: what reports show and what a monthly budget counts. The only place
 //! that knows "not priced" from "free".
 
+use gk_policy::Spent;
 use serde::Serialize;
 
 /// Tokens of one request, each counted in exactly one field.
@@ -10,6 +11,20 @@ pub struct Usage {
     pub cache_read: u64,
     pub cache_write: u64,
     pub output: u64,
+}
+
+impl Usage {
+    /// What a request with this cost, never negative, counts toward monthly limits.
+    pub const fn spent(&self, cost_nusd: i64) -> Spent {
+        Spent {
+            budget: cost_nusd.unsigned_abs(),
+            tokens_in: self
+                .input_uncached
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write),
+            tokens_out: self.output,
+        }
+    }
 }
 
 /// Micro-USD per 1M tokens, never negative. `None` is not priced, `Some(0)` is free.

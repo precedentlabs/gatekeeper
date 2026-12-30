@@ -12,6 +12,7 @@
 //! ```
 
 pub mod gateway;
+pub mod globals;
 pub mod management;
 pub mod upstream;
 

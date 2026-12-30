@@ -161,6 +161,9 @@ async fn relay(
     let live = state.live.load_full();
     let (model, token) = find_model(state, &live, &identity, body.model())?;
     let token = token.cloned();
+    if model.global.is_some() && !state.shared.ledger.is_writable() {
+        return Err(ApiError::NoEndpoint);
+    }
     let speaks = |route: &Route| route.endpoint.apis.contains(operation.api);
     if !model.routes.iter().any(speaks) {
         return Err(ApiError::UnsupportedApi);

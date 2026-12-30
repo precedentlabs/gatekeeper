@@ -24,6 +24,7 @@ use crate::{
     discovery::user_lists::UserLists,
     end_date,
     error::ApiError,
+    ledger::Ledger,
     proxy::{ProxyState, balance::Balancer},
     public_ip::{self, NotPublic, PublicOnly},
     realm::{Realm, Refusal, Standing},
@@ -70,7 +71,7 @@ pub struct Shared {
     pub config: Config,
     /// Of the SSH host key; every invite carries it.
     pub host_fingerprint: Fingerprint,
-    /// The server's, by which reports are cut into hours and days.
+    /// The server's, by which reports are cut into hours and days and the ledger into days.
     pub zone: TimeZone,
     /// Every invite carries it: the setting of the service, else the config's.
     pub public_address: ArcSwap<PublicAddress>,
@@ -92,6 +93,8 @@ pub struct Shared {
     pub globals: ArcSwap<Globals>,
     /// Of the service's endpoints, which the tenants share.
     pub balancer: Arc<Balancer>,
+    /// What the tenants use of the service's models.
+    pub ledger: Ledger,
 }
 
 impl Shared {
@@ -101,8 +104,10 @@ impl Shared {
         host_fingerprint: Fingerprint,
     ) -> anyhow::Result<Self> {
         let balancer = Balancer::new(session_idle(&config));
+        let zone = TimeZone::get(&config.timezone).context("the timezone of the config")?;
         Ok(Self {
-            zone: TimeZone::get(&config.timezone).context("the timezone of the config")?,
+            ledger: Ledger::new(Arc::clone(&service_db), zone.clone()),
+            zone,
             public_address: ArcSwap::from_pointee(config.public_address.clone()),
             config,
             host_fingerprint,

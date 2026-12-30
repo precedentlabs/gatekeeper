@@ -5,7 +5,7 @@ use gatekeeper::{audit::Kind, prices::Prices};
 use gk_policy::{Counting, Spent, Target};
 use harness::{
     detail,
-    gateway::{STREAM, chat, settings, status, text},
+    gateway::{MESSAGE, STREAM, chat, settings, status, text},
     management::{call, get, put},
     refusal,
     upstream::{Reply, gate},
@@ -178,11 +178,10 @@ async fn a_shared_group_limit_shows_the_groups_use_to_each_member() {
         .id;
     let alice = gateway.server.connect("alice", false).await;
     gateway.set_spent("alice", Spent::default()).await;
-    let usage = r#"{"usage":{"input_tokens":1,"cache_creation_input_tokens":2,"cache_read_input_tokens":3,"output_tokens":4}}"#;
-    upstream.script(status(200).send(usage));
+    upstream.script(status(200).send(MESSAGE));
     let request = alice.request(Method::POST, "/v1/messages");
     let answer = text(request.body(r#"{"model":"m"}"#)).await;
-    assert_eq!(answer, (200, usage.to_owned()));
+    assert_eq!(answer, (200, MESSAGE.to_owned()));
     let record = gateway.last_usage(1).await;
     assert_eq!(record, "messages 200 - 1/3/2/4 45300");
 

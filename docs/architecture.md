@@ -91,6 +91,7 @@ None. The pinned seams below take its place.
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
 | `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
+| `ledger.rs` | `Ledger`: what tenants use of global models until it is written, its writer, and whether it can be written |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
 | `ssh/identity.rs` | `Identity`, `JoinPeer`, `actor`: who sends a request |
@@ -104,6 +105,7 @@ None. The pinned seams below take its place.
 | `seal.rs` | `master.key`, encryption of API keys and user tokens (`Owner`) |
 | `store/{tenants,users,keys,invites,groups,providers,models,prices,policies,settings,audit,usage,usage_report,name,column,user_tokens,secret}.rs` | SQL only, functions over `&Connection`; `secret` is the one rule for API keys and tokens |
 | `store/monthly_use.rs` | What the policies counted per month: written with the usage rows, restored at start, purged; the `limit.*` audit entries |
+| `store/ledger.rs` | The ledger's table: adding to it, invoices, sums by day, and what an assignment's month starts from |
 | `store/assignments.rs` | What the service assigns to tenants: terms and chosen models |
 | `store/mirror.rs` | The mirrors of assigned providers and models in a tenant's database; the only writer of them |
 | `store/seats.rs` | Seat codes and who joined with them; one that is taken creates a user |
@@ -128,9 +130,11 @@ None. The pinned seams below take its place.
 | `proxy/responses.rs` | Response ownership map |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
+| `api/csv.rs` | Lines of a CSV file, safe to open in a spreadsheet |
 | `api/assigned.rs` | `/admin/assigned-providers` |
 | `api/limits.rs` | Monthly limits of policies and assignments as the API shows them |
 | `api/service/assignments.rs` | `/service/tenants/{slug}/assignments` |
+| `api/service/invoices.rs` | `/service/invoices`, also as CSV, and `/service/usage` |
 | `api/service/tenants.rs` | `/service/tenants` |
 | `api/seats.rs` | `/admin/seat-invites` |
 | `web.rs`, `../build.rs` | Embedded UI |
@@ -1024,10 +1028,12 @@ type SeatInviteCreate = { seats: number; expires_at: number; access_ends_at: num
 type SeatInvite = SeatInviteCreate & { id: number; used: number; created_at: number; created_by: string | null; closed_at: number | null;
                                        joined: { username: string; joined_at: number; deleted: boolean }[] }
 
-// GET /service/invoices?month=2027-01 and /service/invoices.csv
+// GET /service/invoices?month=2027-01[&tenant=acme] and /service/invoices.csv. The CSV has a column `month` before the fields
+// below; its name is invoices-2027-01.csv or invoices-2027-01-acme.csv
 type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: string; model: string; requests: number; estimated: number;
                     tok_in: number; tok_cache_read: number; tok_cache_write: number; tok_out: number; cost_nusd: number }
-// GET /service/usage?from&to&group_by=tenant|provider|model → UsageBucket[], by day, queued_ms 0
+// GET /service/usage?from&to&group_by=tenant|provider|model → UsageBucket[], by day, queued_ms 0. The key of a tenant is its slug, of a deleted one
+// `<slug> (deleted)`; deleted ones with the same slug have a bucket each
 // /service/settings: { public_address, audit_retention_days }; /admin/settings: { audit_retention_days, usage_retention_days, warn_percent }
 ```
 
@@ -1108,9 +1114,9 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 | Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
 | Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
 | End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
-| Delete | Set `deleted_at` and delete its assignments, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
+| Delete | Set `deleted_at` and delete its assignments, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A ledger that cannot be written or a failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
 
-**Shutdown order:** connections → each tenant's records task → ledger flush → audit counts of all realms → export → tenant databases → `service.db` last.
+**Shutdown order:** connections → each tenant's records task and the ledger's writer (both of `Tenants`, so they write while connections drain) → ledger flush → audit counts of all realms → export → tenant databases → `service.db` last.
 
 ## Cost of an idle tenant (200 tenants)
 

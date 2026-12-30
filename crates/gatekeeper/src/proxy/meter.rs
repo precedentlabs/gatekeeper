@@ -11,7 +11,7 @@ use std::{
 
 use axum::response::Response;
 use bytes::Bytes;
-use gk_policy::{Monthly, Permit, Qos};
+use gk_policy::{Permit, Qos};
 use http::{
     HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
@@ -61,8 +61,8 @@ pub(super) struct Admitted {
     pub(super) user_agent: Option<HeaderValue>,
 }
 
-/// Holds what the request occupies. Dropping it, wherever the request is by then, frees that and
-/// queues the usage record.
+/// Holds what the request occupies. Dropping it, wherever the request is by then, frees that,
+/// adds the use of a global model to the ledger and queues the usage record.
 pub(super) struct Meter {
     state: Arc<AppState>,
     /// Until the record takes it.
@@ -263,14 +263,7 @@ impl Meter {
         // Now, while the request still holds its slot: whoever takes it sees what this one used.
         let permit = request.permit.as_ref();
         let charged = permit.map_or_else(Charged::default, |permit| {
-            let spent = Monthly {
-                budget: cost_nusd.unsigned_abs(),
-                tokens_in: usage
-                    .input_uncached
-                    .saturating_add(usage.cache_read)
-                    .saturating_add(usage.cache_write),
-                tokens_out: usage.output,
-            };
+            let spent = usage.spent(cost_nusd);
             let warn_percent = self.state.live.load().warn_percent;
             Charged {
                 spent,
@@ -303,6 +296,7 @@ impl Meter {
 impl Drop for Meter {
     fn drop(&mut self) {
         let completion = self.completion();
+        self.state.shared.ledger.add(&completion);
         if let Some(place) = self.place.take() {
             place.send(completion);
         }

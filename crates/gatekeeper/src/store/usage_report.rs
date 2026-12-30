@@ -1,7 +1,9 @@
 //! Sums of the request records, by hour or day in one time zone.
 
-use jiff::{RoundMode, SignedDuration, Timestamp, Unit, ZonedDateTimeRound, tz::TimeZone};
-use rusqlite::{Connection, ToSql};
+use jiff::{
+    RoundMode, SignedDuration, Timestamp, Unit, ZonedDateTimeRound, civil::Date, tz::TimeZone,
+};
+use rusqlite::{Connection, Row, ToSql};
 use serde::{Deserialize, Serialize};
 
 use super::usage::COUNT_TOKENS;
@@ -9,6 +11,12 @@ use crate::error::ApiError;
 
 /// The most hours or days one report covers: over ten years by day, or half a year by hour.
 const MAX_BUCKETS: i64 = 4000;
+
+/// The sums of tokens and cost, in the order of [`Bucket`]. `total` cannot overflow, and the cast
+/// stops at the largest integer.
+pub(super) const SUMS: &str = "CAST(total(tok_in) AS INTEGER), \
+    CAST(total(tok_cache_read) AS INTEGER), CAST(total(tok_cache_write) AS INTEGER), \
+    CAST(total(tok_out) AS INTEGER), CAST(total(cost_nusd) AS INTEGER)";
 
 const RANGE_RULE: &str = "A report needs `from` before `to`, both in milliseconds since 1970, \
                           and covers at most 4000 hours or days.";
@@ -54,16 +62,34 @@ pub struct Bucket {
 }
 
 /// The part of one hour or day that lies in the range.
-struct Span {
+pub(super) struct Span {
     /// The start of the whole hour or day.
-    ts: i64,
+    pub(super) ts: i64,
+    pub(super) day: Date,
     from: i64,
     to: i64,
 }
 
+impl Bucket {
+    /// Of a row with every column but `ts`.
+    pub(super) fn from_row(ts: i64, row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            ts,
+            key: row.get(0)?,
+            requests: row.get(1)?,
+            tok_in: row.get(2)?,
+            tok_cache_read: row.get(3)?,
+            tok_cache_write: row.get(4)?,
+            tok_out: row.get(5)?,
+            cost_nusd: row.get(6)?,
+            queued_ms: row.get(7)?,
+        })
+    }
+}
+
 impl Range {
     /// The hours or days of `zone` that the range touches, oldest first.
-    fn spans(&self, zone: &TimeZone) -> Result<Vec<Span>, ApiError> {
+    pub(super) fn spans(&self, zone: &TimeZone) -> Result<Vec<Span>, ApiError> {
         let invalid = || ApiError::InvalidRequest(RANGE_RULE);
         let millis = match self.bucket {
             Step::Hour => SignedDuration::from_hours(1),
@@ -98,6 +124,7 @@ impl Range {
             let end = next.timestamp().as_millisecond();
             spans.push(Span {
                 ts,
+                day: start.date(),
                 from: ts.max(self.from),
                 to: end.min(self.to),
             });
@@ -126,12 +153,8 @@ pub fn read(
     };
     // Two statements: each uses its own index.
     let whose = user_id.map_or("", |_| "user_id = ?3 AND ");
-    // `total` cannot overflow, and the cast stops at the largest integer.
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT {key}, count(*), CAST(total(tok_in) AS INTEGER), \
-           CAST(total(tok_cache_read) AS INTEGER), CAST(total(tok_cache_write) AS INTEGER), \
-           CAST(total(tok_out) AS INTEGER), CAST(total(cost_nusd) AS INTEGER), \
-           CAST(total(queued_ms) AS INTEGER) \
+        "SELECT {key}, count(*), {SUMS}, CAST(total(queued_ms) AS INTEGER) \
          FROM usage WHERE {whose}ts >= ?1 AND ts < ?2 AND api <> '{COUNT_TOKENS}' \
          GROUP BY 1 ORDER BY 1"
     ))?;
@@ -142,17 +165,7 @@ pub fn read(
         values.extend(user_id.as_ref().map(|id| id as &dyn ToSql));
         let mut rows = statement.query(&values[..])?;
         while let Some(row) = rows.next()? {
-            buckets.push(Bucket {
-                ts: span.ts,
-                key: row.get(0)?,
-                requests: row.get(1)?,
-                tok_in: row.get(2)?,
-                tok_cache_read: row.get(3)?,
-                tok_cache_write: row.get(4)?,
-                tok_out: row.get(5)?,
-                cost_nusd: row.get(6)?,
-                queued_ms: row.get(7)?,
-            });
+            buckets.push(Bucket::from_row(span.ts, row)?);
         }
     }
     Ok(buckets)

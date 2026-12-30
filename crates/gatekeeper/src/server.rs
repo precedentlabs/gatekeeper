@@ -199,6 +199,9 @@ impl Running {
         self.tasks.close();
         self.tasks.wait().await;
         self.tenants.end_records().await;
+        let service = &self.tenants.service.state;
+        let written = service.shared.ledger.finish();
+        written.instrument(service.span()).await;
         let realms = self.tenants.realms();
         for state in &realms {
             state.span().in_scope(|| state.audit.flush());
@@ -219,6 +222,7 @@ pub mod testing {
     use std::io;
 
     use parking_lot::Mutex;
+    use tokio::{task::yield_now, time::timeout};
     use tracing::subscriber::{DefaultGuard, NoSubscriber};
 
     use super::*;
@@ -299,6 +303,16 @@ pub mod testing {
         tokio::time::pause();
         tokio::time::advance(time).await;
         tokio::time::resume();
+    }
+
+    pub async fn until(is_true: impl Fn() -> bool) {
+        let wait = async {
+            while !is_true() {
+                yield_now().await;
+            }
+        };
+        let end = timeout(Duration::from_secs(20), wait).await;
+        end.expect("too late");
     }
 
     /// Those of a new server, as they are served.

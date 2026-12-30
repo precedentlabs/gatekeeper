@@ -906,15 +906,13 @@ mod tests {
     };
 
     use futures_util::{FutureExt as _, poll};
-    use gk_policy::{Assigned, Monthly};
-    use jiff::tz::TimeZone;
     use tokio::{task::JoinSet, time::advance};
 
     use super::*;
     use crate::{
         catalog::{self, ApiSet, Credential, Kind, Route},
         prices::Prices,
-        store::assignments::Assignment,
+        store::assignments::testing,
     };
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -1407,25 +1405,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_balancer_does_not_take_over_endpoints_of_global_models() {
-        let terms = r#"{"models":"all","rpm":"unlimited","concurrency":"unlimited",
-            "budget":"unlimited","tokens_in":"unlimited","tokens_out":"unlimited",
-            "class":"normal","warn_percent":80}"#;
-        let assignment = Arc::new(Assignment {
-            provider_id: PROVIDER,
-            provider: "p".to_owned(),
-            terms: serde_json::from_str(terms).expect("valid"),
-            limits: Assigned {
-                provider: PROVIDER,
-                rpm: None,
-                concurrency: None,
-                monthly: Monthly::default(),
-                zone: TimeZone::UTC,
-                warn_percent: 80,
-            },
-        });
         let mut setup = Setup::new(&[unlimited(1)]);
         let model = setup.catalog.by_name("m").expect("published");
-        let global = model.assigned([5, 1], &assignment);
+        let global = model.assigned([5, 1], &testing::unlimited(PROVIDER));
         setup.catalog = std::iter::once(global).collect();
         setup.balancer.refresh(&setup.catalog);
         let picked = setup.balancer.try_pick(&setup.want(""), false);
