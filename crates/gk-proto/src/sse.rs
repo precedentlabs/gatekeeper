@@ -101,7 +101,7 @@ impl Framer {
     fn split(&mut self, chunk: &[u8], mut piece: impl FnMut(&[u8], Range<usize>, Option<&[u8]>)) {
         let mut event = 0;
         let mut line = 0;
-        while let Some(length) = chunk[line..].iter().position(|&byte| byte == b'\n') {
+        while let Some(length) = memchr::memchr(b'\n', &chunk[line..]) {
             let text = &chunk[line..line + length];
             line += length + 1;
             let blank = matches!(
@@ -162,18 +162,29 @@ fn with_data(event: &[u8], data: &[u8]) -> Bytes {
 
 /// The `data` lines of an event, joined with line feeds; `None` if it has none, like a comment.
 fn data(event: &[u8]) -> Option<Cow<'_, [u8]>> {
-    let mut lines = event.split(|&byte| byte == b'\n').filter_map(|line| {
+    let mut rest = event;
+    let mut data: Option<Cow<'_, [u8]>> = None;
+    loop {
+        let (line, more) = memchr::memchr(b'\n', rest).map_or((rest, None), |end| {
+            (rest.get(..end).unwrap_or(rest), rest.get(end + 1..))
+        });
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let value = line.strip_prefix(b"data:")?;
-        Some(value.strip_prefix(b" ").unwrap_or(value))
-    });
-    let mut data = Cow::Borrowed(lines.next()?);
-    for line in lines {
-        let data = data.to_mut();
-        data.push(b'\n');
-        data.extend_from_slice(line);
+        if let Some(value) = line.strip_prefix(b"data:") {
+            let value = value.strip_prefix(b" ").unwrap_or(value);
+            match &mut data {
+                None => data = Some(Cow::Borrowed(value)),
+                Some(existing) => {
+                    let existing = existing.to_mut();
+                    existing.push(b'\n');
+                    existing.extend_from_slice(value);
+                }
+            }
+        }
+        let Some(next) = more else {
+            return data;
+        };
+        rest = next;
     }
-    Some(data)
 }
 
 #[cfg(test)]

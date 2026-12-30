@@ -224,13 +224,15 @@ fn scan(json: &str) -> Result<(), ApiError> {
     let mut free_in = None;
     let mut last_string = "";
     let mut value = Value::Searched;
-    let mut bytes = json.bytes();
-    while let Some(byte) = bytes.next() {
+    let bytes = json.as_bytes();
+    let mut pos = 0;
+    while let Some(&byte) = bytes.get(pos) {
+        pos += 1;
         match byte {
             b'"' => {
-                let from = json.len() - bytes.len() - 1;
-                skip_string(&mut bytes);
-                last_string = json.get(from..json.len() - bytes.len()).unwrap_or_default();
+                let from = pos - 1;
+                skip_string(bytes, &mut pos);
+                last_string = json.get(from..pos).unwrap_or_default();
                 if let Value::Type { unique } = value {
                     objects.add_type(last_string, unique)?;
                 }
@@ -342,7 +344,7 @@ impl OpenObjects {
 
 /// The text of a string in quotes. One that cannot be decoded is no name that matters here.
 fn unescaped(string: &str) -> Cow<'_, str> {
-    if string.contains('\\') {
+    if memchr::memchr(b'\\', string.as_bytes()).is_some() {
         Cow::Owned(serde_json::from_str(string).unwrap_or_default())
     } else {
         Cow::Borrowed(string.trim_matches('"'))
@@ -367,12 +369,20 @@ fn check_names(fields: &Fields<'_>, decided: &[&str]) -> Result<(), ApiError> {
 }
 
 /// Moves behind the closing quote.
-fn skip_string(bytes: &mut std::str::Bytes<'_>) {
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'\\' => _ = bytes.next(),
-            b'"' => return,
-            _ => {}
+fn skip_string(bytes: &[u8], pos: &mut usize) {
+    while let Some(rest) = bytes.get(*pos..)
+        && !rest.is_empty()
+    {
+        let Some(offset) = memchr::memchr2(b'"', b'\\', rest) else {
+            *pos = bytes.len();
+            return;
+        };
+        let found = *pos + offset;
+        if rest.get(offset) == Some(&b'\\') {
+            *pos = (found + 2).min(bytes.len());
+        } else {
+            *pos = found + 1;
+            return;
         }
     }
 }
@@ -529,6 +539,8 @@ mod tests {
             r#"{"model":"m","stream":1}"#,
             r#"{"model":"m","stream":true,"stream_options":[]}"#,
             r#"{"model":"m","stream":true,"stream_options":{"include_usage":1}}"#,
+            r#"{"model":"m","x":"unterminated"#,
+            r#"{"model":"m","x":"unterminated\"#,
             private,
             &deep(128),
             &deep(1_000_000),
@@ -597,6 +609,9 @@ mod tests {
             r#""input":[{"type":"t","id":"image_generation_call","model":"n"}]"#,
             r#""input":[{"type":"t","image_generation_call":1,"model":"n"}]"#,
             r#""input":[{"type":"image_generation_call","model":"n","x":{"model":"n"}}]"#,
+            r#""x":{"a\\":"b","model":"n"}"#,
+            r#""x":"a\\","y":{"model":"n"}"#,
+            r#""x":"\\\\\"model","y":{"model":"n"}"#,
             r#""input":[{"type":"image_generation_call"},{"model":"n"}]"#,
         ]
         .map(|rest| (rest.to_owned(), NESTED_MODEL));
@@ -662,12 +677,54 @@ mod tests {
             r#""tools":[{"type":"openrouter"},{"type":"x-openrouter:y","name":"openrouter:y"}]"#,
             // JSON in a string.
             r#""messages":[{"role":"tool","content":"{\"type\":\"t\",\"model\":\"n\"}"},{"role":"user","content":[{"type":"text","text":"\"model\":"}]}]"#,
+            r#""x":"a\\\"model\":\"n\"""#,
+            r#""x":"\\\\\"model\":\"n\"""#,
             r#""x":{"type":"model","y":["model","type"]}"#,
         ]
         .into_iter()
         .chain(free.iter().map(String::as_str))
         {
             parse(&format!(r#"{{"model":"m",{rest}}}"#), Api::Chat);
+        }
+    }
+
+    #[test]
+    fn skip_string_handles_escapes_eof_and_long_inputs() {
+        for unterminated in [
+            "",
+            r#"""#,
+            r#""\"#,
+            r#"{"model":"m","x":"unterminated"#,
+            r#"{"model":"m","x":"unterminated\"#,
+            r#"{"model":"m","x":"\\"#,
+        ] {
+            assert!(scan(unterminated).is_ok(), "{unterminated}");
+        }
+
+        for offset in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96] {
+            let pad = "a".repeat(offset);
+            let utf8_pad = "é".repeat(offset);
+
+            for prefix in [&pad, &utf8_pad] {
+                // Escaped backslash closes the string before the nested model.
+                let escaped_close =
+                    format!(r#"{{"model":"m","x":"{prefix}\\","y":{{"model":"n"}}}}"#);
+                assert!(
+                    matches!(
+                        Body::parse(escaped_close.as_bytes(), Api::Chat),
+                        Err(ApiError::UnsupportedParameter(NESTED_MODEL))
+                    ),
+                    "offset {offset}: {escaped_close}"
+                );
+
+                // Escaped quote keeps the nested-looking payload inside the string.
+                let escaped_quote = format!(r#"{{"model":"m","x":"{prefix}\\\"model\":\"n\""}}"#);
+                parse(&escaped_quote, Api::Chat);
+
+                // Unterminated long string ending in a single trailing backslash.
+                let eof_backslash = format!(r#"{{"model":"m","x":"{prefix}\"#);
+                assert!(scan(&eof_backslash).is_ok(), "offset {offset}");
+            }
         }
     }
 }
