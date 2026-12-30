@@ -12,6 +12,7 @@ use std::{
 use axum::response::Response;
 use bytes::Bytes;
 use gk_policy::{Permit, Qos};
+use gk_proto::sse::{Edit, Framer};
 use http::{
     HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
@@ -26,7 +27,6 @@ use super::{
     headers,
     records::Place,
     responses::{self, EndpointKey},
-    sse::{Edit, Framer},
     upstream, upstream_error,
     usage::UsageReader,
 };

@@ -279,7 +279,7 @@ fn usable_key(conn: &Connection, identity: &Identity, now: Timestamp) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{sync::mpsc, thread};
 
     use http::Method;
@@ -296,7 +296,7 @@ mod tests {
         },
     };
 
-    fn identity(user_id: i64, key_id: i64) -> Identity {
+    pub(in crate::api) fn identity(user_id: i64, key_id: i64) -> Identity {
         Identity {
             realm: Realm::Tenant(1),
             user_id,

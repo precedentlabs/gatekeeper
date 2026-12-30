@@ -14,7 +14,6 @@ use gk_policy::{Counted, LimitUse, PathAccess, Qos};
 use gk_proto::limits::MonthlyLimit;
 use http::Method;
 use jiff::Timestamp;
-use rusqlite::Connection;
 use serde::Serialize;
 use tokio::time::Instant;
 
@@ -31,7 +30,6 @@ use crate::{
     state::AppState,
     store::{
         keys::{self, UserKey},
-        policies,
         usage_report::{Bucket, Range},
         users,
     },
@@ -204,29 +202,17 @@ async fn my_keys(
 async fn budgets(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
-) -> Result<Json<Vec<MonthlyLimit>>, ApiError> {
-    let (reader, user) = (Arc::clone(&state), identity.user_id);
-    let limits = state.db.read(move |conn| -> rusqlite::Result<_> {
-        let now = Timestamp::now();
-        let mut limits = monthly_limits(conn, &reader, user, now)?;
-        if identity.is_admin_key {
-            limits.extend(all_monthly_limits(conn, &reader, now)?);
-        }
-        Ok(limits)
-    });
-    Ok(Json(limits.await?))
+) -> Json<Vec<MonthlyLimit>> {
+    Json(own_limits(&state, &identity, Timestamp::now()))
 }
 
-/// The monthly limits of all paths of the user, one for each counter.
-fn monthly_limits(
-    conn: &Connection,
-    state: &AppState,
-    user: i64,
-    now: Timestamp,
-) -> rusqlite::Result<Vec<MonthlyLimit>> {
+/// The monthly limits of all paths of the user, one for each counter, and with an admin key those of
+/// everything that is assigned to the tenant.
+fn own_limits(state: &AppState, identity: &Identity, now: Timestamp) -> Vec<MonthlyLimit> {
     let live = state.live.load();
     let mut seen = HashSet::default();
     let mut limits = Vec::new();
+    let user = identity.user_id;
     let models = live.policy.describe(&state.counters, user, now).into_iter();
     let paths = models.flat_map(|model| model.paths);
     for limit in paths.flat_map(|path| path.monthly) {
@@ -235,11 +221,14 @@ fn monthly_limits(
             continue;
         };
         if seen.insert((limit.of, limit.kind)) {
-            let name = policies::block_name(conn, block)?.unwrap_or_default();
+            let name = live.block_names.get(&block).cloned().unwrap_or_default();
             limits.push(monthly_limit(&limit, name, live.warn_percent));
         }
     }
-    Ok(limits)
+    if identity.is_admin_key {
+        limits.extend(all_monthly_limits(&live.mirrored, state, now));
+    }
+    limits
 }
 
 #[cfg(test)]
@@ -250,6 +239,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        api::commit::tests::identity,
         server::testing::state,
         store::{
             groups::{self, GroupUpdate},
@@ -311,12 +301,11 @@ mod tests {
             };
             let month = "2026-12".parse().expect("a month");
             state.counters.restore(of, month, spent);
-            let reader = Arc::clone(&state);
-            let limits = db.read(move |conn| monthly_limits(conn, &reader, alice, now));
+            let limits = own_limits(&state, &identity(alice, 0), now);
             let mut row = golden[0].clone();
             row["used"] = shown.into();
             row["state"] = expected.into();
-            let limits = serde_json::to_value(limits.await.expect("read")).expect("serialises");
+            let limits = serde_json::to_value(limits).expect("serialises");
             assert_eq!(limits, json!([row]), "{used}");
         }
     }

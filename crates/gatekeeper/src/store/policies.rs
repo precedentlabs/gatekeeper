@@ -245,7 +245,7 @@ fn from_parts(kind: &str, id: i64) -> Option<Target> {
 }
 
 /// `None` if there is no such user, group, provider or model.
-fn target_name(conn: &Connection, target: Target) -> rusqlite::Result<Option<String>> {
+pub fn target_name(conn: &Connection, target: Target) -> rusqlite::Result<Option<String>> {
     let (kind, id) = parts(target);
     conn.prepare_cached(
         "SELECT CASE ?1 WHEN 'user' THEN (SELECT username FROM user WHERE id = ?2) \

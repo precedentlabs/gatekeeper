@@ -3,13 +3,12 @@
 use gk_policy::{Counted, LimitsUse, MonthlyKind, MonthlyUse, Scope, is_reached};
 use gk_proto::limits::{LimitKind, LimitState, MonthlyLimit, Source};
 use jiff::Timestamp;
-use rusqlite::Connection;
 use serde_json::json;
 
 use crate::{
     realm::Realm,
     state::AppState,
-    store::{assignments::Assignment, mirror, monthly_use::scope_name},
+    store::{assignments::Assignment, monthly_use::scope_name},
 };
 
 /// What the tenant has used of an assignment. `provider` is the tenant's id of the provider: that of
@@ -27,24 +26,25 @@ pub(super) fn used(
     used
 }
 
-/// The monthly limits of everything that is assigned to the tenant.
+/// The monthly limits of everything that is assigned to the tenant, whose mirrored providers are
+/// `mirrored`: see [`Snapshot::mirrored`](crate::snapshot::Snapshot::mirrored).
 pub(super) fn all_monthly_limits(
-    conn: &Connection,
+    mirrored: &[(i64, i64)],
     state: &AppState,
     now: Timestamp,
-) -> rusqlite::Result<Vec<MonthlyLimit>> {
+) -> Vec<MonthlyLimit> {
     let Realm::Tenant(tenant) = state.realm else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let globals = state.shared.globals.load();
     let mut limits = Vec::new();
-    for mirror in mirror::list(conn)? {
-        if let Some(assignment) = globals.assignment(tenant, mirror.service_id) {
-            let used = used(assignment, mirror.id, state, now);
+    for &(service_id, id) in mirrored {
+        if let Some(assignment) = globals.assignment(tenant, service_id) {
+            let used = used(assignment, id, state, now);
             limits.extend(monthly_limits(assignment, &used.monthly));
         }
     }
-    Ok(limits)
+    limits
 }
 
 /// The monthly limits of an assignment, of which the tenant has used `used`.

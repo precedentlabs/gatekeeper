@@ -61,7 +61,7 @@ Layer boundaries, not an index: open the crate's `//!` header for detail.
 
 | Crate | Owns |
 |---|---|
-| `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, shared constants |
+| `crates/gk-proto` | crypto profile (`crypto::preferred()`), invite format, server-sent event framing, shared constants |
 | `crates/gk-policy` | policy engine: compile, admit, counters. Pure: no I/O, no clock, time is passed in |
 | `crates/gk-client` | tunnel client library: profiles, keys, local listener, reconnect. Never parses what local programs send; speaks HTTP only on channels it opened itself: joining and monthly limits |
 | `crates/gatekeeper` | the binary: SSH server, HTTP routes, proxy, SQLite, management API, embedded web UI, CLI. The only crate that holds SQL |

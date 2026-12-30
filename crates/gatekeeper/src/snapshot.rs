@@ -1,6 +1,6 @@
 //! One state of the database as the requests see it, which
-//! [`AppState::reload`](crate::state::AppState::reload) reads: the policies, models, user tokens and
-//! warning level, and in the service what tenants may use.
+//! [`AppState::reload`](crate::state::AppState::reload) reads: policies, models, user tokens, what
+//! monthly limits show, and in the service what tenants may use.
 //!
 //! The catalog of a tenant names its global models too, but a tenant that is busy reloads late:
 //! whether it may still use one, and on which terms, only [`Globals`] tells.
@@ -11,6 +11,7 @@ use foldhash::HashMap;
 use gk_policy::{Compiled, Engine, PolicySet};
 use jiff::tz::TimeZone;
 use rusqlite::Connection;
+use uuid::Uuid;
 
 use crate::{
     catalog::{Catalog, Model, UserToken},
@@ -23,7 +24,7 @@ use crate::{
     },
 };
 
-/// Policies, models, user tokens and warning level of one state of the database.
+/// Policies, models, user tokens and what monthly limits show, of one state of the database.
 pub struct Snapshot {
     pub policy: Compiled,
     pub catalog: Catalog,
@@ -31,6 +32,11 @@ pub struct Snapshot {
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,
     /// From how many percent of a policy's monthly limit on to warn.
     pub warn_percent: u8,
+    /// The name of what each block stands for.
+    pub block_names: HashMap<Uuid, String>,
+    /// The mirrored providers of a tenant, as (id at the service, id in the tenant), in the order of
+    /// [`mirror::list`].
+    pub mirrored: Vec<(i64, i64)>,
 }
 
 impl Snapshot {
@@ -41,8 +47,10 @@ impl Snapshot {
         globals: &Globals,
     ) -> rusqlite::Result<Self> {
         let mut catalog = models::catalog(conn, providers::served(conn, cipher)?)?;
+        let mut mirrored = Vec::new();
         if let Realm::Tenant(tenant) = realm {
             for provider in &mirror::list(conn)? {
+                mirrored.push((provider.service_id, provider.id));
                 let assigned = globals.assigned_models(tenant, provider);
                 assigned.for_each(|model| catalog.add_global(model));
             }
@@ -56,11 +64,19 @@ impl Snapshot {
                 .map(|model| (model.id, model.provider_id))
                 .collect(),
         };
+        let mut block_names = HashMap::default();
+        for block in policies.policies.iter().flat_map(|policy| &policy.blocks) {
+            if let Some(name) = policies::target_name(conn, block.target)? {
+                block_names.insert(block.id, name);
+            }
+        }
         Ok(Self {
             policy: Engine::compile(&policies),
             catalog,
             tokens: user_tokens::all(conn, cipher)?,
             warn_percent: settings::warn_percent(conn)?,
+            block_names,
+            mirrored,
         })
     }
 

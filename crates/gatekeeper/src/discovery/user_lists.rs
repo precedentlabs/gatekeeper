@@ -594,6 +594,8 @@ mod tests {
             catalog: Catalog::default(),
             tokens: std::iter::once(((1, 1), Arc::new(token))).collect(),
             warn_percent: 80,
+            block_names: HashMap::default(),
+            mirrored: Vec::new(),
         };
         for (case, endpoints, expected) in cases {
             let known = (0..).zip(&endpoints).filter_map(|(id, (_, names))| {

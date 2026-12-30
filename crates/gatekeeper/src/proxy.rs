@@ -11,7 +11,6 @@ pub mod models;
 pub mod records;
 pub mod responses;
 pub mod session_key;
-pub mod sse;
 pub mod uploads;
 pub mod upstream;
 pub mod upstream_error;

@@ -47,6 +47,7 @@ None. The pinned seams below take its place.
 | `login.rs` | `<realm>/<name>`: `SERVICE`, `parse`, `format` |
 | `join.rs` | Bodies and answers of `POST /join/preview` and `POST /join` |
 | `limits.rs` | `MonthlyLimit`, the row of `GET /me/budgets` |
+| `sse.rs` | `Framer`: splits a server-sent event stream into events and forwards it with them edited |
 | `display.rs` | `is_unsafe`: characters unsafe to display, for addresses, names and the audit log; `NAME_CHARS`: the longest name of an organization |
 | `private_file.rs` | Create or replace a file with mode 0600 on Unix. Used by the server and the client |
 | `lib.rs` | Constants: `TUNNEL_HOST="gatekeeper"`, `JOIN_HOST="join"`, `TUNNEL_PORT=80`, `JOIN_USER="join"` |
@@ -91,7 +92,7 @@ None. The pinned seams below take its place.
 | `own_task.rs` | `in_own_task`: work of a request that goes on when its client hangs up |
 | `tenants.rs` | `Served`: a realm and its router; `Tenants`: the realms that are served, by slug, and the tasks that write their usage records; tenants that are added, changed, closed and removed while the server runs |
 | `state.rs` | `Shared`: what all realms share; `AppState`: one realm, `reload`, `span` |
-| `snapshot.rs` | `Snapshot`: policies, models, user tokens and warning level of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
+| `snapshot.rs` | `Snapshot`: policies, models, user tokens and what monthly limits show (warning level, names, mirrors), of one state of the database; `Globals`: what the service offers its tenants, from the same state of its own |
 | `ledger.rs` | `Ledger`: what tenants use of global models until it is written, its writer, and whether it can be written |
 | `ssh.rs` | `Server`, `Handler`, channel accept |
 | `ssh/accept.rs` | Accept loop, pre-auth permits, deadline |
@@ -124,7 +125,7 @@ None. The pinned seams below take its place.
 | `proxy/balance.rs` | Pins, in-flight, health |
 | `proxy/upstream.rs` | reqwest client, retry/failover |
 | `proxy/upstream_error.rs` | Errors of a global model's upstream without their text |
-| `proxy/sse.rs`, `proxy/usage.rs` | Framing; per-API usage parsing, cost |
+| `proxy/usage.rs` | Per-API usage parsing, cost |
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/records.rs` | Bounded queue of usage rows and their writer |
 | `proxy/uploads.rs` | Memory budget for request bodies, per user |
@@ -212,7 +213,9 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
-    pub warn_percent: u8 }
+    pub warn_percent: u8,
+    pub block_names: HashMap<Uuid, String>,            // what each block stands for
+    pub mirrored: Vec<(i64, i64)> }                    // (id at the service, id in the tenant); empty for the service
 impl Snapshot { pub fn user_token(&self, user: i64, model: &Model) -> Result<Option<&Arc<UserToken>>, ApiError>; } // the one decider; section 8
 impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call after commit
 

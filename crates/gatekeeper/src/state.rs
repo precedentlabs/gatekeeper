@@ -186,6 +186,8 @@ impl AppState {
                 catalog: Catalog::default(),
                 tokens: HashMap::default(),
                 warn_percent: settings::DEFAULT_WARN_PERCENT,
+                block_names: HashMap::default(),
+                mirrored: Vec::new(),
             }),
             reload: AsyncLock::default(),
             tenants: OnceLock::new(),
