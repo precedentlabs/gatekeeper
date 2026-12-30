@@ -177,7 +177,7 @@ pub mod private_file { pub fn create(..); pub fn replace(path: &Path, contents: 
 // gatekeeper: identity, connections
 #[derive(Clone)]
 pub struct Identity { pub user_id: i64, pub username: Arc<str>, pub key_id: i64,
-                      pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr }
+                      pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr, pub ip_str: Arc<str> }
 /// Extension on join-only connections; never an Identity.
 #[derive(Clone)]
 pub struct JoinPeer { pub key: Arc<PublicKey>, pub key_fingerprint: Arc<str>, pub ip: IpAddr }   // JoinPeer::new(key, ip)
@@ -272,9 +272,9 @@ impl Permit { pub fn qos(&self) -> Qos; }
 ```rust
 // gatekeeper: catalog, balance
 pub enum Api { Chat, Completions, Responses, Messages, Embeddings, Rerank }
-pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub base_url: Url,
+pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub urls: EndpointUrls,
     pub credential: Credential, pub apis: ApiSet,
-    pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug
+    pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug; base_url() & url(EndpointRoute)
 pub enum Credential { None, Shared(HeaderName, HeaderValue), PerUser(AuthStyle) }   // no Debug; section 8
 pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
 pub struct Model { pub id: i64, pub provider_id: i64, pub public_name: Box<str>, pub display_name: Box<str>,

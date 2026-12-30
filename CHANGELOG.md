@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Breaking:** The CLI and desktop tunnel client now open `gatekeeper-zstd:80` for forwarded connections, so upgrade the server before (or together with) clients: older servers reject `gatekeeper-zstd:80`, while newer servers still accept `gatekeeper:80` from older clients.
+- Faster request handling and lower server CPU under load: reduced endpoint-balancer lock contention (nearly halving context switches under queued load), eliminated redundant decompression zeroing and response-buffering copies, accelerated large-body JSON scanning and SSE stream framing with SIMD, skipped duplicate JSON parsing when estimating streaming text length, and pre-computed upstream route URLs (24% fewer CPU cycles/request on 256 KiB prompts, 17% fewer under balancer contention, 9% fewer on small JSON, and 4% fewer on SSE streams).
+- Batched usage-record database writes with a 5 ms coalescing window and WAL `synchronous = NORMAL` for usage batches (keeping `synchronous = FULL` for all admin, key, policy, and audit changes), cutting database-writer CPU by 40%–70%.
 
 ## [0.3.0] - 2026-12-30
 
