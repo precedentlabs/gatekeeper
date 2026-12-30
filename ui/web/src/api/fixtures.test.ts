@@ -1,4 +1,4 @@
-import type { Group, Me, Model, ProviderToken, User } from "@gatekeeper/shared/api";
+import type { Group, Me, Model, ProviderToken, SeatInvite, User } from "@gatekeeper/shared/api";
 import { expect, test, vi } from "vitest";
 
 import { respond } from "./fixtures";
@@ -58,6 +58,14 @@ test("the service's users are in no group", async () => {
   const users = await send<User[]>("GET", "service/users");
   expect(users).not.toEqual([]);
   expect(users.flatMap((user) => user.group_ids)).toEqual([]);
+});
+
+test("a closed seat code is closed in the list", async () => {
+  const codes = () => send<SeatInvite[]>("GET", "admin/seat-invites");
+  const open = (await codes()).find((code) => code.closed_at === null)!;
+
+  await send("POST", `admin/seat-invites/${open.id}/close`);
+  expect((await codes()).find((code) => code.id === open.id)?.closed_at).toEqual(expect.any(Number));
 });
 
 test.each([

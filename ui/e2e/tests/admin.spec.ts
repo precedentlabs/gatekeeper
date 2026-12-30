@@ -27,7 +27,8 @@ test("a new price counts for the next request", async ({ page, everyday }) => {
 
 test("a new user joins with the invite", async ({ page }, testInfo) => {
   await page.goto("/gatekeeper/admin/users");
-  await page.getByRole("button", { name: "New user" }).click();
+  await page.getByRole("button", { name: "Invite people" }).click();
+  await page.getByRole("button", { name: "One person" }).click();
   await page.getByRole("textbox", { name: "Username" }).fill("ida.berg");
   await page.getByRole("textbox", { name: "Display name" }).fill("Ida Berg");
   await page.getByRole("checkbox", { name: "Research" }).check();

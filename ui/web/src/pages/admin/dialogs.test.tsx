@@ -379,6 +379,7 @@ test("deleting a key from the open user sheet keeps the focus in the sheet", asy
       return new Response(null, { status: 204 });
     }
     if (url.endsWith("keys")) return Response.json(keys);
+    if (url.endsWith("seat-invites")) return Response.json([]);
     return Response.json(url.endsWith("groups") ? golden.groups : golden.users);
   });
   show(<Users />);
@@ -419,6 +420,7 @@ test("the user sheet sets and checks the tokens of that user", async () => {
       return Response.json([{ ...golden.provider_tokens[0], set_at }]);
     }
     if (path.endsWith("keys")) return Response.json([]);
+    if (path.endsWith("seat-invites")) return Response.json([]);
     return Response.json(path.endsWith("groups") ? golden.groups : golden.users);
   });
   show(<Users />);

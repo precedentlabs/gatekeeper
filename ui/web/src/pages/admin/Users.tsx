@@ -23,15 +23,18 @@ import { useUpdateUser, useUsers } from "../../api/users";
 import { useIsService } from "../../api/scope";
 import { isAccessOver } from "../../policy/catalog";
 import { InviteDialog } from "./users/InviteDialog";
+import { InvitePeople, type SeatCode, SeatCodeDialog } from "./users/InvitePeople";
 import { NewUserDialog } from "./users/NewUserDialog";
+import { SeatInvites } from "./users/SeatInvites";
 import { UserSheet } from "./users/UserSheet";
 
-/** The users of a realm; the service has no groups. */
+/** The users of a realm; the service has no groups and no seat codes. */
 export function UserTable({ users, groups }: { users: User[]; groups: Group[] }) {
   const isOfService = useIsService();
-  const newUser = isOfService ? "New service admin" : "New user";
   const update = useUpdateUser();
-  const [creating, setCreating] = useState(false);
+  /** `ask`: one person or several. The service's admins are always made one by one. */
+  const [creating, setCreating] = useState<"ask" | "one">();
+  const [seatCode, setSeatCode] = useState<SeatCode>();
   const [openId, setOpenId] = useState<number>();
   const [invite, setInvite] = useState<{ id: number; username: string; isAdmin: boolean }>();
   const [disabling, setDisabling] = useState<User>();
@@ -50,8 +53,8 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
     <Page
       title={isOfService ? "Service admins" : "Users"}
       actions={
-        <Button variant="primary" onClick={() => setCreating(true)}>
-          {newUser}
+        <Button variant="primary" onClick={() => setCreating(isOfService ? "one" : "ask")}>
+          {isOfService ? "New service admin" : "Invite people"}
         </Button>
       }
     >
@@ -119,6 +122,7 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
           </TableBody>
         </Table>
       </Card>
+      {!isOfService && <SeatInvites groupName={groupName} />}
 
       {open && (
         <UserSheet
@@ -129,11 +133,20 @@ export function UserTable({ users, groups }: { users: User[]; groups: Group[] })
           onClose={() => setOpenId(undefined)}
         />
       )}
-      {creating && (
+      {creating === "ask" && (
+        <InvitePeople
+          groups={groups}
+          onOnePerson={() => setCreating("one")}
+          onSeatCode={setSeatCode}
+          onClose={() => setCreating(undefined)}
+        />
+      )}
+      {seatCode && <SeatCodeDialog code={seatCode} onClose={() => setSeatCode(undefined)} />}
+      {creating === "one" && (
         <NewUserDialog
-          title={newUser}
+          title={isOfService ? "New service admin" : "New user"}
           groups={isOfService ? undefined : groups}
-          onClose={() => setCreating(false)}
+          onClose={() => setCreating(undefined)}
           onCreated={(user, isAdmin) =>
             setInvite({ id: user.id, username: user.username, isAdmin })
           }

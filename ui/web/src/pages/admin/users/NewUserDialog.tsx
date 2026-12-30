@@ -44,7 +44,6 @@ export function NewUserDialog({ title, groups, onCreated, onClose }: NewUserDial
           <Input
             {...control}
             required
-            autoFocus
             value={username}
             onChange={(event) => setUsername(event.target.value)}
           />

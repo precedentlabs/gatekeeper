@@ -330,8 +330,11 @@ test.each<TenantOnly>([
   {
     where: "the user table",
     page: "users",
-    reach: () => screen.findByRole("table"),
-    controls: () => [screen.queryByRole("columnheader", { name: "Groups" })],
+    reach: () => screen.findByRole("switch", { name: "bob enabled" }),
+    controls: () => {
+      const table = screen.getByRole("switch", { name: "bob enabled" }).closest("table")!;
+      return [within(table).queryByRole("columnheader", { name: "Groups" })];
+    },
   },
   {
     where: "the user sheet",
@@ -348,7 +351,12 @@ test.each<TenantOnly>([
   {
     where: "the new user form",
     page: "users",
-    reach: (user) => click(user, /^New (user|service admin)$/),
+    reach: async (user) => {
+      await click(user, /^(Invite people|New service admin)$/);
+      // An organization asks first whether it is one person or several.
+      const one = screen.queryByRole("button", { name: "One person" });
+      if (one) await user.click(one);
+    },
     controls: () => [
       screen.queryByRole("group", { name: "Groups" }),
       screen.queryByRole("checkbox", { name: "Make it an admin invite" }),
@@ -415,7 +423,7 @@ test("an opened tenant shows its name, and its pages and links stay in it", asyn
   const { router, user } = openApp(`${base}users`);
   const bar = "You are in Globex as service admin. Changes are in its audit log.";
   await screen.findByText(bar);
-  await screen.findByRole("table");
+  await screen.findByRole("switch", { name: "bob enabled" });
   await settled();
 
   const pages = screen.getByRole("navigation", { name: "Pages" });

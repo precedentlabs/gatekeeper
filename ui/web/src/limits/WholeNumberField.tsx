@@ -16,17 +16,15 @@ type WholeNumberFieldProps = {
   onChange: (value: string) => void;
 };
 
-/** A field for a whole number in a range; it says so while what is typed is none. */
+/** A field for a whole number in a range; while what is typed is none, it says so and its form is not sent. */
 export function WholeNumberField({ label, help, min, max, value, readOnly, onChange }: WholeNumberFieldProps) {
+  const error = isWholeNumber(value, min, max) ? undefined : `A whole number from ${min} to ${max}`;
   return (
-    <Field
-      label={label}
-      help={help}
-      error={isWholeNumber(value, min, max) ? undefined : `A whole number from ${min} to ${max}`}
-    >
+    <Field label={label} help={help} error={error}>
       {(control) => (
         <Input
           {...control}
+          ref={(input) => input?.setCustomValidity(error ?? "")}
           type="number"
           inputMode="numeric"
           min={min}

@@ -64,6 +64,7 @@ beforeEach(() => {
       }
       if (path.endsWith("/admin/users")) return Response.json(users);
       if (path.endsWith("/admin/groups")) return Response.json(golden.groups);
+      if (path.endsWith("/admin/seat-invites")) return Response.json([]);
       return Response.json(path === "service/providers" ? golden.providers : models);
     }
     const body = init.body ? (JSON.parse(init.body as string) as object) : undefined;

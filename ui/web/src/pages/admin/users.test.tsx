@@ -31,6 +31,7 @@ beforeEach(() => {
       return Response.json(users[0]);
     }
     if (url.endsWith("keys") || url.endsWith("tokens")) return Response.json([]);
+    if (url.endsWith("seat-invites")) return Response.json([]);
     return Response.json(url.endsWith("groups") ? golden.groups : users);
   });
   render(

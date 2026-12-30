@@ -83,6 +83,12 @@ test("a small laptop shows the last column of the widest tables", async ({ page,
     username: "maximiliane.von.hohenstein-berg1",
     display_name: "Maximiliane Friederike von Hohenstein-Bergmann",
     group_ids: [id],
+    ends_at: null,
+  });
+  const tomorrow = Date.now() + 86_400_000;
+  await api(request, "POST", "seat-invites", {
+    ...{ seats: 1000, group_ids: [id] },
+    ...{ expires_at: tomorrow, access_ends_at: tomorrow + 86_400_000 },
   });
   // 1024 px without the scroll bar, which this browser hides.
   await page.setViewportSize({ width: 1009, height: 900 });
@@ -91,9 +97,11 @@ test("a small laptop shows the last column of the widest tables", async ({ page,
     ["policies", "Delete Night shift"],
     ["providers", "Delete endpoint anthropic"],
     ["users", "Keys and invites of maximiliane.von.hohenstein-berg1"],
+    // The table of the seat codes is on the same page and drawn once its own answer is there.
+    ["users", /^Close the seat code of /],
     ["groups", `Delete ${group}`],
     ["access-review", "Keys and models of maximiliane.von.hohenstein-berg1"],
-  ]) {
+  ] as [string, string | RegExp][]) {
     await page.goto(`/gatekeeper/admin/${path}`);
     await expect(page.getByRole("button", { name: button, exact: true })).toBeVisible();
     const tooWide = await page
@@ -152,8 +160,11 @@ test.describe("when the code of a page is gone", () => {
   });
 });
 
-for (const [path, opener, title] of [
-  ["users", "New user", "New user"],
+// `through`: a button of the first dialog that hands over to the one under test.
+for (const [path, opener, title, through] of [
+  ["users", "Invite people", "Invite people"],
+  ["users", "Invite people", "New user", "One person"],
+  ["users", "Invite people", "Several people (seats)", "Several people (seats)"],
   ["users", "Keys and invites of lars.jensen", "Lars Jensen"],
   ["groups", "Edit Research", "Edit group"],
   ["groups", "Delete Marketing", "Delete group"],
@@ -162,10 +173,11 @@ for (const [path, opener, title] of [
   ["providers", "Publish gpt-5-nano", "Publish model"],
   ["policies", "New policy", "New policy"],
 ] as const) {
-  test(`the dialog of "${opener}" takes the focus and gives it back`, async ({ page }) => {
+  test(`the dialog "${title}" of "${opener}" takes the focus and gives it back`, async ({ page }) => {
     await page.goto(`/gatekeeper/admin/${path}`);
     const button = page.getByRole("button", { name: opener, exact: true });
     await button.press("Enter");
+    if (through) await page.getByRole("button", { name: through, exact: true }).press("Enter");
     const dialog = page.getByRole(/^Delete/.test(opener) ? "alertdialog" : "dialog", { name: title });
     await expect(dialog.locator(":focus")).toHaveCount(1);
     await expectNames(dialog);

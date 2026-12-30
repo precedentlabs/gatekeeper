@@ -9,6 +9,8 @@ import type {
   User,
 } from "@gatekeeper/shared/api";
 
+import { isOver } from "../end-date/EndDateField";
+
 const NOT_PUBLISHED = "The model is not published.";
 const NOT_ASSIGNED = "No longer assigned to your organization.";
 const HIDDEN = "Hidden by your own model of the same name.";
@@ -72,7 +74,7 @@ export const grantableModels = (catalog: Catalog, providerId: number): CatalogMo
   [...catalog.models.values()].filter((m) => m.provider_id === providerId && !m.withheld);
 
 /** Whether the user's end date has come. */
-export const isAccessOver = ({ ends_at }: User) => ends_at !== null && ends_at <= Date.now();
+export const isAccessOver = ({ ends_at }: User) => isOver(ends_at);
 
 const counted = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 

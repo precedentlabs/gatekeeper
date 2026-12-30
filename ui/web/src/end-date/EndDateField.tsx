@@ -6,6 +6,9 @@ import { dateInput, midnightOf } from "../api/usage";
 
 const dayOf = (at: number | null) => (at === null ? "" : dateInput.format(at));
 
+/** Whether an end date has come; `null` is no end. */
+export const isOver = (at: number | null) => at !== null && at <= Date.now();
+
 /**
  * When access ends with `day` picked in [`EndDateField`]: the last millisecond of that day in the
  * browser's time zone, `null` without one. Without a pick, or with the stored day, the stored time
