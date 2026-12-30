@@ -350,10 +350,10 @@ and who changed the rules.
   organization's own audit log, under `service/` and their name.
 - **Audit log**, one for each organization and one for the service: accepted and refused logins,
   refused model requests, monthly limits reached, blocked web requests and every change to tenants,
-  users, keys, invites, user tokens, groups, providers, models, prices and policies, with old and new
-  values; of a provider API key or user token only that it changed. A change and its entry are written
-  in one transaction. Every admitted request is recorded too, with its connection, address, client
-  program, sizes, tokens and cost.
+  assignments, users, keys, invites, user tokens, groups, providers, models, prices, policies and
+  settings, with old and new values; of a provider API key or user token only that it changed. A
+  change and its entry are written in one transaction. Every admitted request is recorded too, with
+  its connection, address, client program, sizes, tokens and cost.
 - **Metadata only:** prompt and response text is never stored or logged. API keys, user tokens,
   invite codes and passphrases never appear in the audit log, the export or the server's log.
   Provider API keys and user tokens are stored encrypted (AES-256-GCM) and never shown again; of an
@@ -408,7 +408,7 @@ really offers. `http://` is allowed, for model servers on your own network.
 | `audit_file_max_mib` | `100` | size at which the export file is rotated |
 | `audit_file_keep` | `10` | rotated files kept beside the current one |
 
-The retention periods are set in the web UI.
+The retention periods and each organization's monthly-limit warning level are set in the web UI.
 
 ### Commands
 
