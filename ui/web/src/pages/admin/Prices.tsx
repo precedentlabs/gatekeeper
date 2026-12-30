@@ -45,12 +45,22 @@ function PriceTable({ models, providers }: { models: Model[]; providers: Provide
         model.public_name.toLowerCase().includes(needle)),
   );
   const { updates, invalid } = priceChanges(published, edits);
-  const refused = save.error?.detail.model_id;
   const touched = Object.keys(edits).length > 0;
+
+  /**
+   * Whether the refusal is about the row: the model it names or, when prices are missing, a sent
+   * one that lacks some.
+   */
+  const isRefused = (id: number) =>
+    save.error?.detail.code === "prices_missing"
+      ? save.variables!.some(
+          (row) => row.model_id === id && PRICE_FIELDS.some(([field]) => row[field] === null),
+        )
+      : save.error?.detail.model_id === id;
 
   /** A refusal is about what was sent, so it goes when that row changes. */
   function change(next: Edits) {
-    if (refused !== undefined && next[refused] !== edits[refused]) save.reset();
+    if (published.some(({ id }) => next[id] !== edits[id] && isRefused(id))) save.reset();
     setEdits(next);
   }
 
@@ -131,7 +141,7 @@ function PriceTable({ models, providers }: { models: Model[]; providers: Provide
           <TableBody>
             {shown.map((model) => {
               const draft = edits[model.id] ?? draftOf(model);
-              const wrong = model.id === refused;
+              const wrong = isRefused(model.id);
               return (
                 <TableRow key={model.id} className={wrong ? "bg-danger/8" : undefined}>
                   <TableCell className="min-w-36 wrap-anywhere whitespace-normal">

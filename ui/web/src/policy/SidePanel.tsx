@@ -19,25 +19,26 @@ import { Plus, Trash2, TriangleAlert, X } from "lucide-react";
 import type { RefObject } from "react";
 
 import { LimitField } from "../limits/LimitField";
-import { BlockIcon } from "./blocks/BlockIcon";
+import { BlockIcon, SERVICE_MARK, ServiceMark } from "./blocks/BlockIcon";
 import { type Catalog, describeTarget } from "./catalog";
 import { QOS_NAMES } from "./describe";
 import { type Graph, linkError } from "./graph";
 import { WeekGrid } from "./WeekGrid";
 
-/** The name, and for one of several blocks of a provider also who uses it. */
-function nameIn(graph: Graph, block: Block, catalog: Catalog): string {
-  const { name } = describeTarget(block, catalog);
-  if (block.kind !== "provider") return name;
+/** The name, and for one of several blocks of a provider also who uses it; `global` of the catalog. */
+function nameIn(graph: Graph, block: Block, catalog: Catalog) {
+  const { name, global } = describeTarget(block, catalog);
+  if (block.kind !== "provider") return { name, global };
   const twins = graph.blocks.filter(
     (b) => b.kind === "provider" && b.provider_id === block.provider_id,
   );
-  if (twins.length === 1) return name;
+  if (twins.length === 1) return { name, global };
   const users = graph.edges
     .filter((edge) => edge.to === block.id)
     .flatMap((edge) => graph.blocks.filter((b) => b.id === edge.from))
     .map((subject) => describeTarget(subject, catalog).name);
-  return `${name} (${users.length > 0 ? `used by ${users.join(", ")}` : "not used"})`;
+  const usedBy = users.length > 0 ? `used by ${users.join(", ")}` : "not used";
+  return { name: `${name} (${usedBy})`, global };
 }
 
 type SidePanelProps = {
@@ -71,7 +72,7 @@ export function SidePanel({
   onClose,
 }: SidePanelProps) {
   const { id, settings } = block;
-  const { name, detail } = describeTarget(block, catalog);
+  const { name, detail, global } = describeTarget(block, catalog);
 
   const links = graph.edges.flatMap((link) => {
     const other = link.from === id ? link.to : link.to === id ? link.from : null;
@@ -96,6 +97,7 @@ export function SidePanel({
         <div className="min-w-0 flex-1">
           <h2 className="text-title font-semibold break-words">{name}</h2>
           <p className="text-label text-muted">{detail}</p>
+          {global && <ServiceMark className="block" />}
         </div>
         <Button variant="ghost" size="icon" aria-label="Close settings" onClick={onClose}>
           <X />
@@ -260,12 +262,16 @@ export function SidePanel({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent className="max-h-72 max-w-80">
-                {possible.map(({ link, other }) => (
-                  <DropdownMenuItem key={other.id} onSelect={() => onLink(link)}>
-                    <BlockIcon kind={other.kind} />
-                    <span className="truncate">{nameIn(graph, other, catalog)}</span>
-                  </DropdownMenuItem>
-                ))}
+                {possible.map(({ link, other }) => {
+                  const { name, global } = nameIn(graph, other, catalog);
+                  return (
+                    <DropdownMenuItem key={other.id} onSelect={() => onLink(link)}>
+                      <BlockIcon kind={other.kind} />
+                      <span className="truncate">{name}</span>
+                      {global && <ServiceMark className="ml-auto shrink-0" />}
+                    </DropdownMenuItem>
+                  );
+                })}
               </DropdownMenuContent>
             </DropdownMenu>
           )}
@@ -273,16 +279,17 @@ export function SidePanel({
         {links.length === 0 && <p className="text-muted">Not linked.</p>}
         <ul>
           {links.map(({ link, other }) => {
-            const label = nameIn(graph, other, catalog);
+            const { name, global } = nameIn(graph, other, catalog);
             return (
               <li key={other.id} className="flex items-center gap-2 py-0.5">
                 <BlockIcon kind={other.kind} className="size-3.5 text-muted" />
-                <span className="min-w-0 truncate">{label}</span>
+                <span className="min-w-0 truncate">{name}</span>
+                {global && <ServiceMark className="shrink-0" />}
                 <Button
                   variant="ghost"
                   size="icon"
                   className="ml-auto"
-                  aria-label={`Remove link to ${label}`}
+                  aria-label={`Remove link to ${name}${global ? ` ${SERVICE_MARK}` : ""}`}
                   onClick={() => onUnlink(link)}
                 >
                   <X />

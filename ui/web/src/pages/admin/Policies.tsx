@@ -23,6 +23,7 @@ import { useContext, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Loaded } from "../../api/Loaded";
+import { useAssignedProviders } from "../../api/assigned";
 import type { ApiError } from "../../api/client";
 import { useGroups } from "../../api/groups";
 import { useModels } from "../../api/models";
@@ -49,14 +50,15 @@ function useCatalog() {
   const groups = useGroups();
   const providers = useProviders();
   const models = useModels();
+  const assigned = useAssignedProviders();
   const catalog = useMemo(
     () =>
-      users.data && groups.data && providers.data && models.data
-        ? toCatalog(users.data, groups.data, providers.data, models.data)
+      users.data && groups.data && providers.data && models.data && assigned.data
+        ? toCatalog(users.data, groups.data, providers.data, models.data, assigned.data)
         : undefined,
-    [users.data, groups.data, providers.data, models.data],
+    [users.data, groups.data, providers.data, models.data, assigned.data],
   );
-  const queries: UseQueryResult<unknown, ApiError>[] = [users, groups, providers, models];
+  const queries: UseQueryResult<unknown, ApiError>[] = [users, groups, providers, models, assigned];
   const query =
     queries.find(({ data }) => data === undefined) ??
     queries.find(({ isError }) => isError) ??

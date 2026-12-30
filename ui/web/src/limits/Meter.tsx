@@ -1,6 +1,7 @@
+import { Badge } from "@gatekeeper/shared/components/badge";
 import { cn } from "@gatekeeper/shared/cn";
 
-import type { LimitView } from "./view";
+import type { LimitView, MonthlyView } from "./view";
 
 const FILL = { neutral: "bg-accent", warning: "bg-warning", danger: "bg-danger" };
 
@@ -12,5 +13,21 @@ export function Meter({ filled, tone, className }: MeterProps) {
     <span aria-hidden className={cn("h-1.5 overflow-hidden rounded-bar bg-hairline", className)}>
       <span className={cn("block h-full", FILL[tone])} style={{ width: `${filled * 100}%` }} />
     </span>
+  );
+}
+
+type AlertTagProps = {
+  alert: NonNullable<MonthlyView["alert"]>;
+  tone: LimitView["tone"];
+  className?: string;
+};
+
+/** Says that a limit has reached its warning level or is used up. */
+export function AlertTag({ alert, tone, className }: AlertTagProps) {
+  return (
+    <Badge look="tag" tone={tone} className={className}>
+      <alert.Icon className="size-3" />
+      {alert.label}
+    </Badge>
   );
 }

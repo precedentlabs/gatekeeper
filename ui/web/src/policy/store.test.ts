@@ -23,7 +23,7 @@ import {
 } from "./store";
 import { tidy } from "./tidy";
 
-const catalog = toCatalog(golden.users, golden.groups, golden.providers, golden.models);
+const catalog = toCatalog(golden.users, golden.groups, golden.providers, golden.models, []);
 const [engineering, night] = golden.policies as [Policy, Policy];
 const [GROUP, ANTHROPIC, CLAUDE, LOCAL, CAROL] = engineering.blocks.map(({ id }) => id) as [
   string,

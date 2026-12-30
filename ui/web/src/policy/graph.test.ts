@@ -30,6 +30,7 @@ const catalog = toCatalog(
   golden.groups,
   [provider(10), provider(20)],
   [model(100, 10), model(101, 10, false), model(200, 20)],
+  [],
 );
 
 const ALICE: BlockTarget = { kind: "user", user_id: 1 };
@@ -168,6 +169,51 @@ test.each<[string, Graph, string[]]>([
   expect([...grantsNothing(policy, catalog).keys()]).toEqual(inert);
 });
 
+/** Provider 30 is assigned, with a model of every state; provider 40 was withdrawn. */
+const offered = (id: number, assigned = true, hidden_by_own = false) => ({
+  ...golden.assigned_providers[0]!.models[0]!,
+  id,
+  assigned,
+  hidden_by_own,
+});
+const global = toCatalog(golden.users, golden.groups, [], [], [
+  {
+    ...golden.assigned_providers[0]!,
+    id: 30,
+    models: [offered(300), offered(301, false), offered(302, true, true)],
+  },
+  { ...golden.assigned_providers[0]!, id: 40, assigned: false, models: [offered(400, false)] },
+]);
+const KEPT: BlockTarget = { kind: "provider", provider_id: 30 };
+const WITHDRAWN: BlockTarget = { kind: "provider", provider_id: 40 };
+const NOT_ASSIGNED = "No longer assigned to your organization.";
+const HIDDEN = "Hidden by your own model of the same name.";
+const NO_MODEL = "No model is linked to its providers.";
+const LINK_A_MODEL = "Link a published model to it or turn on “All models”.";
+
+test.each<[string, BlockTarget, number, boolean, (string | null)[]]>([
+  ["an assigned model", KEPT, 300, false, [null, null, null]],
+  ["a withdrawn model", KEPT, 301, false, [NO_MODEL, LINK_A_MODEL, NOT_ASSIGNED]],
+  ["a hidden model", KEPT, 302, false, [NO_MODEL, LINK_A_MODEL, HIDDEN]],
+  ["a withdrawn model below all models", KEPT, 301, true, [null, null, NOT_ASSIGNED]],
+  ["a hidden model below all models", KEPT, 302, true, [null, null, HIDDEN]],
+  [
+    "a withdrawn provider with all models",
+    WITHDRAWN,
+    400,
+    true,
+    [NO_MODEL, NOT_ASSIGNED, NOT_ASSIGNED],
+  ],
+])("grants nothing of the service: %s", (_, provider, model, all_models, reasons) => {
+  const target: BlockTarget = { kind: "model", model_id: model };
+  const policy = {
+    blocks: [block(ALICE, 0), block(provider, 1, all_models), block(target, 2)],
+    edges: [edge([0, 1]), edge([1, 2])],
+  };
+  const found = grantsNothing(policy, global);
+  expect(["0", "1", "2"].map((id) => found.get(id) ?? null)).toEqual(reasons);
+});
+
 const NO_PRICES = {
   price_in: null,
   price_cache_read: null,
@@ -192,6 +238,7 @@ const priced = toCatalog(
     { ...model(105, 10, false), ...NO_PRICES, unpriced: true },
     { ...model(200, 20), ...NO_PRICES, unpriced: true },
   ],
+  [],
 );
 const gpt = (id: number): BlockTarget => ({ kind: "model", model_id: id });
 

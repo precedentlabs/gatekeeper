@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import type { ApiErrorBody, Block, Policy, PolicyCreate } from "@gatekeeper/shared/api";
+import type {
+  ApiErrorBody,
+  AssignedProvider,
+  Block,
+  Policy,
+  PolicyCreate,
+} from "@gatekeeper/shared/api";
 import { golden } from "@gatekeeper/shared/fixtures";
 import "@gatekeeper/shared/jsdom-stubs";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -27,6 +33,7 @@ let refuse: (() => ApiErrorBody["error"]) | undefined;
 let hold: Promise<void> | undefined;
 /** The list that cannot be read. */
 let failing: string | undefined;
+let assigned: AssignedProvider[];
 
 const invalid = (message: string, block_id: string): ApiErrorBody["error"] => ({
   message,
@@ -44,6 +51,7 @@ beforeEach(() => {
   refuse = undefined;
   hold = undefined;
   failing = undefined;
+  assigned = [];
   // As on plain HTTP under a name that is not a loopback one: without `randomUUID`.
   const { crypto } = globalThis;
   vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
@@ -81,7 +89,11 @@ beforeEach(() => {
       return Response.json(answer);
     }
     if (path === failing) return new Response("down", { status: 503 });
-    const lists: Record<string, unknown> = { ...golden, policies: stored };
+    const lists: Record<string, unknown> = {
+      ...golden,
+      policies: stored,
+      "assigned-providers": assigned,
+    };
     return Response.json(lists[path]);
   });
 });
@@ -495,4 +507,72 @@ test("moving a policy numbers all of them, enabling changes one", async () => {
   await user.click(screen.getByRole("switch", { name: "Night batch enabled" }));
   await waitFor(() => expect(puts).toHaveLength(2));
   expect(puts[1]).toMatchObject({ id: night.id, enabled: false, sort: 2, edges: night.edges });
+});
+
+test("what the service assigns is offered and marked; only the withdrawn grants nothing", async () => {
+  assigned = golden.assigned_providers;
+  const [group, provider, claude] = engineering.blocks as [Block, Block, Block];
+  const global = (name: string) => assigned.find((p) => p.name === name)!.id;
+  const offer = (id: string, provider_id: number, all_models = true): Block => ({
+    ...provider,
+    id,
+    kind: "provider",
+    provider_id,
+    settings: { ...provider.settings, all_models },
+  });
+  const local = golden.providers.find(({ name }) => name === "local")!.id;
+  const opus: Block = { ...claude, id: "opus", kind: "model", model_id: 8 };
+  const blocks = [
+    group,
+    offer("kept", global("anthropic")),
+    opus,
+    offer("gone", global("mistral")),
+    offer("own", local),
+    offer("free", global("openai")),
+  ];
+  const edges = [
+    { from: group.id, to: "kept" },
+    { from: "kept", to: "opus" },
+    { from: group.id, to: "gone" },
+  ];
+  stored = [{ ...engineering, blocks, edges }];
+  const { user } = open();
+
+  await openBlock(user, "gone");
+  const warning = panel("mistral").getByText("Grants nothing.").parentElement!;
+  expect(warning.textContent).toBe("Grants nothing. No longer assigned to your organization.");
+  expect(block("kept").textContent).not.toContain("grants nothing");
+
+  const offered = screen.getAllByRole("option").map((option) => option.textContent!);
+  expect(offered).toEqual(
+    expect.arrayContaining([
+      "openaifrom your service",
+      "gpt-5-minifrom your service",
+      "claude-opus-4-5from your service",
+      "local",
+    ]),
+  );
+  // The global one of this name is hidden by the organization's own.
+  expect(offered.filter((name) => name.startsWith("qwen3-coder"))).toEqual(["qwen3-coder"]);
+  expect(offered.filter((name) => name.startsWith("mistral"))).toEqual([]);
+
+  for (const [id, marked] of [["kept", true], ["opus", true], ["own", false]] as const) {
+    expect(block(id).textContent!.includes("from your service"), id).toBe(marked);
+  }
+
+  await openBlock(user, group.id);
+  const settings = panel("engineering");
+  expect(settings.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    "anthropicfrom your service",
+    "mistralfrom your service",
+  ]);
+  const removers = settings.getAllByRole("button", { name: /^Remove link to/ });
+  expect(removers.map((button) => button.getAttribute("aria-label"))).toEqual([
+    "Remove link to anthropic from your service",
+    "Remove link to mistral from your service",
+  ]);
+  settings.getByRole("button", { name: "Add link" }).focus();
+  await user.keyboard("{Enter}");
+  const items = await screen.findAllByRole("menuitem");
+  expect(items.map((item) => item.textContent)).toEqual(["local", "openaifrom your service"]);
 });

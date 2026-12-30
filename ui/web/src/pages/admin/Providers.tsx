@@ -1,4 +1,10 @@
-import type { Endpoint, Model, OnNewHost, Provider } from "@gatekeeper/shared/api";
+import type {
+  AssignedProvider,
+  Endpoint,
+  Model,
+  OnNewHost,
+  Provider,
+} from "@gatekeeper/shared/api";
 import { Button } from "@gatekeeper/shared/components/button";
 import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
@@ -11,12 +17,16 @@ import {
   SelectValue,
 } from "@gatekeeper/shared/components/select";
 import { Switch } from "@gatekeeper/shared/components/switch";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Loaded } from "../../api/Loaded";
+import { useAssignedProviders } from "../../api/assigned";
+import type { ApiError } from "../../api/client";
 import { useModels } from "../../api/models";
 import { useCreateProvider, useProviders, useUpdateProvider } from "../../api/providers";
 import { useIsService } from "../../api/scope";
+import { AssignedCard } from "./providers/AssignedCard";
 import { EndpointDialog } from "./providers/EndpointDialog";
 import { ModelDialog, type ModelTarget } from "./providers/ModelDialog";
 import { ProviderCard, useDiscovery } from "./providers/ProviderCard";
@@ -101,10 +111,12 @@ function ProviderDialog({
 type ProviderListProps = {
   providers: Provider[];
   models: Model[];
+  /** The global ones, shown below the organization's own. */
+  assigned: UseQueryResult<AssignedProvider[], ApiError>;
   onRefresh: () => void;
 };
 
-function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
+function ProviderList({ providers, models, assigned, onRefresh }: ProviderListProps) {
   const discovery = useDiscovery();
   /** `null` creates. */
   const [editing, setEditing] = useState<Provider | null>();
@@ -128,7 +140,7 @@ function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
         </>
       }
     >
-      {providers.length === 0 && (
+      {providers.length === 0 && assigned.data?.length === 0 && (
         <p className="text-muted">
           No providers yet. Add one, give it an endpoint and publish its models.
         </p>
@@ -143,6 +155,12 @@ function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
           onModel={(target) => setModelOf({ providerId: provider.id, target })}
         />
       ))}
+      {/* A failure of this list leaves the organization's own providers in place. */}
+      <Loaded query={assigned}>
+        {(global) =>
+          global.map((provider) => <AssignedCard key={provider.id} provider={provider} />)
+        }
+      </Loaded>
       {editing !== undefined && (
         <ProviderDialog
           provider={editing}
@@ -162,7 +180,10 @@ function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
         <ModelDialog
           provider={modelProvider}
           target={modelOf!.target}
-          models={models}
+          models={[
+            ...models,
+            ...(assigned.data ?? []).flatMap((p) => p.models.filter((model) => model.assigned)),
+          ]}
           onClose={() => setModelOf(undefined)}
         />
       )}
@@ -173,6 +194,7 @@ function ProviderList({ providers, models, onRefresh }: ProviderListProps) {
 export function Providers() {
   const providers = useProviders();
   const models = useModels();
+  const assigned = useAssignedProviders();
   return (
     <Loaded query={providers}>
       {(list) => (
@@ -181,7 +203,11 @@ export function Providers() {
             <ProviderList
               providers={list}
               models={known}
-              onRefresh={() => void providers.refetch()}
+              assigned={assigned}
+              onRefresh={() => {
+                void providers.refetch();
+                void assigned.refetch();
+              }}
             />
           )}
         </Loaded>

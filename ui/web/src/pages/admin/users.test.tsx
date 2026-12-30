@@ -147,7 +147,7 @@ test("the users table and the policy editor say when access ends or has ended", 
     const enabled = screen.getByRole("switch", { name: "bob enabled" });
     expect(enabled.getAttribute("aria-checked"), row).toBe("true");
     expect(enabled.closest("td")!.textContent).toBe(row);
-    const catalog = toCatalog(users, [], [], []);
+    const catalog = toCatalog(users, [], [], [], []);
     expect(describeTarget({ kind: "user", user_id: 2 }, catalog).detail, row).toBe(detail);
   }
 });

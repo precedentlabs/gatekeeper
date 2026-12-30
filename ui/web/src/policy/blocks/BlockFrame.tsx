@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { describeTarget } from "../catalog";
 import { describeSettings } from "../describe";
 import { titleId } from "../store";
-import { BlockIcon } from "./BlockIcon";
+import { BlockIcon, ServiceMark } from "./BlockIcon";
 import { useCanvas } from "./context";
 
 type BlockFrameProps = {
@@ -24,7 +24,7 @@ const FOOTER = "flex items-center gap-1.5 px-3 py-1.5 text-micro font-medium las
 /** The look all blocks share; adapted from `base-node` and `node-status-indicator` of ui.reactflow.dev. */
 export function BlockFrame({ block, selected, tone, children }: BlockFrameProps) {
   const { catalog, inert, idle, onTokenLimits, linkable, refused } = useCanvas();
-  const { name, detail } = describeTarget(block, catalog);
+  const { name, detail, global } = describeTarget(block, catalog);
   const grantsNothing = inert.has(block.id);
   const isRefused = refused === block.id;
   const idleModels = idle.get(block.id);
@@ -47,6 +47,7 @@ export function BlockFrame({ block, selected, tone, children }: BlockFrameProps)
             {name}
           </p>
           <p className="truncate text-micro text-text/75">{detail}</p>
+          {global && <ServiceMark className="block text-text/75" />}
         </div>
       </header>
       <div className="flex border-t border-hairline-faint py-1.5">{children}</div>

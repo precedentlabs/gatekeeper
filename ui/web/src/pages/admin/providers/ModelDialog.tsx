@@ -4,6 +4,7 @@ import { Field } from "@gatekeeper/shared/components/field";
 import { Input } from "@gatekeeper/shared/components/input";
 import { useState } from "react";
 
+import type { ApiError } from "../../../api/client";
 import { useCreateModel, useUpdateModel } from "../../../api/models";
 import { useSavePrices } from "../../../api/prices";
 import { FormDialog } from "@gatekeeper/shared/components/form-dialog";
@@ -17,14 +18,17 @@ export type ModelTarget = { upstream: string } | { model: Model };
 type ModelDialogProps = {
   provider: Provider;
   target: ModelTarget;
-  /** For the default name. */
-  models: Model[];
+  /** Every model the organization has, own and assigned: the default name avoids theirs. */
+  models: Pick<Model, "public_name">[];
   onClose: () => void;
 };
 
 /** The upstream name, or `<provider>/<name>` when another model has it. */
-const defaultPublicName = (upstream: string, provider: string, models: Model[]) =>
-  models.some((model) => model.public_name === upstream) ? `${provider}/${upstream}` : upstream;
+const defaultPublicName = (
+  upstream: string,
+  provider: string,
+  models: ModelDialogProps["models"],
+) => (models.some((model) => model.public_name === upstream) ? `${provider}/${upstream}` : upstream);
 
 function initialDraft({ provider, target, models }: Omit<ModelDialogProps, "onClose">) {
   const model = "model" in target ? target.model : null;
@@ -67,6 +71,8 @@ export function ModelDialog({ onClose, ...props }: ModelDialogProps) {
   // `null` until a price is typed: untouched prices are not written back.
   const [prices, setPrices] = useState<PriceDraft | null>(null);
   const shownPrices = prices ?? initial.prices;
+  // A global model without all four prices is refused; the server's words show at the prices.
+  const [pricesMissing, setPricesMissing] = useState<string>();
 
   const change = (endpoint: number, patch: Partial<(typeof rows)[number]>) =>
     setRows((all) =>
@@ -80,6 +86,7 @@ export function ModelDialog({ onClose, ...props }: ModelDialogProps) {
     if (endpoints.length === 0) throw new Error("Choose at least one endpoint.");
     const parsed = parsePrices(shownPrices);
     if (!parsed) throw new Error("Correct the marked prices.");
+    setPricesMissing(undefined);
     await publishModel(
       { create: create.mutateAsync, update: update.mutateAsync, prices: savePrices.mutateAsync },
       {
@@ -93,7 +100,11 @@ export function ModelDialog({ onClose, ...props }: ModelDialogProps) {
         prices: prices && parsed,
       },
       setId,
-    );
+    ).catch((error: ApiError) => {
+      if (error.detail.code !== "prices_missing") throw error;
+      setPricesMissing(error.message);
+      throw new Error("Add the missing prices.");
+    });
   }
 
   return (
@@ -182,6 +193,11 @@ export function ModelDialog({ onClose, ...props }: ModelDialogProps) {
             </div>
           ))}
         </div>
+        {pricesMissing && (
+          <p role="alert" className="text-label text-danger">
+            {pricesMissing}
+          </p>
+        )}
         <p className="text-label text-muted">
           An empty field is not priced, 0 is free. {EMBEDDINGS_HINT}
         </p>

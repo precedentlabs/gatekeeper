@@ -5,7 +5,7 @@ import { formatDateTime } from "@gatekeeper/shared/format";
 
 import { Loaded } from "../api/Loaded";
 import { useMyBudgets } from "../api/me";
-import { Meter } from "./Meter";
+import { AlertTag, Meter } from "./Meter";
 import { INK, monthlyView } from "./view";
 
 /** The caller's monthly limits and, on an admin key, the organization's. Nothing without any. */
@@ -27,12 +27,7 @@ export function MonthlyLimits() {
                     <span className="min-w-0 font-medium wrap-anywhere">{limit.name}</span>
                     <span className="text-muted">{what}</span>
                     {holder && <Badge>{holder}</Badge>}
-                    {alert && (
-                      <Badge look="tag" tone={tone}>
-                        <alert.Icon className="size-3" />
-                        {alert.label}
-                      </Badge>
-                    )}
+                    {alert && <AlertTag alert={alert} tone={tone} />}
                     <span className={cn("ml-auto", INK[tone])}>{text}</span>
                   </div>
                   <Meter filled={filled} tone={tone} />

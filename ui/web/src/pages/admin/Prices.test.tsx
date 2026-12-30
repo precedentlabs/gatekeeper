@@ -88,3 +88,41 @@ test("saves the edited rows together, marks the refused one and keeps what was t
   await screen.findByRole("alert");
   expect(alert()).toBe("GateKeeper cannot be reached. Is the tunnel connected?");
 });
+
+test("a refusal for missing prices marks the sent rows that lack one", async () => {
+  const message = "A global model can be published only with all four prices.";
+  const priced = golden.models.map((model) => ({
+    ...model,
+    price_in: 1_000_000,
+    price_cache_read: 1_000_000,
+    price_cache_write: 1_000_000,
+    price_out: 1_000_000,
+  }));
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (init.method !== "PUT") {
+      return Response.json(url.endsWith("providers") ? golden.providers : priced);
+    }
+    return Response.json({ error: { code: "prices_missing", message } }, { status: 409 });
+  });
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <Prices />
+    </QueryClientProvider>,
+  );
+
+  const input = (label: string) => screen.getByRole<HTMLInputElement>("textbox", { name: label });
+  await screen.findByRole("textbox", { name: "Input price of gpt-5" });
+  await user.clear(input("Output price of gpt-5"));
+  await user.type(input("Input price of qwen3-coder"), "5");
+  await user.click(screen.getByRole("button", { name: "Save 2 changed" }));
+  await screen.findByRole("alert");
+  const marked = screen.getAllByRole("row").filter((row) => within(row).queryByText(message));
+  expect(marked).toEqual([input("Output price of gpt-5").closest("tr")]);
+
+  // A row that lacks nothing changes: the refusal stands. The marked one changes: it goes.
+  await user.type(input("Output price of qwen3-coder"), "1");
+  expect(screen.getByRole("alert").textContent).toContain(message);
+  await user.type(input("Output price of gpt-5"), "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+});

@@ -60,6 +60,29 @@ test("publishing again after refused prices makes no second model", async () => 
   ]);
 });
 
+test("a global model without all four prices is refused at the prices", async () => {
+  const refusal = "A global model can be published only with all four prices.";
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const { published } = JSON.parse(init.body as string);
+    if (published !== true) return Response.json({ ...golden.models[0], id: 77 });
+    return Response.json({ error: { code: "prices_missing", message: refusal } }, { status: 409 });
+  });
+  const close = vi.fn();
+  show(
+    <ModelDialog
+      provider={golden.providers[0]!}
+      target={{ upstream: "gpt-5" }}
+      models={golden.models}
+      onClose={close}
+    />,
+  );
+  await userEvent.setup().click(screen.getByRole("button", { name: "Publish" }));
+  const prices = screen.getByRole("group", { name: "Prices in USD per 1M tokens" });
+  expect((await within(prices).findByRole("alert")).textContent).toBe(refusal);
+  await screen.findByText("Add the missing prices.");
+  expect(close).not.toHaveBeenCalled();
+});
+
 test.each<[string, string, string, object[]]>([
   // Another admin may have changed the price since the dialog opened.
   ["a description edit sends no price", "Description", "x", []],
@@ -158,8 +181,14 @@ test.each<[string, (user: UserEvent) => Promise<void>, string | null]>([
   expect(bodies.map((body) => body.api_key)).toEqual([sent]);
 });
 
-/** The providers page over `providers`; returns what it writes. A created provider joins the list. */
-function showProviders(providers: Provider[] = golden.providers) {
+/**
+ * The providers page over `providers` and what `assigned` answers for the global ones; returns
+ * what it writes. A created provider joins the list.
+ */
+function showProviders(
+  providers: Provider[] = golden.providers,
+  assigned = () => Response.json([]),
+) {
   const writes: unknown[] = [];
   let list = providers;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -171,12 +200,49 @@ function showProviders(providers: Provider[] = golden.providers) {
       list = [...list, created];
       return Response.json(created);
     }
+    if (url.endsWith("assigned-providers")) return assigned();
     if (url.endsWith("providers")) return Response.json(list);
     return Response.json(golden.models);
   });
   show(<Providers />);
   return writes;
 }
+
+test("global providers show below none of the own ones, and Refresh reloads them", async () => {
+  let global: object[] = [];
+  showProviders([], () => Response.json(global));
+  await screen.findByText(/No providers yet/);
+
+  const refresh = screen.getByRole("button", { name: "Refresh" });
+  const user = userEvent.setup();
+  global = [golden.assigned_providers[0]!];
+  await user.click(refresh);
+  const card = await screen.findByRole("region", { name: "openai, provided by your service" });
+  expect(screen.queryByText(/No providers yet/)).toBeNull();
+  within(card).getByText("healthy");
+
+  global = [{ ...golden.assigned_providers[0]!, health: "unhealthy" }];
+  await user.click(refresh);
+  await within(card).findByText("unhealthy");
+});
+
+test("the own providers stay usable when the global ones cannot be read", async () => {
+  showProviders(golden.providers, () => new Response("down", { status: 503 }));
+  await screen.findByRole("alert");
+  screen.getByRole("button", { name: `Edit provider ${golden.providers[0]!.name}` });
+});
+
+test.each<[string, boolean, string]>([
+  ["assigned", true, "anthropic/claude-haiku-4-5"],
+  ["withdrawn", false, "claude-haiku-4-5"],
+])("the default public name beside a global model that is %s", async (state, kept, expected) => {
+  const global = golden.assigned_providers[1]!;
+  const models = global.models.map((model) => ({ ...model, assigned: kept }));
+  showProviders(golden.providers, () => Response.json([{ ...global, models }]));
+  await screen.findByRole("region", { name: "anthropic, provided by your service" });
+  await userEvent.setup().click(screen.getByRole("button", { name: "Publish claude-haiku-4-5" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Public name").value, state).toBe(expected);
+});
 
 test("a new provider's endpoint dialog leaves the focus where the provider one was opened", async () => {
   showProviders();
