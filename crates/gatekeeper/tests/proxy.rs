@@ -1,9 +1,10 @@
 //! Requests to models: the real server, tunnels to it and scripted endpoints.
 
-use std::{net::Ipv4Addr, num::NonZeroU64, time::Duration};
+use std::{convert::Infallible, net::Ipv4Addr, num::NonZeroU64, time::Duration};
 
+use bytes::Bytes;
 use early::{EVENT, End, USAGE, ended};
-use futures_util::future::join_all;
+use futures_util::{future::join_all, stream};
 use gatekeeper::{
     audit::Kind,
     catalog::{Api, AuthStyle},
@@ -20,17 +21,22 @@ use harness::{
     },
     in_time, pass, refusal, until,
     upstream::{Reply, Seen, Upstream, gate},
+    within,
 };
 use http::{
-    Method,
+    Method, Request,
     header::{
-        AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, UPGRADE,
-        USER_AGENT,
+        AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+        UPGRADE, USER_AGENT,
     },
 };
+use http_body_util::{BodyExt as _, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
-use reqwest::RequestBuilder;
+use reqwest::{Body, RequestBuilder};
 use serde_json::{Value, json};
+use tokio::net::TcpStream;
 
 #[cfg(test)]
 pub mod harness;
@@ -1453,4 +1459,154 @@ async fn a_stopping_server_ends_requests_and_keeps_their_records() {
         conn.query_row(query, [], |row| row.get::<_, i64>(0))
     });
     assert_eq!(records, Ok(2));
+}
+
+#[tokio::test]
+async fn keep_alive_carries_json_and_incremental_sse_over_one_persistent_connection() {
+    let gateway = Gateway::start().await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+
+    let stream = TcpStream::connect(bob.tunnel.local_addr().expect("bound"))
+        .await
+        .expect("connects");
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    let conn = tokio::spawn(conn);
+
+    let post = |body: &'static str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(body.as_bytes())))
+            .expect("valid request")
+    };
+    let json_turn = async |sender: &mut http1::SendRequest<Full<Bytes>>, expected: &'static str| {
+        let len = expected.len().to_string();
+        upstream.script(
+            Reply::default()
+                .head(200, &[("content-length", &len)])
+                .send(expected),
+        );
+        sender.ready().await.expect("connection stays open");
+        let answer = sender
+            .send_request(post(r#"{"model":"m"}"#))
+            .await
+            .expect("json turn");
+        assert_eq!(answer.status(), 200);
+        let body = answer.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(body.as_ref(), expected.as_bytes());
+    };
+
+    json_turn(
+        &mut sender,
+        r#"{"id":"turn-1","usage":{"prompt_tokens":2,"completion_tokens":3}}"#,
+    )
+    .await;
+    json_turn(
+        &mut sender,
+        r#"{"id":"turn-2","usage":{"prompt_tokens":4,"completion_tokens":5}}"#,
+    )
+    .await;
+
+    let gate = gate();
+    let second = "data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n";
+    let done = "data: [DONE]\n\n";
+    upstream.script(
+        Reply::default()
+            .head(200, STREAM)
+            .send(EVENT)
+            .wait(&gate)
+            .send(second)
+            .send(USAGE)
+            .send(done),
+    );
+    sender.ready().await.expect("open before sse");
+    let sse = sender
+        .send_request(post(
+            r#"{"model":"m","stream":true,"stream_options":{"include_usage":true}}"#,
+        ))
+        .await
+        .expect("sse head");
+    assert_eq!(sse.status(), 200);
+    let mut sse_body = sse.into_body();
+    let first = in_time("first sse chunk", sse_body.frame())
+        .await
+        .expect("frame present")
+        .expect("valid frame")
+        .into_data()
+        .expect("data frame");
+    assert_eq!(first.as_ref(), EVENT.as_bytes());
+    assert_eq!(upstream.running(), 1, "chunk arrived before upstream ended");
+    gate.add_permits(1);
+    let mut rest = Vec::new();
+    while let Some(frame) = in_time("next sse chunk", sse_body.frame()).await {
+        if let Ok(data) = frame.expect("valid frame").into_data() {
+            rest.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(rest, [second, USAGE, done].concat().as_bytes());
+
+    json_turn(
+        &mut sender,
+        r#"{"id":"turn-4","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    )
+    .await;
+
+    drop(sender);
+    in_time("persistent connection closes", conn)
+        .await
+        .expect("task ends")
+        .expect("clean shutdown");
+    assert_eq!(gateway.usage(4).await.len(), 4);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn zstd_zip_bomb_is_rejected_promptly_and_recovers() {
+    let gateway = Gateway::start_with(|config| {
+        config.max_body_mib = 1.try_into().expect("above 0");
+    })
+    .await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+
+    let sized_bomb = format!(r#"{{"model":"m","input":"{}"}}"#, "a".repeat(4 << 20));
+    let chunk = Bytes::from(vec![b'a'; 64 << 10]);
+    let chunks = std::iter::once(Bytes::from_static(br#"{"model":"m","input":""#))
+        .chain(std::iter::repeat_n(chunk, 64))
+        .chain(std::iter::once(Bytes::from_static(br#""}"#)))
+        .map(Ok::<_, Infallible>);
+    for (case, body) in [
+        ("sized zip bomb", Body::from(sized_bomb)),
+        ("chunked zip bomb", Body::wrap_stream(stream::iter(chunks))),
+    ] {
+        let req = bob.request(Method::POST, "/v1/chat/completions").body(body);
+        assert_eq!(
+            within(Duration::from_secs(5), case, refusal(req)).await,
+            (413, "request_too_large".to_owned()),
+            "{case}"
+        );
+    }
+    assert!(upstream.take_seen().is_empty());
+
+    upstream.script(ok());
+    assert_eq!(
+        within(
+            Duration::from_secs(3),
+            "valid request after bombs",
+            text(chat(&bob, "m", ""))
+        )
+        .await,
+        (200, OK.to_owned())
+    );
+    assert_eq!(gateway.usage(1).await.len(), 1);
+    gateway.stop().await;
 }

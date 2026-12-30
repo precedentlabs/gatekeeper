@@ -1,7 +1,7 @@
 //! The SSH server and the trust boundary: an [`Identity`] is created in [`login`] and nowhere else.
 //!
-//! A connection carries HTTP in `direct-tcpip` channels to one made-up host. The server never opens
-//! a connection on a client's behalf.
+//! A connection carries HTTP in `direct-tcpip` channels to the tunnel hosts it is allowed to
+//! reach. The server never opens a connection on a client's behalf.
 
 mod accept;
 mod identity;
@@ -20,7 +20,7 @@ use std::{
 use anyhow::anyhow;
 use axum::{Extension, Router};
 use foldhash::HashMap;
-use gk_proto::{JOIN_USER, TUNNEL_PORT, crypto};
+use gk_proto::{ChannelMode, JOIN_USER, TUNNEL_PORT, compress::ZstdStream, crypto};
 use http::Extensions;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use russh::{
@@ -29,7 +29,12 @@ use russh::{
     server::{Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Session, VerifiedPublicKey},
 };
 use serde_json::{Map, Value, json};
-use tokio::{sync::oneshot, task::AbortHandle, time::Instant};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::oneshot,
+    task::AbortHandle,
+    time::Instant,
+};
 use tokio_util::{
     io::{InspectReader, InspectWriter},
     sync::CancellationToken,
@@ -155,7 +160,13 @@ impl Channels {
 
     /// Serves HTTP on a channel. The task ends with the channel or with the connection, whose task
     /// waits for it. It runs in `span`.
-    fn serve(&self, channel: Channel<Msg>, router: Router, span: Span) -> AbortHandle {
+    fn serve(
+        &self,
+        channel: Channel<Msg>,
+        mode: ChannelMode,
+        router: Router,
+        span: Span,
+    ) -> AbortHandle {
         let (bytes_in, bytes_out) = (Arc::clone(&self.bytes_in), Arc::clone(&self.bytes_out));
         let count = |total: Arc<AtomicU64>| {
             move |bytes: &[u8]| {
@@ -165,11 +176,12 @@ impl Channels {
         let stream = InspectReader::new(channel.into_stream(), count(bytes_in));
         let stream = InspectWriter::new(stream, count(bytes_out));
         let served = async move {
-            let served = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
-                .await;
-            if let Err(error) = served {
-                tracing::debug!(%error, "a channel failed");
+            match mode {
+                ChannelMode::Plain => serve_http(stream, router).await,
+                ChannelMode::Zstd => match ZstdStream::new(stream) {
+                    Ok(stream) => serve_http(stream, router).await,
+                    Err(error) => tracing::debug!(%error, "a zstd channel failed to initialise"),
+                },
             }
         };
         let ended = self.ended.clone();
@@ -186,9 +198,18 @@ impl Channels {
     }
 }
 
+async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(stream: S, router: Router) {
+    let served = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
+        .await;
+    if let Err(error) = served {
+        tracing::debug!(%error, "a channel failed");
+    }
+}
+
 /// What a connection may reach after its login.
 struct Access {
-    host: &'static str,
+    modes: &'static [(&'static str, ChannelMode)],
     max_channels: usize,
     /// Adds the [`Identity`] or [`JoinPeer`] to every request.
     router: Router,
@@ -198,7 +219,7 @@ struct Access {
 
 impl Access {
     fn new<P: Clone + Send + Sync + 'static>(
-        host: &'static str,
+        modes: &'static [(&'static str, ChannelMode)],
         max_channels: usize,
         router: &Router,
         peer: P,
@@ -206,11 +227,17 @@ impl Access {
         let mut extensions = Extensions::new();
         extensions.insert(peer.clone());
         Self {
-            host,
+            modes,
             max_channels,
             router: router.clone().layer(Extension(peer)),
             peer: extensions,
         }
+    }
+
+    fn mode(&self, host: &str) -> Option<ChannelMode> {
+        self.modes
+            .iter()
+            .find_map(|&(target, mode)| (target == host).then_some(mode))
     }
 }
 
@@ -345,23 +372,27 @@ impl russh::server::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> anyhow::Result<()> {
-        let failure = match &self.access {
-            Some(access) if host == access.host && port == TUNNEL_PORT => {
-                self.running.retain(|_, task| !task.is_finished());
-                if self.running.len() < access.max_channels {
-                    let id = channel.id();
-                    reply.accept().await;
-                    let router = access.router.clone();
-                    let task = self.channels.serve(channel, router, self.state.span());
-                    self.running.insert(id, task);
-                    return Ok(());
-                }
-                ChannelOpenFailure::ResourceShortage
+        let target = self
+            .access
+            .as_ref()
+            .filter(|_| port == TUNNEL_PORT)
+            .and_then(|access| access.mode(host).map(|mode| (access, mode)));
+        let failure = if let Some((access, mode)) = target {
+            self.running.retain(|_, task| !task.is_finished());
+            if self.running.len() < access.max_channels {
+                let id = channel.id();
+                reply.accept().await;
+                let router = access.router.clone();
+                let task = self
+                    .channels
+                    .serve(channel, mode, router, self.state.span());
+                self.running.insert(id, task);
+                return Ok(());
             }
-            _ => {
-                self.refuse_tunnel("direct-tcpip", Some((host, port)));
-                ChannelOpenFailure::AdministrativelyProhibited
-            }
+            ChannelOpenFailure::ResourceShortage
+        } else {
+            self.refuse_tunnel("direct-tcpip", Some((host, port)));
+            ChannelOpenFailure::AdministrativelyProhibited
         };
         reply.reject(failure).await;
         Ok(())

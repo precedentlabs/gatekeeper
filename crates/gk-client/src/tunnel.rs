@@ -4,16 +4,17 @@ use std::{
     future,
     io::{self, ErrorKind},
     net::{SocketAddr, TcpListener as StdListener},
-    pin::pin,
+    pin::{Pin, pin},
     sync::Arc,
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
-use gk_proto::TUNNEL_HOST;
-use russh::{Channel, ChannelMsg, client::Msg, keys::PrivateKey};
+use gk_proto::{TUNNEL_ZSTD_HOST, compress::ZstdStream};
+use russh::{Channel, client::Msg, keys::PrivateKey};
 use serde::Serialize;
 use tokio::{
-    io::{AsyncWriteExt as _, copy, sink},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf, copy, sink},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
@@ -36,6 +37,9 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 255;
 /// How long to read the rest of a request that has its reply; closing earlier could discard it.
 const LINGER: Duration = Duration::from_secs(5);
+const PIPE_BUF_SIZE: usize = 16 * 1024;
+/// Bounds steps per direction per poll so neither side can starve the other.
+const MAX_PIPE_ITERS: usize = 16;
 /// A session that ends sooner does not start the backoff over.
 const LASTING_SESSION: Duration = Duration::from_secs(30);
 const UNAVAILABLE: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
@@ -308,12 +312,10 @@ async fn stay_connected(
 async fn serve(mut local: TcpStream, peer: SocketAddr, mut current: watch::Receiver<Current>) {
     let deadline = Instant::now() + TUNNEL_WAIT;
     while let Ok(Some(session)) = timeout_at(deadline, next_session(&mut current)).await {
-        let mut opening = pin!(session.open(TUNNEL_HOST, peer));
+        let mut opening = pin!(session.open(TUNNEL_ZSTD_HOST, peer));
         match timeout_at(deadline, &mut opening).await {
-            Ok(Ok(mut channel)) => {
-                let carried = carry(&mut local, &mut channel).await;
-                // Fails when the session is over, which closes the channel as well.
-                let _ = channel.close().await;
+            Ok(Ok(channel)) => {
+                let carried = carry(&mut local, channel).await;
                 return finish(local, carried).await;
             }
             Ok(Err(error)) => match *error {
@@ -353,30 +355,252 @@ async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
         .clone()
 }
 
-/// Copies both ways until the server closes the channel, which it may do in the middle of an
-/// upload. russh does not tell the writer of the channel, so only the reading side ends this.
-async fn carry(local: &mut TcpStream, channel: &mut Channel<Msg>) -> io::Result<()> {
+/// Copies both ways over a per-channel zstd stream until the server closes it, which may happen
+/// in the middle of an upload. Dropping `ZstdStream` closes the channel via `ChannelCloseOnDrop`.
+async fn carry(local: &mut TcpStream, channel: Channel<Msg>) -> io::Result<()> {
+    let stream = channel.into_stream();
     local.set_nodelay(true)?;
-    let mut to_server = channel.make_writer();
-    let (mut requests, mut replies) = local.split();
-    let upload = async {
-        copy(&mut requests, &mut to_server).await?;
-        to_server.shutdown().await?;
-        future::pending().await
-    };
-    let download = async {
-        loop {
-            match channel.wait().await {
-                Some(ChannelMsg::Data { data }) => replies.write_all(&data).await?,
-                Some(ChannelMsg::Eof) => replies.shutdown().await?,
-                Some(ChannelMsg::Close) | None => return Ok(()),
-                Some(_) => {}
+    let mut zstd = ZstdStream::new(stream)?;
+    let mut pipe = Pipe::new();
+    future::poll_fn(|cx| pipe.poll(cx, local, &mut zstd)).await
+}
+
+struct Buf {
+    data: Box<[u8]>,
+    pos: usize,
+    len: usize,
+}
+
+impl Buf {
+    fn new() -> Self {
+        Self {
+            data: vec![0; PIPE_BUF_SIZE].into_boxed_slice(),
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.pos == self.len
+    }
+
+    const fn clear(&mut self) {
+        self.pos = 0;
+        self.len = 0;
+    }
+
+    /// Writes one chunk of buffered bytes to `dst`, clearing the buffer once fully drained.
+    fn drain_step<W: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut W,
+    ) -> Poll<io::Result<()>> {
+        let n = ready!(Pin::new(dst).poll_write(cx, &self.data[self.pos..self.len]))?;
+        if n == 0 {
+            return Poll::Ready(Err(ErrorKind::WriteZero.into()));
+        }
+        self.pos += n;
+        if self.is_empty() {
+            self.clear();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadState {
+    Active { dirty: bool },
+    Flushing,
+    ShuttingDown,
+    Done,
+}
+
+/// Lock-free bidirectional relay between a local socket and the tunnel's zstd stream.
+struct Pipe {
+    upload_buf: Buf,
+    download_buf: Buf,
+    upload: UploadState,
+}
+
+impl Pipe {
+    fn new() -> Self {
+        Self {
+            upload_buf: Buf::new(),
+            download_buf: Buf::new(),
+            upload: UploadState::Active { dirty: false },
+        }
+    }
+
+    fn poll<L, R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        remote: &mut R,
+    ) -> Poll<io::Result<()>>
+    where
+        L: AsyncRead + AsyncWrite + Unpin,
+        R: AsyncRead + AsyncWrite + Unpin,
+    {
+        // Download runs first so server replies and closes preempt local uploads, while both
+        // directions share the per-poll step cap so a fast download cannot starve uploads.
+        let download_yielded = match self.poll_download(cx, local, remote) {
+            Poll::Ready(Ok(true)) => return Poll::Ready(Ok(())),
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Ok(false)) => true,
+            Poll::Pending => false,
+        };
+        let upload_yielded = self.poll_upload(cx, local, remote)?;
+        if download_yielded || upload_yielded {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    /// Returns `Ok(true)` on download EOF (with `download_buf` drained) or `Ok(false)` when the
+    /// per-poll step cap was reached.
+    fn poll_download<L, R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        remote: &mut R,
+    ) -> Poll<io::Result<bool>>
+    where
+        L: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
+        for _ in 0..MAX_PIPE_ITERS {
+            if !self.download_buf.is_empty() {
+                ready!(self.download_buf.drain_step(cx, local))?;
+                continue;
+            }
+            let mut read_buf = ReadBuf::new(&mut self.download_buf.data);
+            ready!(Pin::new(&mut *remote).poll_read(cx, &mut read_buf))?;
+            let n = read_buf.filled().len();
+            if n == 0 {
+                return Poll::Ready(Ok(true));
+            }
+            self.download_buf.len = n;
+        }
+        Poll::Ready(Ok(false))
+    }
+
+    fn poll_upload<L, R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        remote: &mut R,
+    ) -> io::Result<bool>
+    where
+        L: AsyncRead + Unpin,
+        R: AsyncWrite + Unpin,
+    {
+        for _ in 0..MAX_PIPE_ITERS {
+            let keep_going = if self.upload_buf.is_empty() {
+                self.step_upload(cx, local, remote)?
+            } else {
+                self.drain_upload_step(cx, remote)
+            };
+            if !keep_going {
+                return Ok(false);
             }
         }
-    };
-    tokio::select! {
-        ended = upload => ended,
-        ended = download => ended,
+        Ok(true)
+    }
+
+    fn drain_upload_step<R: AsyncWrite + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        remote: &mut R,
+    ) -> bool {
+        match self.upload_buf.drain_step(cx, remote) {
+            Poll::Ready(Ok(())) => {
+                self.upload = UploadState::Active { dirty: true };
+                true
+            }
+            Poll::Ready(Err(error)) => {
+                self.stop_upload(&error);
+                false
+            }
+            Poll::Pending => false,
+        }
+    }
+
+    fn step_upload<L, R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        remote: &mut R,
+    ) -> io::Result<bool>
+    where
+        L: AsyncRead + Unpin,
+        R: AsyncWrite + Unpin,
+    {
+        match self.upload {
+            UploadState::Done => Ok(false),
+            UploadState::ShuttingDown => {
+                let result = Pin::new(remote).poll_shutdown(cx);
+                self.finish_remote_op(result, UploadState::Done);
+                Ok(false)
+            }
+            UploadState::Flushing => {
+                let result = Pin::new(remote).poll_flush(cx);
+                Ok(self.finish_remote_op(result, UploadState::Active { dirty: false }))
+            }
+            UploadState::Active { dirty } => self.poll_upload_read(cx, local, remote, dirty),
+        }
+    }
+
+    fn poll_upload_read<L, R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        remote: &mut R,
+        dirty: bool,
+    ) -> io::Result<bool>
+    where
+        L: AsyncRead + Unpin,
+        R: AsyncWrite + Unpin,
+    {
+        let mut read_buf = ReadBuf::new(&mut self.upload_buf.data);
+        match Pin::new(local).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    self.upload = UploadState::ShuttingDown;
+                } else {
+                    self.upload_buf.len = n;
+                }
+                Ok(true)
+            }
+            Poll::Ready(Err(error)) => Err(error),
+            Poll::Pending if dirty => {
+                self.upload = UploadState::Flushing;
+                let result = Pin::new(remote).poll_flush(cx);
+                self.finish_remote_op(result, UploadState::Active { dirty: false });
+                Ok(false)
+            }
+            Poll::Pending => Ok(false),
+        }
+    }
+
+    fn finish_remote_op(&mut self, poll: Poll<io::Result<()>>, next: UploadState) -> bool {
+        match poll {
+            Poll::Ready(Ok(())) => {
+                self.upload = next;
+                true
+            }
+            Poll::Ready(Err(error)) => {
+                self.stop_upload(&error);
+                false
+            }
+            Poll::Pending => false,
+        }
+    }
+
+    fn stop_upload(&mut self, error: &io::Error) {
+        tracing::debug!(%error, "upload to the server stopped");
+        self.upload_buf.clear();
+        self.upload = UploadState::Done;
     }
 }
 
@@ -391,5 +615,319 @@ async fn finish(mut local: TcpStream, written: io::Result<()>) {
     };
     if let Err(error) = finished.await {
         tracing::debug!(%error, "a local connection was cut off");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Wake, Waker},
+    };
+
+    use super::*;
+
+    struct MockStream {
+        reads: VecDeque<Poll<io::Result<Vec<u8>>>>,
+        written: Vec<u8>,
+        flushes: usize,
+        flush_pending: bool,
+        flush_results: VecDeque<Poll<io::Result<()>>>,
+        shutdowns: usize,
+        shutdown_results: VecDeque<Poll<io::Result<()>>>,
+        write_results: VecDeque<Poll<io::Result<usize>>>,
+        writes_while_flushing: usize,
+    }
+
+    impl MockStream {
+        fn new() -> Self {
+            Self {
+                reads: VecDeque::new(),
+                written: Vec::new(),
+                flushes: 0,
+                flush_pending: false,
+                flush_results: VecDeque::new(),
+                shutdowns: 0,
+                shutdown_results: VecDeque::new(),
+                write_results: VecDeque::new(),
+                writes_while_flushing: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.reads.pop_front().unwrap_or(Poll::Pending) {
+                Poll::Ready(Ok(chunk)) => {
+                    buf.put_slice(&chunk);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.flush_pending {
+                self.writes_while_flushing += 1;
+            }
+            let result = self
+                .write_results
+                .pop_front()
+                .unwrap_or(Poll::Ready(Ok(buf.len())));
+            if let Poll::Ready(Ok(n)) = result {
+                self.written.extend_from_slice(&buf[..n]);
+            }
+            result
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            let result = self
+                .flush_results
+                .pop_front()
+                .unwrap_or(Poll::Ready(Ok(())));
+            self.flush_pending = result.is_pending();
+            result
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdowns += 1;
+            self.shutdown_results
+                .pop_front()
+                .unwrap_or(Poll::Ready(Ok(())))
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn pipe_handles_pending_flush_shutdown_and_download_eof() {
+        let counter = Arc::new(CountingWaker::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Pending read while clean does not flush.
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(remote.flushes, 0);
+
+        // Partial upload write followed by Pending drains the remainder on the next poll.
+        local.reads.push_back(Poll::Ready(Ok(b"req1".to_vec())));
+        local.reads.push_back(Poll::Pending);
+        remote.write_results.push_back(Poll::Ready(Ok(2)));
+        remote.write_results.push_back(Poll::Pending);
+        remote.write_results.push_back(Poll::Ready(Ok(2)));
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(remote.written, b"re");
+        assert!(!pipe.upload_buf.is_empty());
+
+        // Flush returning Pending blocks further reads/writes until complete; then reads resume.
+        local.reads.push_back(Poll::Ready(Ok(b"req2".to_vec())));
+        local.reads.push_back(Poll::Pending);
+        remote.flush_results.push_back(Poll::Pending);
+        remote.flush_results.push_back(Poll::Pending);
+        remote.flush_results.push_back(Poll::Ready(Ok(())));
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert!(pipe.upload == UploadState::Flushing);
+        assert_eq!(remote.flushes, 1);
+        assert_eq!(remote.written, b"req1");
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert!(pipe.upload == UploadState::Flushing);
+        assert_eq!(remote.flushes, 2);
+        assert_eq!(remote.writes_while_flushing, 0);
+        assert_eq!(remote.written, b"req1");
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert!(pipe.upload == UploadState::Active { dirty: false });
+        assert_eq!(remote.flushes, 4);
+        assert_eq!(remote.writes_while_flushing, 0);
+        assert_eq!(remote.written, b"req1req2");
+
+        // Local EOF with Pending shutdown finishes on the next poll; download keeps running.
+        local.reads.push_back(Poll::Ready(Ok(Vec::new())));
+        remote.shutdown_results.push_back(Poll::Pending);
+        remote.shutdown_results.push_back(Poll::Ready(Ok(())));
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert!(pipe.upload == UploadState::ShuttingDown);
+        assert_eq!(remote.shutdowns, 1);
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert!(pipe.upload == UploadState::Done);
+        assert_eq!(remote.shutdowns, 2);
+
+        // Partial download write finishes flushing before download EOF returns Ok(()) even while
+        // upload is Pending.
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        remote.reads.push_back(Poll::Ready(Ok(b"hello".to_vec())));
+        remote.reads.push_back(Poll::Ready(Ok(Vec::new())));
+        local.write_results.push_back(Poll::Ready(Ok(2)));
+        local.write_results.push_back(Poll::Pending);
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(local.written, b"he");
+        assert!(matches!(
+            pipe.poll(&mut cx, &mut local, &mut remote),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(local.written, b"hello");
+    }
+
+    #[test]
+    fn pipe_handles_errors() {
+        enum Fault {
+            WriteErr,
+            WriteZero,
+            FlushErr,
+            ShutdownErr,
+        }
+
+        let counter = Arc::new(CountingWaker::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Upload write error, WriteZero, flush error, and shutdown error clear any buffered upload
+        // bytes, stop upload without retrying, and still drain the download reply.
+        for (case, fault) in [
+            ("write err", Fault::WriteErr),
+            ("write zero", Fault::WriteZero),
+            ("flush err", Fault::FlushErr),
+            ("shutdown err", Fault::ShutdownErr),
+        ] {
+            let mut pipe = Pipe::new();
+            let mut local = MockStream::new();
+            let mut remote = MockStream::new();
+            match fault {
+                Fault::WriteErr => {
+                    local.reads.push_back(Poll::Ready(Ok(b"body".to_vec())));
+                    remote
+                        .write_results
+                        .push_back(Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe))));
+                }
+                Fault::WriteZero => {
+                    local.reads.push_back(Poll::Ready(Ok(b"body".to_vec())));
+                    remote.write_results.push_back(Poll::Ready(Ok(0)));
+                }
+                Fault::FlushErr => {
+                    local.reads.push_back(Poll::Ready(Ok(b"body".to_vec())));
+                    remote
+                        .flush_results
+                        .push_back(Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe))));
+                }
+                Fault::ShutdownErr => {
+                    local.reads.push_back(Poll::Ready(Ok(Vec::new())));
+                    remote
+                        .shutdown_results
+                        .push_back(Poll::Ready(Err(io::Error::from(ErrorKind::BrokenPipe))));
+                }
+            }
+            assert!(
+                pipe.poll(&mut cx, &mut local, &mut remote).is_pending(),
+                "{case}"
+            );
+            assert!(pipe.upload == UploadState::Done, "{case}");
+            assert!(pipe.upload_buf.is_empty(), "{case}");
+            let written_before = remote.written.len();
+            assert!(
+                pipe.poll(&mut cx, &mut local, &mut remote).is_pending(),
+                "{case}"
+            );
+            assert_eq!(remote.written.len(), written_before, "{case}");
+            remote.reads.push_back(Poll::Ready(Ok(b"413".to_vec())));
+            remote.reads.push_back(Poll::Ready(Ok(Vec::new())));
+            assert!(
+                matches!(
+                    pipe.poll(&mut cx, &mut local, &mut remote),
+                    Poll::Ready(Ok(()))
+                ),
+                "{case}"
+            );
+            assert_eq!(local.written, b"413", "{case}");
+        }
+
+        // Local read error and download WriteZero propagate immediately.
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        local.reads.push_back(Poll::Ready(Err(io::Error::from(
+            ErrorKind::ConnectionReset,
+        ))));
+        assert!(matches!(
+            pipe.poll(&mut cx, &mut local, &mut remote),
+            Poll::Ready(Err(error)) if error.kind() == ErrorKind::ConnectionReset
+        ));
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        remote.reads.push_back(Poll::Ready(Ok(b"hi".to_vec())));
+        local.write_results.push_back(Poll::Ready(Ok(0)));
+        assert!(matches!(
+            pipe.poll(&mut cx, &mut local, &mut remote),
+            Poll::Ready(Err(error)) if error.kind() == ErrorKind::WriteZero
+        ));
+    }
+
+    #[test]
+    fn pipe_caps_both_directions_and_resumes() {
+        let counter = Arc::new(CountingWaker::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Upload iteration cap bounds work per poll, wakes the task, and resumes on the next poll.
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        for _ in 0..MAX_PIPE_ITERS {
+            local.reads.push_back(Poll::Ready(Ok(vec![1; 16])));
+        }
+        let before = counter.0.load(Ordering::Relaxed);
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+        assert_eq!(remote.written.len(), (MAX_PIPE_ITERS / 2) * 16);
+        assert!(!local.reads.is_empty());
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(remote.written.len(), MAX_PIPE_ITERS * 16);
+        assert!(local.reads.is_empty());
+
+        // Download iteration cap yields so concurrent uploads are not starved (R1core-1).
+        let mut pipe = Pipe::new();
+        let mut local = MockStream::new();
+        let mut remote = MockStream::new();
+        for _ in 0..MAX_PIPE_ITERS {
+            remote.reads.push_back(Poll::Ready(Ok(vec![2; 16])));
+        }
+        remote.reads.push_back(Poll::Ready(Ok(Vec::new())));
+        local.reads.push_back(Poll::Ready(Ok(b"hi".to_vec())));
+        let before = counter.0.load(Ordering::Relaxed);
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+        assert_eq!(local.written.len(), (MAX_PIPE_ITERS / 2) * 16);
+        assert_eq!(remote.written, b"hi");
+        assert!(pipe.poll(&mut cx, &mut local, &mut remote).is_pending());
+        assert_eq!(counter.0.load(Ordering::Relaxed), before + 2);
+        assert_eq!(local.written.len(), MAX_PIPE_ITERS * 16);
+        assert!(matches!(
+            pipe.poll(&mut cx, &mut local, &mut remote),
+            Poll::Ready(Ok(()))
+        ));
     }
 }

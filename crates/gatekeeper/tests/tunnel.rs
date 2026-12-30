@@ -3,6 +3,7 @@
 use std::{future::pending, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use axum::{Router, routing::get};
+use bytes::Bytes;
 use futures_util::future::join_all;
 use gatekeeper::{
     audit::{self, Actor, Kind, Record},
@@ -25,25 +26,33 @@ use gk_client::{
     session::Algorithms,
     tunnel::{Tunnel, TunnelState},
 };
+use gk_policy::{BlockSettings, Target};
 use gk_proto::{
-    JOIN_USER, crypto,
+    JOIN_HOST, JOIN_USER, TUNNEL_HOST, TUNNEL_PORT, TUNNEL_ZSTD_HOST,
+    compress::ZstdStream,
+    crypto,
     invite::{Invite, InviteFor},
 };
 use harness::{
-    Client, Server, audit as audit_of, detail, in_time, is_failed, management::user_change,
-    new_key, new_profile, refusal, until, within, write,
+    Client, Server, audit as audit_of, detail,
+    gateway::Gateway,
+    in_time, is_failed,
+    management::user_change,
+    new_key, new_profile, refusal, until,
+    upstream::{Reply, Upstream},
+    within, write,
 };
 use http::{
     Method,
     header::{HOST, ORIGIN},
 };
 use jiff::Timestamp;
-use raw::{REQUEST, check_channel_limit, check_connect, exchange, log_in, relay, run};
-use realms::{fill, init_and_serve, invite_in, json, log_of};
-use russh::{
-    ChannelOpenFailure, Error,
-    keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg},
+use raw::{
+    Open, REQUEST, assert_tunnel_refused, check_channel_limit, check_connect, exchange, log_in,
+    relay, run,
 };
+use realms::{fill, init_and_serve, invite_in, json, log_of};
+use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
 use serde_json::Value;
 use tokio::{
     io::AsyncReadExt as _,
@@ -66,9 +75,10 @@ pub mod raw {
         sync::Arc,
     };
 
-    use gatekeeper::config::Config;
+    use bytes::Bytes;
+    use gatekeeper::{audit::Kind, config::Config};
     use gk_client::profile::{Profile, Profiles};
-    use gk_proto::crypto;
+    use gk_proto::{JOIN_USER, TUNNEL_PORT, TUNNEL_ZSTD_HOST, compress::ZstdStream, crypto};
     use http::header::HOST;
     use russh::{
         ChannelOpenFailure,
@@ -85,7 +95,7 @@ pub mod raw {
     };
     use tokio_util::sync::CancellationToken;
 
-    use super::harness::{in_time, refusal, until};
+    use super::harness::{Server, audit as audit_of, in_time, new_key, refusal, until};
 
     pub const REQUEST: &str =
         "GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -123,34 +133,120 @@ pub mod raw {
         (handle, is_accepted)
     }
 
-    /// Opens `limit` channels to `host`, sees the next one refused, and closes them while their
-    /// requests still wait to be answered. The client's window has to be 0.
-    pub async fn check_channel_limit(client: &Handle<AnyServer>, host: &str, limit: usize) {
-        let open = || client.channel_open_direct_tcpip(host, 80, "127.0.0.1", 1);
-        let mut channels = Vec::with_capacity(limit);
-        for _ in 0..limit {
-            channels.push(open().await.expect("below the limit"));
-        }
-        let refused = open().await.err();
-        assert!(
-            matches!(
-                refused,
-                Some(russh::Error::ChannelOpenFailure(
-                    ChannelOpenFailure::ResourceShortage
-                ))
-            ),
-            "{host}: {refused:?}"
-        );
+    #[derive(Clone, Copy)]
+    pub enum Open {
+        Tcp(&'static str, u32),
+        Session,
+        Forward,
+        X11,
+        Socket,
+        SocketForward,
+    }
 
-        // Every task now waits for room to answer, with more input behind the request.
-        for channel in channels {
-            let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
-            request.resize(64 * 1024, 0);
-            channel.data_bytes(request).await.expect("sends");
-            channel.close().await.expect("closes");
+    pub async fn assert_tunnel_refused(
+        server: &Server,
+        username: &str,
+        open: Open,
+        expected: &str,
+    ) {
+        let key = new_key();
+        if username != JOIN_USER {
+            server.add_key(username, &key, false).await;
         }
-        let what = format!("{host}: a closed channel is free again");
-        Box::pin(until(&what, async || open().await.ok())).await;
+        let login = if username == JOIN_USER {
+            username.to_owned()
+        } else {
+            format!("a/{username}")
+        };
+        let (ssh, is_accepted) = log_in(server.running().address(), &login, &key, 65536).await;
+        assert!(is_accepted, "{username}");
+        let error = match open {
+            Open::Tcp(host, port) => ssh
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 1)
+                .await
+                .err(),
+            Open::Session => ssh.channel_open_session().await.err(),
+            Open::Forward => ssh.tcpip_forward("127.0.0.1", 8080).await.err(),
+            Open::X11 => ssh.channel_open_x11("127.0.0.1", 1).await.err(),
+            Open::Socket => ssh
+                .channel_open_direct_streamlocal("/tmp/socket")
+                .await
+                .err(),
+            Open::SocketForward => ssh.streamlocal_forward("/tmp/socket").await.err(),
+        };
+        let is_prohibited = match (open, &error) {
+            (Open::Forward | Open::SocketForward, Some(russh::Error::RequestDenied)) => true,
+            (_, Some(russh::Error::ChannelOpenFailure(reason))) => {
+                *reason == ChannelOpenFailure::AdministrativelyProhibited
+            }
+            _ => false,
+        };
+        assert!(is_prohibited, "{username}: {error:?}");
+        let realm = server.realm(if username == JOIN_USER {
+            "service"
+        } else {
+            "a"
+        });
+        let entry = audit_of(&realm, Kind::TunnelRefused)
+            .await
+            .pop()
+            .expect("audited");
+        assert_eq!(
+            (entry.severity.as_ref(), entry.detail.as_str()),
+            ("warning", expected)
+        );
+        let known = (username != JOIN_USER).then_some(username);
+        assert_eq!(entry.username.as_deref(), known);
+        let fingerprint = crypto::fingerprint(key.public_key()).to_string();
+        assert_eq!(entry.key_fingerprint, Some(fingerprint), "{username}");
+    }
+
+    /// Opens `limit` channels across `hosts`, sees the next one on each refused, and closes them
+    /// while their requests still wait to be answered. The client's window has to be 0.
+    pub async fn check_channel_limit(client: &Handle<AnyServer>, hosts: &[&str], limit: usize) {
+        let open = |host| client.channel_open_direct_tcpip(host, TUNNEL_PORT, "127.0.0.1", 1);
+        let mut channels = Vec::with_capacity(limit);
+        for index in 0..limit {
+            let host = hosts[index % hosts.len()];
+            channels.push((host, open(host).await.expect("below the limit")));
+        }
+        for &host in hosts {
+            let refused = open(host).await.err();
+            assert!(
+                matches!(
+                    refused,
+                    Some(russh::Error::ChannelOpenFailure(
+                        ChannelOpenFailure::ResourceShortage
+                    ))
+                ),
+                "{host}: {refused:?}"
+            );
+        }
+
+        // Every task now waits on the 0 window for room to answer.
+        let mut request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec();
+        request.resize(64 * 1024, 0);
+        let request = Bytes::from(request);
+        for (host, channel) in channels {
+            if host == TUNNEL_ZSTD_HOST {
+                let mut stream = ZstdStream::new(channel.into_stream()).expect("zstd stream");
+                stream.write_all(&request).await.expect("sends");
+                stream.flush().await.expect("flushes");
+            } else {
+                channel
+                    .data_bytes(Bytes::clone(&request))
+                    .await
+                    .expect("sends");
+                channel.close().await.expect("closes");
+            }
+        }
+        let mut reopened = Vec::with_capacity(limit);
+        for index in 0..limit {
+            let host = hosts[index % hosts.len()];
+            let what = format!("{host}: a closed channel is free again");
+            reopened.push(Box::pin(until(&what, async || open(host).await.ok())).await);
+        }
+        assert_eq!(reopened.len(), limit);
     }
 
     /// `gatekeeper connect` with the connections in `client`: an everyday one and an admin one that
@@ -242,6 +338,7 @@ pub mod raw {
         request: &str,
     ) -> String {
         stream.write_all(request.as_bytes()).await.expect("sent");
+        stream.flush().await.expect("flushed");
         let mut answer = String::new();
         in_time("the answer", stream.read_to_string(&mut answer))
             .await
@@ -582,13 +679,34 @@ async fn a_connection_is_audited_from_login_to_close() {
         });
         assert_eq!(detail(&login), expected);
 
-        let mut received = 0;
-        for _ in 0..2 {
+        let send_404 = async |request: &str, expected_body: &str| {
             let local = client.tunnel.local_addr().expect("bound");
             let local = TcpStream::connect(local).await.expect("connects");
-            let answer = exchange(local, REQUEST).await;
+            let answer = exchange(local, request).await;
             assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
-            received += answer.len();
+            let (_, body) = answer.split_once("\r\n\r\n").expect("HTTP headers");
+            assert_eq!(body, expected_body);
+        };
+        for _ in 0..2 {
+            send_404(
+                REQUEST,
+                r#"{"error":{"message":"Not found.","type":"invalid_request_error","param":null,"code":"not_found"}}"#,
+            )
+            .await;
+        }
+        let mut sent = REQUEST.len() * 2;
+        if n == 1 {
+            let payload = format!(r#"{{"model":"missing","pad":"{}"}}"#, "x".repeat(16 << 10));
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            send_404(
+                &request,
+                r#"{"error":{"message":"The model does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#,
+            )
+            .await;
+            sent += request.len();
         }
         client.tunnel.stop().await;
         let closed = server
@@ -602,8 +720,15 @@ async fn a_connection_is_audited_from_login_to_close() {
         );
         let closed = detail(&closed);
         assert_eq!(closed["reason"], "client");
-        assert_eq!(closed["bytes_in"], REQUEST.len() * 2);
-        assert_eq!(closed["bytes_out"], received);
+        let bytes_in = closed["bytes_in"].as_u64().expect("bytes_in");
+        let bytes_out = closed["bytes_out"].as_u64().expect("bytes_out");
+        assert!(bytes_in > 0 && bytes_out > 0, "{closed}");
+        if n == 1 {
+            assert!(
+                bytes_in < (sent / 2) as u64,
+                "expected compressed bytes_in ({bytes_in}) < half of {sent}"
+            );
+        }
     }
     server.stop().await;
 }
@@ -690,18 +815,7 @@ async fn an_invite_registers_one_key_of_its_kind() {
 
 #[tokio::test]
 async fn only_the_gateway_is_reachable() {
-    #[derive(Clone, Copy)]
-    enum Open {
-        Tcp(&'static str, u32),
-        Session,
-        Forward,
-        X11,
-        Socket,
-        SocketForward,
-    }
-
     let server = Server::start().await;
-    let address = server.running().address();
     // Repeats of one user would only be counted, so each case has its own.
     for (username, open, expected) in [
         (
@@ -713,6 +827,11 @@ async fn only_the_gateway_is_reachable() {
             "bob",
             Open::Tcp("gatekeeper", 443),
             r#"{"channel":"direct-tcpip","host":"gatekeeper","port":443}"#,
+        ),
+        (
+            "ida",
+            Open::Tcp(TUNNEL_ZSTD_HOST, 443),
+            r#"{"channel":"direct-tcpip","host":"gatekeeper-zstd","port":443}"#,
         ),
         (
             "cat",
@@ -738,58 +857,121 @@ async fn only_the_gateway_is_reachable() {
             r#"{"channel":"streamlocal-forward"}"#,
         ),
     ] {
-        let key = new_key();
-        if username != JOIN_USER {
-            server.add_key(username, &key, false).await;
-        }
-        let login = if username == JOIN_USER {
-            username.to_owned()
-        } else {
-            format!("a/{username}")
-        };
-        let (ssh, is_accepted) = log_in(address, &login, &key, 65536).await;
-        assert!(is_accepted, "{username}");
-        let error = match open {
-            Open::Tcp(host, port) => ssh
-                .channel_open_direct_tcpip(host, port, "127.0.0.1", 1)
-                .await
-                .err(),
-            Open::Session => ssh.channel_open_session().await.err(),
-            Open::Forward => ssh.tcpip_forward("127.0.0.1", 8080).await.err(),
-            Open::X11 => ssh.channel_open_x11("127.0.0.1", 1).await.err(),
-            Open::Socket => ssh
-                .channel_open_direct_streamlocal("/tmp/socket")
-                .await
-                .err(),
-            Open::SocketForward => ssh.streamlocal_forward("/tmp/socket").await.err(),
-        };
-        let is_prohibited = match (open, &error) {
-            (Open::Forward | Open::SocketForward, Some(Error::RequestDenied)) => true,
-            (_, Some(Error::ChannelOpenFailure(reason))) => {
-                *reason == ChannelOpenFailure::AdministrativelyProhibited
-            }
-            _ => false,
-        };
-        assert!(is_prohibited, "{username}: {error:?}");
-        let realm = server.realm(if username == JOIN_USER {
-            "service"
-        } else {
-            "a"
-        });
-        let entry = audit_of(&realm, Kind::TunnelRefused)
-            .await
-            .pop()
-            .expect("audited");
-        assert_eq!(
-            (entry.severity.as_ref(), entry.detail.as_str()),
-            ("warning", expected)
-        );
-        let known = (username != JOIN_USER).then_some(username);
-        assert_eq!(entry.username.as_deref(), known);
-        let fingerprint = crypto::fingerprint(key.public_key()).to_string();
-        assert_eq!(entry.key_fingerprint, Some(fingerprint), "{username}");
+        assert_tunnel_refused(&server, username, open, expected).await;
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn join_cannot_reach_the_zstd_tunnel() {
+    let server = Server::start().await;
+    assert_tunnel_refused(
+        &server,
+        JOIN_USER,
+        Open::Tcp(TUNNEL_ZSTD_HOST, TUNNEL_PORT),
+        r#"{"channel":"direct-tcpip","host":"gatekeeper-zstd","port":80}"#,
+    )
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn zstd_channel_exchanges_compressed_http_while_plain_stays_uncompressed() {
+    let gateway = Gateway::start().await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let user_id = gateway.server.user("bob").await;
+    gateway
+        .policy(
+            vec![
+                (Target::User { user_id }, BlockSettings::default()),
+                gateway.pool(),
+            ],
+            &[(0, 1)],
+        )
+        .await;
+    let key = new_key();
+    gateway.server.add_key("bob", &key, false).await;
+    let address = gateway.server.running().address();
+
+    let reply_padding = "~".repeat(16 << 10);
+    let reply_body = Bytes::from(format!(
+        r#"{{"choices":[{{"message":{{"content":"{reply_padding}"}}}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#
+    ));
+    let reply_len = reply_body.len().to_string();
+    upstream.script(
+        Reply::default()
+            .head(
+                200,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-length", &reply_len),
+                ],
+            )
+            .send(Bytes::clone(&reply_body)),
+    );
+
+    let request_padding = "x".repeat(16 << 10);
+    let request_body =
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":"{request_padding}"}}]}}"#);
+    let zstd_request = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request_body}",
+        request_body.len()
+    );
+
+    let (ssh, is_accepted) = log_in(address, "a/bob", &key, 65536).await;
+    assert!(is_accepted);
+    let zstd_channel = ssh
+        .channel_open_direct_tcpip(TUNNEL_ZSTD_HOST, TUNNEL_PORT, "127.0.0.1", 1)
+        .await
+        .expect("zstd channel opens")
+        .into_stream();
+    let zstd_stream = ZstdStream::new(zstd_channel).expect("zstd stream");
+    let zstd_answer = exchange(zstd_stream, &zstd_request).await;
+    assert!(zstd_answer.starts_with("HTTP/1.1 200 "), "{zstd_answer}");
+    let (_, response_body) = zstd_answer.split_once("\r\n\r\n").expect("HTTP headers");
+    assert_eq!(response_body.as_bytes(), reply_body.as_ref());
+    let seen = upstream.take_seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].body.as_ref(),
+        request_body.replacen(r#""m""#, r#""up/m""#, 1).as_bytes()
+    );
+    ssh.disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .expect("disconnects");
+
+    let closed = gateway
+        .server
+        .audited(Kind::ConnectionClosed, 1)
+        .await
+        .remove(0);
+    let closed = detail(&closed);
+    let bytes_in = closed["bytes_in"].as_u64().expect("bytes_in");
+    let bytes_out = closed["bytes_out"].as_u64().expect("bytes_out");
+    assert!(
+        bytes_in > 0 && bytes_in < zstd_request.len() as u64,
+        "expected compressed bytes_in ({bytes_in}) < logical request ({})",
+        zstd_request.len()
+    );
+    assert!(
+        bytes_out > 0 && bytes_out < zstd_answer.len() as u64,
+        "expected compressed bytes_out ({bytes_out}) < logical response ({})",
+        zstd_answer.len()
+    );
+
+    let (plain_ssh, is_accepted) = log_in(address, "a/bob", &key, 65536).await;
+    assert!(is_accepted);
+    let plain_channel = plain_ssh
+        .channel_open_direct_tcpip(TUNNEL_HOST, TUNNEL_PORT, "127.0.0.1", 1)
+        .await
+        .expect("plain channel opens")
+        .into_stream();
+    let plain_answer = exchange(plain_channel, REQUEST).await;
+    assert!(plain_answer.starts_with("HTTP/1.1 404 "), "{plain_answer}");
+
+    gateway.stop().await;
 }
 
 #[tokio::test]
@@ -1052,10 +1234,13 @@ async fn channels_are_limited_until_their_tasks_have_ended() {
     let key = new_key();
     server.add_key("bob", &key, false).await;
     let address = server.running().address();
-    for (username, host, limit) in [(JOIN_USER, "join", 1), ("a/bob", "gatekeeper", 256)] {
+    for (username, hosts, limit) in [
+        (JOIN_USER, &[JOIN_HOST][..], 1),
+        ("a/bob", &[TUNNEL_HOST, TUNNEL_ZSTD_HOST][..], 256),
+    ] {
         let (ssh, is_accepted) = log_in(address, username, &key, 0).await;
         assert!(is_accepted, "{username}");
-        Box::pin(check_channel_limit(&ssh, host, limit)).await;
+        Box::pin(check_channel_limit(&ssh, hosts, limit)).await;
     }
     server.stop().await;
 }
