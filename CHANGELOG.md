@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Replaced boxed async middlewares on the proxy hot path (`guard::check` and WebSocket refusal) with a zero-allocation Tower filter layer, cutting ~3%–3.5% CPU cycles/request and lowering memory usage on high-RPS and queued workloads.
 - Sharded the endpoint balancer per provider with linearizable outside-lock session-pin lookups and wakes, and stopped queue scans after refilling a single freed slot, cutting ~6.5% CPU cycles/request, ~42% context switches, and ~37% p99 latency under queued contention (+13.6% RPS) while keeping providers independent under load.
 - Added a zero-allocation single-pass fast path in `UsageReader::read` (with full `serde_json` fallback and shared RFC 8259 lexical scanning), cutting ~4.0% CPU cycles/request on SSE streams (+1.5% RPS) and ~1.8% on small non-streaming JSON responses.
+- Indexed `policy_block(policy_id)`, `policy_edge(policy_id)`, and `policy_edge(to_block)` in SQLite, cutting policy reload time by ~22× (229 ms → 10 ms at 500 policies / 5,500 blocks) and eliminating full-table scans on policy saves and deletions.
 - Batched usage-record database writes with a 5 ms coalescing window and WAL `synchronous = NORMAL` for usage batches (keeping `synchronous = FULL` for all admin, key, policy, and audit changes), cutting database-writer CPU by 40%–70%.
 
 ### Security

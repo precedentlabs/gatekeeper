@@ -967,6 +967,9 @@ CREATE TABLE seat_invite_group (invite_id INTEGER NOT NULL REFERENCES seat_invit
 CREATE TABLE seat (id INTEGER PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
   user_id INTEGER REFERENCES user (id) ON DELETE SET NULL, username TEXT NOT NULL, joined_at INTEGER NOT NULL) STRICT;
 CREATE INDEX seat_invite_id ON seat (invite_id);
+CREATE INDEX policy_block_policy ON policy_block (policy_id);
+CREATE INDEX policy_edge_policy ON policy_edge (policy_id);
+CREATE INDEX policy_edge_to ON policy_edge (to_block);
 ```
 
 `schema/service.sql`, after the base:

@@ -11,6 +11,10 @@ use super::{Change, column, models, name, name_is_free};
 use crate::{audit::Actor, error::ApiError};
 
 const COLUMNS: &str = "id, name, timezone, enabled, sort, version";
+const LOAD_BLOCKS: &str = "SELECT id, kind, coalesce(user_id, group_id, provider_id, model_id), settings, x, y \
+                           FROM policy_block WHERE policy_id = ?1 ORDER BY rowid";
+const LOAD_EDGES: &str = "SELECT from_block, to_block FROM policy_edge WHERE policy_id = ?1";
+const DELETE_BLOCKS: &str = "DELETE FROM policy_block WHERE policy_id = ?1";
 
 /// Every policy, by `sort`, then name.
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Policy>> {
@@ -128,10 +132,7 @@ pub(super) fn raise_versions(
 fn from_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Policy> {
     let id = column::parse(row, 0, Uuid::parse_str)?;
     let blocks = conn
-        .prepare_cached(
-            "SELECT id, kind, coalesce(user_id, group_id, provider_id, model_id), settings, x, y \
-             FROM policy_block WHERE policy_id = ?1 ORDER BY rowid",
-        )?
+        .prepare_cached(LOAD_BLOCKS)?
         .query_map([id.to_string()], |row| {
             let target_id = row.get(2)?;
             Ok(Block {
@@ -146,7 +147,7 @@ fn from_row(conn: &Connection, row: &Row<'_>) -> rusqlite::Result<Policy> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let edges = conn
-        .prepare_cached("SELECT from_block, to_block FROM policy_edge WHERE policy_id = ?1")?
+        .prepare_cached(LOAD_EDGES)?
         .query_map([id.to_string()], |row| {
             Ok(Edge {
                 from: column::parse(row, 0, Uuid::parse_str)?,
@@ -182,7 +183,7 @@ fn write_graph(transaction: &Transaction<'_>, policy: &Policy) -> Result<(), Api
     let policy_id = policy.id.to_string();
     // The links go with the blocks.
     transaction
-        .prepare_cached("DELETE FROM policy_block WHERE policy_id = ?1")?
+        .prepare_cached(DELETE_BLOCKS)?
         .execute([&policy_id])?;
     let mut insert = transaction.prepare_cached(
         "INSERT INTO policy_block \
@@ -560,6 +561,60 @@ mod tests {
         ];
         for (kind, delete, expected) in cases {
             assert_eq!(after_delete(kind, delete).await, expected, "{kind}");
+        }
+    }
+
+    fn query_plan(conn: &Connection, sql: &str) -> rusqlite::Result<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let details = stmt
+            .query_map(["policy-id"], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(details.join("\n"))
+    }
+
+    fn assert_plan(case: &str, expected: &[&str], plan: &str) {
+        for step in expected {
+            assert!(plan.contains(step), "{case} missing {step}: {plan}");
+        }
+        assert!(!plan.contains("SCAN"), "{case}: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{case}: {plan}");
+    }
+
+    #[tokio::test]
+    async fn policy_loads_use_policy_id_indexes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = open(&dir);
+        let cases: [(&str, &str, &[&str]); 3] = [
+            (
+                "load blocks",
+                LOAD_BLOCKS,
+                &["SEARCH policy_block USING INDEX policy_block_policy"],
+            ),
+            (
+                "load edges",
+                LOAD_EDGES,
+                &["SEARCH policy_edge USING COVERING INDEX policy_edge_policy"],
+            ),
+            (
+                "delete blocks",
+                DELETE_BLOCKS,
+                &[
+                    "SEARCH policy_block USING COVERING INDEX policy_block_policy",
+                    "SEARCH policy_edge USING INDEX policy_edge_to",
+                ],
+            ),
+        ];
+        let plans = db
+            .read(move |conn| {
+                cases
+                    .into_iter()
+                    .map(|(case, sql, expected)| Ok((case, expected, query_plan(conn, sql)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+            .expect("explain query plan");
+        for (case, expected, plan) in plans {
+            assert_plan(case, expected, &plan);
         }
     }
 }
