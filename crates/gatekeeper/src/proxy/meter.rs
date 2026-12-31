@@ -246,7 +246,10 @@ impl Meter {
         } else {
             (Usage::default(), false)
         };
-        let route = self.route.and_then(|index| request.model.routes.get(index));
+        let endpoint = self
+            .route
+            .and_then(|index| request.model.routes.get(index))
+            .map(|route| Arc::clone(&route.endpoint));
         // Many clients leave as soon as they have the last event, before the end of the stream.
         let has_left = !self.is_ended && (self.status.is_none() || estimated);
         let (status, error_code) = match self.status {
@@ -260,26 +263,24 @@ impl Meter {
             _ => (CLIENT_CLOSED, Some("client_closed")),
         };
         let cost_nusd = request.model.prices.cost_nusd(&usage);
-        // Now, while the request still holds its slot: whoever takes it sees what this one used.
-        let permit = request.permit.as_ref();
+        // Commit monthly spend and free the running slot atomically.
+        let permit = self.request.permit.take();
         let charged = permit.map_or_else(Charged::default, |permit| {
             let spent = usage.spent(cost_nusd);
             let warn_percent = self.state.live.load().warn_percent;
-            let crossed = permit.charge(spent, warn_percent);
+            let of = permit.charges();
+            let crossed = permit.finish(spent, warn_percent);
             if !crossed.is_empty() {
                 self.state.limits_changed.send_replace(());
             }
-            Charged {
-                spent,
-                of: permit.charges(),
-                crossed,
-            }
+            Charged { spent, of, crossed }
         });
+        let request = &self.request;
         Completion {
             ts: request.now,
             identity: request.identity.clone(),
             model: Arc::clone(&request.model),
-            endpoint: route.map(|route| Arc::clone(&route.endpoint)),
+            endpoint,
             api: request.operation.name,
             status,
             error_code,

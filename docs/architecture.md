@@ -262,8 +262,8 @@ impl Compiled {
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
-#[derive(Clone, Default)] pub struct Counters(Arc<Mutex<Inner>>);
-pub struct Permit { /* class, running slot (Counters + key) */ }  // Drop frees the slot
+#[derive(Clone, Default)] pub struct Counters(Arc<Sharded>);  // 64 shards, locked in ascending order
+pub struct Permit { /* class, Option<Counters>, path/assigned limits */ }  // finish records spend & frees slots; Drop frees slots
 pub const CONCURRENCY_RETRY: Duration;            // the `retry-after` of a full concurrency limit
 impl Permit { pub fn qos(&self) -> Qos; }
 ```
@@ -770,7 +770,7 @@ type TokenCheck = { outcome: 'accepted' | 'refused' | 'unknown' }
 
 Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where this section differs from sections 1-8, this section applies.
 
-**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's `gk_policy::Counters` under one lock. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): when the change's turn at the tenant's writer has come, the gate is taken for reading, the key is checked in `service.db`, and the gate is held until the commit; every change in the service realm holds it for writing. Lock order: a tenant's writer, then the gate; so no change of the service waits for a tenant's writer while it holds the gate. No per-endpoint prices.
+**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's sharded `gk_policy::Counters`, locking involved shards in ascending order. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): when the change's turn at the tenant's writer has come, the gate is taken for reading, the key is checked in `service.db`, and the gate is held until the commit; every change in the service realm holds it for writing. Lock order: a tenant's writer, then the gate; so no change of the service waits for a tenant's writer while it holds the gate. No per-endpoint prices.
 
 ## Data flow
 
@@ -802,7 +802,7 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 3. `admit(.., Some(&assigned))`: policy and assignment in one step.
 4. `shared.balancer.acquire`.
 5. Send with the unrestricted client.
-6. `Meter::drop`: charge the counters, `ledger.add`, queue the usage row. The slot is freed after that, so the next waiting request sees the charge.
+6. `Meter::drop`: `Permit::finish` records monthly spend and frees the running slots atomically under the same sorted shard locks, then `ledger.add` and queue the usage row.
 
 **Join.** Preview on one join-only connection, join on a second one. Such a connection lives 20 s, too short for typing a name.
 
@@ -878,7 +878,7 @@ pub enum Counted { Block { block: Uuid, scope: Scope }, Assigned { provider: i64
 pub enum Scope { User(i64), Group(i64) }
 
 pub fn admit(&self, c: &Counters, user: i64, model: i64, assigned: Option<&Assigned>, now: Timestamp) -> Result<Permit, Denial>;
-impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;   // no allocation when nothing is crossed
+impl Permit { pub fn finish(mut self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;  // records spend & frees slots atomically; no allocation when nothing is crossed
               pub fn charges(&self) -> Monthly<Option<(Counted, Month)>>; }           // what tenant.db stores
 pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64, pub month: Month }
 impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
@@ -886,7 +886,7 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 // PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, month: Month, resets: ZonedDateTime }>
 ```
 
-- **Take, under the tenant's one lock:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
+- **Take, under sorted shard locks:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
 - **Month:** a request counts in the month it was admitted. The entry keeps the label, its end follows from the present timezone; a zone change with the same label keeps the sum; a clock set back never resets it.
 - **An assignment is always counted**, also without a limit, so a budget set later covers the whole month. Its key is the service's provider id, so withdrawing and assigning again resets nothing.
 

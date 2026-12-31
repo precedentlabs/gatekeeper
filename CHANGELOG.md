@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Sharded policy rate, concurrency, and monthly counters across 64 locks with atomic spend-and-release `Permit::finish` and idle RPM buffer reclamation (8.6× faster multi-user concurrent admit/finish throughput and +22% on a single shared counter while preserving single-thread parity).
 - Bound per-channel HTTP/1.1 request line, headers, and chunked trailers to 16 KiB and read/write buffers to 32 KiB, and retain bounded per-user upload budgets across idle gaps, cutting worst-case channel buffer exposure 12.7× and reducing 256 KiB prompt server RSS by ~34%–38% (+4.5% RPS, -16% p99).
 - Extract conversation session keys with a zero-allocation single-pass JSON scanner before falling back to `serde_json` on escaped keys, duplicate fields, tuple arrays, or deep nesting (~0.7% fewer CPU cycles/request on small JSON).
 - **Breaking:** The CLI and desktop tunnel client now open `gatekeeper-zstd:80` for forwarded connections, so upgrade the server before (or together with) clients: older servers reject `gatekeeper-zstd:80`, while newer servers still accept `gatekeeper:80` from older clients.

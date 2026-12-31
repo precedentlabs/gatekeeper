@@ -33,7 +33,7 @@ pub struct Charged {
     pub spent: Spent,
     /// [`gk_policy::Permit::charges`].
     pub of: Monthly<Option<(Counted, Month)>>,
-    /// What [`gk_policy::Permit::charge`] returned.
+    /// What [`gk_policy::Permit::finish`] returned.
     pub crossed: Vec<Crossed>,
 }
 
