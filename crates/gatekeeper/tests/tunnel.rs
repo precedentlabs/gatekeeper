@@ -1251,10 +1251,15 @@ async fn a_connection_that_may_only_join_sends_little() {
     let key = new_key();
     server.add_key("bob", &key, false).await;
     let address = server.running().address();
-    let head = REQUEST.trim_end();
     let request = |size: usize| {
-        let padding = "x".repeat(size - head.len() - "\r\nX: \r\n\r\n".len());
-        format!("{head}\r\nX: {padding}\r\n\r\n")
+        let head =
+            "POST /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ";
+        let fixed = head.len() + "\r\n\r\n".len();
+        let digits = (size - fixed).ilog10() as usize + 1;
+        let body_len = size - fixed - digits;
+        let req = format!("{head}{body_len}\r\n\r\n{}", "x".repeat(body_len));
+        assert_eq!(req.len(), size);
+        req
     };
     let half = 32 << 10;
     for (username, host, size, is_extended, is_served) in [
@@ -1272,12 +1277,22 @@ async fn a_connection_that_may_only_join_sends_little() {
         assert!(first.starts_with("HTTP/1.1 404 "), "{case}: {first}");
 
         // What was sent on the first channel still counts.
-        let second = Box::pin(until("a free channel", async || open().await.ok())).await;
+        let mut second = Box::pin(until("a free channel", async || open().await.ok())).await;
         if is_extended {
             second.extended_data_bytes(1, "x").await.expect("sent");
         }
+        let payload = if !is_served && !is_extended {
+            // Reach MAX_JOIN_DATA on channel 2, then send one incomplete byte on channel 3 so
+            // hyper cannot reply before Handler::data sees byte 65,537 and closes the session.
+            let answer = exchange(second.into_stream(), &request(half)).await;
+            assert!(answer.starts_with("HTTP/1.1 404 "), "{case}: {answer}");
+            second = Box::pin(until("a free channel", async || open().await.ok())).await;
+            String::from("G")
+        } else {
+            request(size)
+        };
         // Fails when the server has hung up already.
-        let _ = second.data_bytes(request(size)).await;
+        let _ = second.data_bytes(payload).await;
         let mut answer = String::new();
         let mut second = second.into_stream();
         let read = in_time(&case, second.read_to_string(&mut answer)).await;

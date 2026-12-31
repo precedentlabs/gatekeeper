@@ -1696,7 +1696,6 @@ pub mod tests {
 
     #[test]
     fn distinct_keys_on_same_shard_deduplicate_without_deadlock() {
-        let counters = Counters::default();
         let make_assigned = |provider| Assigned {
             provider,
             concurrency: NonZeroU32::new(2),
@@ -1708,10 +1707,13 @@ pub mod tests {
             ..assigned_without_limits()
         };
         // (a) Single shard: `own` single-key and `assigned` share shard `S` (`ShardGuards::Single`).
+        let counters_a = Counters::default();
         let own_key = block(0, ALONE);
-        let provider = provider_on_shard(&counters, counters.0.shard_index(own_key), true);
-        let assigned_key = Counted::Assigned { provider };
-        let assigned = make_assigned(provider);
+        let provider_a = provider_on_shard(&counters_a, counters_a.0.shard_index(own_key), true);
+        let assigned_key = Counted::Assigned {
+            provider: provider_a,
+        };
+        let assigned = make_assigned(provider_a);
         let mut single = direct(ALICE, GPT);
         let settings = &mut single.blocks[0].settings;
         settings.concurrency = Some(max(2));
@@ -1719,38 +1721,40 @@ pub mod tests {
         settings.budget = monthly_max(100);
         let single = compile(vec![single]);
         single
-            .admit(&counters, 1, FIRST, None, at(0))
+            .admit(&counters_a, 1, FIRST, None, at(0))
             .expect("admitted")
             .finish(spent(1, 0, 0), 80);
         let permit = single
-            .admit(&counters, 1, FIRST, Some(&assigned), at(0))
+            .admit(&counters_a, 1, FIRST, Some(&assigned), at(0))
             .expect("admitted");
-        assert_eq!(counters.running(own_key), 1);
-        assert_eq!(counters.running(assigned_key), 1);
+        assert_eq!(counters_a.running(own_key), 1);
+        assert_eq!(counters_a.running(assigned_key), 1);
         permit.finish(spent(7, 0, 0), 80);
-        assert_eq!(counters.running(own_key), 0);
-        assert_eq!(counters.running(assigned_key), 0);
-        assert_eq!(spent_of(&counters, own_key), spent(8, 0, 0));
-        assert_eq!(spent_of(&counters, assigned_key), spent(7, 0, 0));
-        assert_eq!(counters.recent(own_key, at(0)), 2);
-        assert_eq!(counters.recent(assigned_key, at(0)), 1);
+        assert_eq!(counters_a.running(own_key), 0);
+        assert_eq!(counters_a.running(assigned_key), 0);
+        assert_eq!(spent_of(&counters_a, own_key), spent(8, 0, 0));
+        assert_eq!(spent_of(&counters_a, assigned_key), spent(7, 0, 0));
+        assert_eq!(counters_a.recent(own_key, at(0)), 2);
+        assert_eq!(counters_a.recent(assigned_key, at(0)), 1);
         drop(
             single
-                .admit(&counters, 1, FIRST, Some(&assigned), at(0))
+                .admit(&counters_a, 1, FIRST, Some(&assigned), at(0))
                 .expect("admitted"),
         );
-        assert_eq!(counters.running(own_key), 0);
-        assert_eq!(counters.running(assigned_key), 0);
+        assert_eq!(counters_a.running(own_key), 0);
+        assert_eq!(counters_a.running(assigned_key), 0);
 
         // (b) Multi-shard with non-adjacent collision `[S, T, S]` in `lock_multi`.
+        let counters_b = Counters::default();
         let offset = (1..=4096)
             .find(|&id| {
-                counters.0.shard_index(block(id, ALONE))
-                    != counters.0.shard_index(block(id + 1, ALONE))
+                counters_b.0.shard_index(block(id, ALONE))
+                    != counters_b.0.shard_index(block(id + 1, ALONE))
             })
             .expect("distinct adjacent shards");
         let (multi_key, other_key) = (block(offset, ALONE), block(offset + 1, ALONE));
-        let multi_provider = provider_on_shard(&counters, counters.0.shard_index(multi_key), true);
+        let multi_provider =
+            provider_on_shard(&counters_b, counters_b.0.shard_index(multi_key), true);
         let multi_assigned_key = Counted::Assigned {
             provider: multi_provider,
         };
@@ -1761,20 +1765,20 @@ pub mod tests {
         multi.blocks[1].settings.rpm = Some(max(5));
         let multi = compile(vec![multi]);
         multi
-            .admit(&counters, 1, FIRST, None, at(0))
+            .admit(&counters_b, 1, FIRST, None, at(0))
             .expect("admitted")
             .finish(spent(2, 0, 0), 80);
         let permit = multi
-            .admit(&counters, 1, FIRST, Some(&multi_assigned), at(0))
+            .admit(&counters_b, 1, FIRST, Some(&multi_assigned), at(0))
             .expect("admitted");
-        assert_eq!(counters.running(multi_key), 1);
-        assert_eq!(counters.running(multi_assigned_key), 1);
+        assert_eq!(counters_b.running(multi_key), 1);
+        assert_eq!(counters_b.running(multi_assigned_key), 1);
         permit.finish(spent(3, 0, 0), 80);
-        assert_eq!(counters.running(multi_key), 0);
-        assert_eq!(counters.running(multi_assigned_key), 0);
-        assert_eq!(spent_of(&counters, multi_key), spent(5, 0, 0));
-        assert_eq!(spent_of(&counters, multi_assigned_key), spent(3, 0, 0));
-        assert_eq!(counters.recent(other_key, at(0)), 2);
-        assert_eq!(counters.recent(multi_assigned_key, at(0)), 1);
+        assert_eq!(counters_b.running(multi_key), 0);
+        assert_eq!(counters_b.running(multi_assigned_key), 0);
+        assert_eq!(spent_of(&counters_b, multi_key), spent(5, 0, 0));
+        assert_eq!(spent_of(&counters_b, multi_assigned_key), spent(3, 0, 0));
+        assert_eq!(counters_b.recent(other_key, at(0)), 2);
+        assert_eq!(counters_b.recent(multi_assigned_key, at(0)), 1);
     }
 }
