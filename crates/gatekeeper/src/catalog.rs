@@ -354,6 +354,41 @@ impl FromIterator<Model> for Catalog {
 }
 
 #[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    pub fn endpoint(url: &str) -> Endpoint {
+        Endpoint {
+            id: 1,
+            name: "ep".into(),
+            kind: Kind::OpenAi,
+            urls: EndpointUrls::new(url.parse().expect("valid url")),
+            credential: Credential::None,
+            apis: ApiSet::default(),
+            priority: 0,
+            weight: 1,
+            max_running: None,
+            enabled: true,
+        }
+    }
+
+    pub fn model(routes: Arc<[Route]>) -> Model {
+        Model {
+            id: 1,
+            provider_id: 1,
+            public_name: "m".into(),
+            display_name: "m".into(),
+            description: "".into(),
+            provider: "p".into(),
+            per_user_token: false,
+            prices: Prices::default(),
+            routes,
+            global: None,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

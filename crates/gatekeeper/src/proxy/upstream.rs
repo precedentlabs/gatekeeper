@@ -5,7 +5,7 @@ use std::{io, time::Duration};
 use gk_policy::Qos;
 use http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use reqwest::Response;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::{
     Operation,
@@ -22,6 +22,8 @@ use crate::{
     state::AppState,
 };
 
+/// Between sending a request and receiving response headers, and between non-empty body chunks.
+pub(super) const READ_TIMEOUT: Duration = Duration::from_mins(15);
 /// For all endpoints of a request together.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const MAX_ENDPOINTS: usize = 3;
@@ -144,18 +146,16 @@ async fn reach(
         })?
     };
     let route_url = endpoint.url(request.operation.route);
-    let with_query = request.query.map(|query| {
-        let mut url = route_url.clone();
-        url.set_query(Some(query));
-        url
-    });
-    let url = with_query.as_ref().unwrap_or(route_url);
     for is_retry in [false, true] {
         if is_retry {
             sleep(RETRY_PAUSE).await;
         }
+        let mut url = route_url.clone();
+        if let Some(query) = request.query {
+            url.set_query(Some(query));
+        }
         let outgoing = client
-            .post(url.clone())
+            .post(url)
             .headers(headers::to_upstream(
                 request.headers,
                 endpoint,
@@ -164,28 +164,33 @@ async fn reach(
             .header(CONTENT_TYPE, "application/json")
             .body(body.clone());
         meter.set_sent(true);
-        let (status, error) = match outgoing.send().await {
-            Ok(answer) => {
-                let status = answer.status();
-                let up = !is_down(status);
-                balancer.report_answer(endpoint.id, sharer, up, Instant::now());
-                if up {
-                    return Ok(Some(answer));
+        let (status, is_over, is_unreachable, cause) =
+            match timeout(READ_TIMEOUT, outgoing.send()).await {
+                Ok(Ok(answer)) => {
+                    let status = answer.status();
+                    let up = !is_down(status);
+                    balancer.report_answer(endpoint.id, sharer, up, Instant::now());
+                    if up {
+                        return Ok(Some(answer));
+                    }
+                    (Some(status.as_u16()), false, false, None)
                 }
-                (Some(status.as_u16()), None)
-            }
-            Err(error) => (None, Some(error)),
-        };
+                Ok(Err(error)) => {
+                    if error.is_builder() {
+                        meter.set_sent(false);
+                        // Escaped, it does not fit into an address any more.
+                        return Err(ApiError::InvalidRequest("The query is too long."));
+                    }
+                    (
+                        None,
+                        is_too_slow(&error),
+                        error.is_connect(),
+                        Some(cause(error)),
+                    )
+                }
+                Err(_elapsed) => (None, true, false, Some("request timed out".to_owned())),
+            };
         meter.set_sent(false);
-        if error.as_ref().is_some_and(reqwest::Error::is_builder) {
-            // Escaped, it does not fit into an address any more.
-            return Err(ApiError::InvalidRequest("The query is too long."));
-        }
-        let is_over = error.as_ref().is_some_and(is_too_slow);
-        // A connection that breaks later says little about the endpoint: some hang up on a body that
-        // is too large.
-        let is_unreachable = error.as_ref().is_some_and(reqwest::Error::is_connect);
-        let cause = error.map(cause);
         tracing::warn!(
             endpoint = endpoint.id,
             global = is_global,
@@ -272,5 +277,105 @@ mod tests {
         let error = request.send().await.expect_err("no answer");
         assert!(error.is_timeout() && !error.is_connect(), "{error:?}");
         assert!(!is_too_slow(&error), "{error:?}");
+    }
+
+    async fn accept_silently(
+        listener: TcpListener,
+        seen: std::sync::Arc<tokio::sync::Notify>,
+        stop: std::sync::Arc<tokio::sync::Notify>,
+    ) -> usize {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut streams = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let (mut stream, _) = tokio::select! {
+                () = stop.notified() => break,
+                accepted = listener.accept() => accepted.expect("accepts"),
+            };
+            let read = stream.read(&mut buf).await.expect("reads request");
+            assert!(read > 0);
+            streams.push(stream);
+            seen.notify_one();
+        }
+        streams.len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_head_timeout_returns_no_endpoint_without_retry() {
+        use std::sync::Arc;
+
+        use futures_util::FutureExt as _;
+        use tokio::sync::Notify;
+
+        use crate::catalog::{Api, testing};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let seen = Arc::new(Notify::new());
+        let stop = Arc::new(Notify::new());
+        let server = tokio::spawn(accept_silently(
+            listener,
+            Arc::clone(&seen),
+            Arc::clone(&stop),
+        ));
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let endpoint = Arc::new(testing::endpoint(&format!("http://{address}/v1")));
+        let route = Route {
+            endpoint,
+            upstream_name: "m".into(),
+        };
+        let model = Arc::new(testing::model(Arc::from([route])));
+        let operation = &super::super::OPERATIONS[0];
+        let mut meter =
+            super::super::meter::test_meter(Arc::clone(&state), Arc::clone(&model), operation)
+                .await;
+        let raw = Bytes::from_static(br#"{"model":"m"}"#);
+        let body = Body::parse(&raw, Api::Chat).expect("valid body");
+        let headers = HeaderMap::new();
+        let request = Outgoing {
+            model: &model,
+            token: None,
+            operation,
+            user: 1,
+            query: None,
+            headers: &headers,
+            body: &body,
+            body_bytes: raw.len(),
+            session: None,
+            forced: None,
+            arrived: Instant::now(),
+        };
+
+        let error = {
+            let mut fut = std::pin::pin!(reach(
+                &state,
+                &state.balancer,
+                &request,
+                &model.routes[0],
+                &mut meter,
+            ));
+            tokio::select! {
+                result = &mut fut => panic!("reach ended before READ_TIMEOUT: {result:?}"),
+                () = seen.notified() => {}
+            }
+
+            // Just before READ_TIMEOUT the request is still in flight.
+            tokio::time::advance(READ_TIMEOUT.saturating_sub(Duration::from_secs(1))).await;
+            assert!(fut.as_mut().now_or_never().is_none());
+
+            // At READ_TIMEOUT it fails with NoEndpoint after a single attempt.
+            tokio::time::advance(Duration::from_secs(1)).await;
+            fut.await.expect_err("expected timeout")
+        };
+        assert!(matches!(error, ApiError::NoEndpoint), "{error:?}");
+        assert!(!meter.is_sent());
+
+        stop.notify_one();
+        assert_eq!(server.await.expect("server task"), 1);
     }
 }

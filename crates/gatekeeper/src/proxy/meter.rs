@@ -5,7 +5,7 @@ use std::{
     io, mem,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use http::{
 };
 use hyper::body::{Body, Frame};
 use jiff::Timestamp;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 use super::{
     Operation,
@@ -153,6 +153,11 @@ impl Meter {
         self.is_sent = is_sent;
     }
 
+    #[cfg(test)]
+    pub(super) const fn is_sent(&self) -> bool {
+        self.is_sent
+    }
+
     /// The client gets `error` instead of an answer.
     pub(super) const fn fail(&mut self, error: &ApiError) {
         let (status, code) = error.status_and_code();
@@ -192,6 +197,7 @@ impl Meter {
             upstream,
             format,
             ready: VecDeque::new(),
+            idle: IdleTimer::new(upstream::READ_TIMEOUT),
             meter: self,
         }));
         *response.status_mut() = head.status;
@@ -308,12 +314,47 @@ impl Drop for Meter {
     }
 }
 
+/// Lazily armed idle deadline: allocates no [`Sleep`] until `upstream` returns `Poll::Pending`.
+struct IdleTimer {
+    deadline: Instant,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl IdleTimer {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            sleep: None,
+        }
+    }
+
+    fn reset(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
+    }
+
+    fn poll_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        loop {
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(self.deadline)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return false;
+            }
+            if Instant::now() >= self.deadline {
+                return true;
+            }
+            sleep.as_mut().reset(self.deadline);
+        }
+    }
+}
+
 /// Passes the answer on as it arrives, while the meter reads along.
 struct MeteredBody {
     upstream: reqwest::Body,
     format: Format,
     /// Pieces to forward next.
     ready: VecDeque<Bytes>,
+    idle: IdleTimer,
     /// Declared last: the request to the upstream ends before its slot is free.
     meter: Meter,
 }
@@ -342,7 +383,9 @@ impl MeteredBody {
             }
             Format::Held(held) => {
                 let answer = JsonAnswer::filtered(held, &chunk);
-                self.ready.push_back(mem::take(held).into());
+                if !held.is_empty() {
+                    self.ready.push_back(mem::take(held).into());
+                }
                 self.format = Format::Json(answer);
             }
             Format::Events(framer) => framer.read(&chunk, |data| _ = meter.read(data)),
@@ -368,18 +411,13 @@ impl MeteredBody {
     fn receive(&mut self, next: Option<reqwest::Result<Frame<Bytes>>>) -> io::Result<()> {
         let frame = match next.transpose() {
             Ok(frame) => frame,
-            Err(error) => {
-                let endpoint = self.meter.endpoint();
-                let (endpoint, global) = endpoint.map(|key| (key.id, key.global)).unzip();
-                let cause = upstream::cause(error);
-                tracing::warn!(endpoint, global, cause, "an answer broke off");
-                self.meter.is_ended = true;
-                self.meter.error_code = Some("upstream_disconnected");
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
+            Err(error) => return Err(self.abort(&upstream::cause(error))),
         };
         let is_last = frame.is_none();
         if let Some(Ok(chunk)) = frame.map(Frame::into_data) {
+            if !chunk.is_empty() {
+                self.idle.reset(upstream::READ_TIMEOUT);
+            }
             self.read(chunk);
         }
         // hyper does not ask again after the last byte of a known length.
@@ -389,29 +427,38 @@ impl MeteredBody {
         Ok(())
     }
 
+    fn abort(&mut self, cause: &str) -> io::Error {
+        let endpoint = self.meter.endpoint();
+        let (endpoint, global) = endpoint.map(|key| (key.id, key.global)).unzip();
+        tracing::warn!(endpoint, global, cause, "an answer broke off");
+        self.meter.is_ended = true;
+        self.meter.error_code = Some("upstream_disconnected");
+        io::ErrorKind::ConnectionAborted.into()
+    }
+
     fn end(&mut self) {
         let meter = &mut self.meter;
         meter.is_ended = true;
-        match &mut self.format {
+        match mem::replace(&mut self.format, Format::Unread) {
             Format::Json(answer) => _ = meter.read(answer.as_bytes()),
             Format::Held(held) => {
-                let answer = match meter.edit(held, false) {
+                let answer = match meter.edit(&held, false) {
                     Edit::Replace(data) => data,
-                    Edit::Keep | Edit::Hide => mem::take(held),
+                    Edit::Keep | Edit::Hide => held,
                 };
                 self.ready.push_back(answer.into());
             }
-            Format::Events(framer) => {
+            Format::Events(mut framer) => {
                 framer.finish(|data| {
                     meter.read(data);
                     Edit::Keep
                 });
             }
             Format::Edited {
-                framer,
+                mut framer,
                 hides_usage,
             } => {
-                let rest = framer.finish(|data| meter.edit(data, *hides_usage));
+                let rest = framer.finish(|data| meter.edit(data, hides_usage));
                 self.ready.extend(rest);
             }
             Format::Unread => {}
@@ -440,7 +487,13 @@ impl Body for MeteredBody {
             if this.meter.is_ended {
                 return Poll::Ready(None);
             }
-            let next = ready!(Pin::new(&mut this.upstream).poll_frame(cx));
+            let next = match Pin::new(&mut this.upstream).poll_frame(cx) {
+                Poll::Ready(next) => next,
+                Poll::Pending if this.idle.poll_expired(cx) => {
+                    return Poll::Ready(Some(Err(this.abort("response body timed out"))));
+                }
+                Poll::Pending => return Poll::Pending,
+            };
             if let Err(error) = this.receive(next) {
                 return Poll::Ready(Some(Err(error)));
             }
@@ -580,6 +633,9 @@ impl JsonFilter {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) use self::tests::test_meter;
 
 #[cfg(test)]
 mod tests {
@@ -800,23 +856,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn format_held_overflow_forwards_and_filters() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = crate::server::testing::state(&dir);
+    pub(in crate::proxy) async fn test_meter(
+        state: Arc<AppState>,
+        model: Arc<Model>,
+        operation: &'static Operation,
+    ) -> Meter {
         let place = state.proxy.records.reserve().await.expect("place");
-        let model = Arc::new(Model {
-            id: 1,
-            provider_id: 1,
-            public_name: "m".into(),
-            display_name: "m".into(),
-            description: "".into(),
-            provider: "p".into(),
-            per_user_token: false,
-            prices: crate::prices::Prices::default(),
-            routes: Arc::from([]),
-            global: None,
-        });
         let identity = Identity {
             realm: state.realm,
             user_id: 1,
@@ -828,27 +873,70 @@ mod tests {
             ip: [192, 0, 2, 1].into(),
             ip_str: "192.0.2.1".into(),
         };
-        let meter = Meter::new(
+        Meter::new(
             state,
             place,
             Admitted {
                 identity,
                 model,
-                operation: &super::super::OPERATIONS[2],
+                operation,
                 permit: None,
                 now: Timestamp::UNIX_EPOCH,
                 arrived: Instant::now(),
                 request_bytes: 0,
                 user_agent: None,
             },
-        );
-        let mut body = MeteredBody {
-            upstream: reqwest::Body::from(Vec::new()),
-            format: Format::Held(Vec::new()),
-            ready: VecDeque::new(),
-            meter,
-        };
+        )
+    }
 
+    async fn test_body(
+        state: Arc<AppState>,
+        upstream: reqwest::Body,
+        format: Format,
+    ) -> MeteredBody {
+        let model = Arc::new(crate::catalog::testing::model(Arc::from([])));
+        let meter = test_meter(state, model, &super::super::OPERATIONS[2]).await;
+        MeteredBody {
+            upstream,
+            format,
+            ready: VecDeque::new(),
+            idle: IdleTimer::new(upstream::READ_TIMEOUT),
+            meter,
+        }
+    }
+
+    #[tokio::test]
+    async fn format_held_overflow_forwards_and_filters() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+
+        // A single chunk over MAX_KEPT must not push an empty leading Bytes frame.
+        let mut single = test_body(
+            Arc::clone(&state),
+            reqwest::Body::from(Vec::new()),
+            Format::Held(Vec::new()),
+        )
+        .await;
+        let big = Bytes::from(format!(
+            r#"{{"usage":{{"x":3}},"b64":"{}"}}"#,
+            "a".repeat(MAX_KEPT)
+        ));
+        single.read(big.clone());
+        assert_eq!(single.ready.len(), 1);
+        assert_eq!(single.ready.pop_front().as_ref(), Some(&big));
+        let Format::Json(answer) = &single.format else {
+            panic!("expected Format::Json after single-chunk overflow");
+        };
+        assert_filtered_cap(answer);
+        assert_eq!(answer.as_bytes(), br#"{"usage":{"x":3},"b64":null}"#);
+
+        // Two-chunk overflow forwards the held bytes followed by the overflowing chunk.
+        let mut body = test_body(
+            state,
+            reqwest::Body::from(Vec::new()),
+            Format::Held(Vec::new()),
+        )
+        .await;
         let held = Bytes::from(format!(
             r#"{{"usage":{{"x":3}},"b64":"{}"#,
             "a".repeat(200_000)
@@ -869,5 +957,119 @@ mod tests {
         };
         assert_filtered_cap(answer);
         assert_eq!(answer.as_bytes(), br#"{"usage":{"x":3},"b64":null}"#);
+    }
+
+    struct Owned {
+        _guard: Arc<()>,
+    }
+
+    impl AsRef<[u8]> for Owned {
+        fn as_ref(&self) -> &[u8] {
+            br#"{"usage":{"total_tokens":1}}"#
+        }
+    }
+
+    #[tokio::test]
+    async fn format_json_drops_buffer_on_end_before_body_drops() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let guard = Arc::new(());
+        let mut body = test_body(
+            state,
+            reqwest::Body::from(Vec::new()),
+            Format::Json(JsonAnswer::default()),
+        )
+        .await;
+        body.read(Bytes::from_owner(Owned {
+            _guard: Arc::clone(&guard),
+        }));
+        // Release the outbound copy so only Format::Json retains the allocation.
+        body.ready.pop_front().expect("forwarded chunk");
+        assert_eq!(Arc::strong_count(&guard), 2);
+
+        body.end();
+        assert!(matches!(body.format, Format::Unread));
+        assert_eq!(Arc::strong_count(&guard), 1);
+    }
+
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timer_arms_lazily_ignores_empty_frames_and_aborts_after_silence() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use futures_util::stream;
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let (tx, rx) = mpsc::channel::<reqwest::Result<Bytes>>(4);
+        let upstream = reqwest::Body::wrap_stream(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let mut body = test_body(state, upstream, Format::Unread).await;
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+
+        // Chunk at t=0 arrives immediately without boxing a Sleep.
+        tx.send(Ok(Bytes::from_static(b"a"))).await.expect("sent");
+        let first = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(
+            matches!(first, Poll::Ready(Some(Ok(frame))) if frame.data_ref() == Some(&Bytes::from_static(b"a")))
+        );
+        assert!(body.idle.sleep.is_none());
+
+        // First Pending at t=0 lazily arms Sleep for 15m.
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        assert!(body.idle.sleep.is_some());
+
+        // Non-empty chunk at t=10m extends deadline to 25m without touching the armed Sleep.
+        tokio::time::advance(Duration::from_mins(10)).await;
+        tx.send(Ok(Bytes::from_static(b"b"))).await.expect("sent");
+        let second = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(
+            matches!(second, Poll::Ready(Some(Ok(frame))) if frame.data_ref() == Some(&Bytes::from_static(b"b")))
+        );
+
+        // Empty frame at t=12m must not extend deadline beyond 25m.
+        tokio::time::advance(Duration::from_mins(2)).await;
+        tx.send(Ok(Bytes::new())).await.expect("sent");
+        let empty = Pin::new(&mut body).poll_frame(&mut cx);
+        assert!(
+            matches!(empty, Poll::Ready(Some(Ok(frame))) if frame.data_ref().is_some_and(Bytes::is_empty))
+        );
+        // Re-register waker on rx and Sleep(15m), then clear flag so t=15m proves Sleep fired.
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        flag.0.store(false, Ordering::Release);
+
+        // At t=15m the original Sleep fires, sees deadline=25m, and re-arms without aborting.
+        tokio::time::advance(Duration::from_mins(3)).await;
+        assert!(flag.0.swap(false, Ordering::AcqRel));
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        assert!(!body.meter.is_ended);
+        assert_eq!(body.meter.error_code, None);
+
+        // Just before t=25m the re-armed timer has not woken or aborted.
+        tokio::time::advance(Duration::from_secs(9 * 60 + 59)).await;
+        assert!(!flag.0.load(Ordering::Acquire));
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        assert!(!body.meter.is_ended);
+
+        // At t=25m the re-armed timer wakes the waker and aborts with upstream_disconnected.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(flag.0.load(Ordering::Acquire));
+        let Poll::Ready(Some(Err(error))) = Pin::new(&mut body).poll_frame(&mut cx) else {
+            panic!("expected idle timeout error at 25m");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(body.meter.is_ended);
+        assert_eq!(body.meter.error_code, Some("upstream_disconnected"));
     }
 }

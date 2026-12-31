@@ -934,14 +934,14 @@ pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
-pub struct Upstreams { any: reqwest::Client, public: reqwest::Client }
+pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 sharded clients each, round-robin
 impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<&reqwest::Client, NotPublic>; }
 ```
 
 Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.
 
 - So `client()` calls `public_ip::check_url` for a literal, and the resolver filters names. Both request sites go through it: `proxy/upstream.rs` and `discovery.rs`.
-- **Reuse after the switch:** two clients have two pools. The public one never opened a private connection, so nothing needs flushing. Running requests finish.
+- **Reuse after the switch:** `any` and `public` have separate client pools. The public one never opened a private connection, so nothing needs flushing. Running requests finish.
 - **IPv4 refused:** 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/3, and 168.63.129.16 (Azure's host service).
 - **IPv6:** only 2000::/3, without 2001::/23, 2001:db8::/32, 2002::/16 (6to4) and 3fff::/20. IPv4-mapped and 64:ff9b::/96 are judged by the IPv4 address inside; 64:ff9b:1::/48 is refused.
 
