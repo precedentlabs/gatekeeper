@@ -18,7 +18,7 @@ use zstd_safe::{
 };
 
 /// Fast compression level with strong ratio on JSON, code and SSE framing.
-pub const STREAM_LEVEL: i32 = 3;
+pub const STREAM_LEVEL: i32 = 1;
 /// 128 KiB sliding window per direction; bounds per-channel encoder and decoder memory.
 pub const STREAM_WINDOW_LOG: u32 = 17;
 
@@ -539,6 +539,11 @@ mod tests {
             let wire = RecordStream::from_bytes(Vec::new());
             let mut writer = ZstdStream::new(wire).expect("writer");
             writer.write_all(&payload).await.expect(name);
+            let encoder_size = writer.encoder.sizeof();
+            assert!(
+                payload.len() <= 128 * 1024 || (128 * 1024..1_100_000).contains(&encoder_size),
+                "{name}: expected initialized level-1 CCtx size in 128 KiB..1.1 MB, got {encoder_size}"
+            );
             writer.shutdown().await.expect(name);
             let compressed = writer.inner.buf;
             assert!(

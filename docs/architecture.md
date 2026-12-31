@@ -41,7 +41,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
-| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=3`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
+| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
