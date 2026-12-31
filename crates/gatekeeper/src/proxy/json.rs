@@ -1,5 +1,10 @@
-//! Shared RFC 8259 lexical scanning, container nesting, and value skipping for [`super::body`] and
-//! [`super::usage`].
+//! Shared RFC 8259 lexical scanning, container nesting, and value skipping for [`super::body`],
+//! [`super::session_key`], and [`super::usage`].
+
+use std::ops::ControlFlow;
+
+/// Depth cap for [`skip_value`] on hot paths; deeper valid values fall back to `serde_json`.
+pub(super) const MAX_SKIP_DEPTH: u32 = 64;
 
 /// Advances past RFC 8259 whitespace (`SP`, `HT`, `LF`, `CR`).
 pub(super) fn skip_ws(bytes: &[u8], pos: &mut usize) {
@@ -109,6 +114,57 @@ fn consume_digits(bytes: &[u8], pos: &mut usize) {
     while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
         *pos += 1;
     }
+}
+
+/// Iterates elements of a JSON array or object between `open` and `close`, calling `on_item` at
+/// the start of each item until `close` or `ControlFlow::Break(())`.
+pub(super) fn scan_delimited(
+    bytes: &[u8],
+    pos: &mut usize,
+    open: u8,
+    close: u8,
+    mut on_item: impl FnMut(&mut usize) -> Option<ControlFlow<()>>,
+) -> Option<()> {
+    skip_ws(bytes, pos);
+    if bytes.get(*pos) != Some(&open) {
+        return None;
+    }
+    *pos += 1;
+    let mut first = true;
+    loop {
+        skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&close) {
+            *pos += 1;
+            return Some(());
+        }
+        if !first {
+            if bytes.get(*pos) != Some(&b',') {
+                return None;
+            }
+            *pos += 1;
+            skip_ws(bytes, pos);
+        }
+        first = false;
+        if on_item(pos)?.is_break() {
+            return Some(());
+        }
+    }
+}
+
+/// Parses an unescaped JSON object key followed by `:` and optional whitespace, returning the raw
+/// unquoted key bytes.
+pub(super) fn scan_plain_key<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let ((start, end), has_escape) = parse_string(bytes, pos)?;
+    if has_escape {
+        return None;
+    }
+    skip_ws(bytes, pos);
+    if bytes.get(*pos) != Some(&b':') {
+        return None;
+    }
+    *pos += 1;
+    skip_ws(bytes, pos);
+    bytes.get(start + 1..end - 1)
 }
 
 /// Advances past `literal` if it appears at `*pos`.

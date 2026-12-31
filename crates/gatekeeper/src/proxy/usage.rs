@@ -1,6 +1,6 @@
 //! Reads the tokens a request used from what the upstream answers, or estimates them.
 
-use std::{fmt, marker::PhantomData};
+use std::{fmt, marker::PhantomData, ops::ControlFlow};
 
 use serde::{
     Deserialize, Deserializer,
@@ -10,8 +10,6 @@ use serde_json::value::RawValue;
 
 use super::json;
 use crate::{catalog::Api, prices::Usage};
-
-const MAX_SKIP_DEPTH: u32 = 64;
 
 /// Collects the usage of one answer.
 pub struct UsageReader {
@@ -353,53 +351,13 @@ impl<'a> FastParser<'a> {
         (self.pos == self.bytes.len()).then_some(())
     }
 
-    fn expect_byte(&mut self, expected: u8) -> Option<()> {
-        json::skip_ws(self.bytes, &mut self.pos);
-        if self.bytes.get(self.pos) != Some(&expected) {
-            return None;
-        }
-        self.pos += 1;
-        Some(())
-    }
-
     fn try_null(&mut self) -> bool {
         json::skip_ws(self.bytes, &mut self.pos);
         json::skip_literal(self.bytes, &mut self.pos, b"null").is_some()
     }
 
     fn skip_unknown(&mut self) -> Option<()> {
-        json::skip_value(self.bytes, &mut self.pos, MAX_SKIP_DEPTH)
-    }
-
-    fn parse_plain_key(&mut self) -> Option<&'a [u8]> {
-        let ((start, end), has_escape) = json::parse_string(self.bytes, &mut self.pos)?;
-        if has_escape {
-            return None;
-        }
-        self.bytes.get(start + 1..end - 1)
-    }
-
-    fn parse_delimited(
-        &mut self,
-        open: u8,
-        close: u8,
-        mut on_item: impl FnMut(&mut Self) -> Option<()>,
-    ) -> Option<()> {
-        self.expect_byte(open)?;
-        let mut first = true;
-        loop {
-            json::skip_ws(self.bytes, &mut self.pos);
-            if self.bytes.get(self.pos) == Some(&close) {
-                self.pos += 1;
-                return Some(());
-            }
-            if !first {
-                self.expect_byte(b',')?;
-                json::skip_ws(self.bytes, &mut self.pos);
-            }
-            first = false;
-            on_item(self)?;
-        }
+        json::skip_value(self.bytes, &mut self.pos, json::MAX_SKIP_DEPTH)
     }
 
     fn parse_object<T: Default>(
@@ -408,11 +366,13 @@ impl<'a> FastParser<'a> {
     ) -> Option<T> {
         let mut out = T::default();
         let mut seen = 0u8;
-        self.parse_delimited(b'{', b'}', |this| {
-            let key = this.parse_plain_key()?;
-            this.expect_byte(b':')?;
-            json::skip_ws(this.bytes, &mut this.pos);
-            on_field(this, &mut out, key, &mut seen)
+        let bytes = self.bytes;
+        json::scan_delimited(bytes, &mut self.pos, b'{', b'}', |pos| {
+            let key = json::scan_plain_key(bytes, pos)?;
+            let mut nested = Self::new(bytes, *pos);
+            on_field(&mut nested, &mut out, key, &mut seen)?;
+            *pos = nested.pos;
+            Some(ControlFlow::Continue(()))
         })?;
         Some(out)
     }
@@ -440,11 +400,14 @@ impl<'a> FastParser<'a> {
             return Some(());
         }
         let mut total = Total::default();
-        self.parse_delimited(b'[', b']', |this| {
-            let item = parse_item(this)?;
+        let bytes = self.bytes;
+        json::scan_delimited(bytes, &mut self.pos, b'[', b']', |pos| {
+            let mut nested = Self::new(bytes, *pos);
+            let item = parse_item(&mut nested)?;
+            *pos = nested.pos;
             total.count += 1;
             total.text_bytes += item.into().0;
-            Some(())
+            Some(ControlFlow::Continue(()))
         })?;
         *slot = R::from(total);
         Some(())
