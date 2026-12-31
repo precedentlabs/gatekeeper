@@ -121,6 +121,7 @@ None. The pinned seams below take its place.
 | `hours.rs` | Opening hours in words |
 | `proxy.rs` | `/v1` routes and orchestration |
 | `proxy/body.rs` | Top-level rewrite |
+| `proxy/json.rs` | Shared RFC 8259 scanning, container nesting, and value skipping for `body` and `usage` |
 | `proxy/headers.rs` | Request/response header filters |
 | `proxy/session_key.rs` | Session key |
 | `proxy/balance.rs` | Pins, in-flight, health |

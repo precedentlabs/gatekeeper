@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize as _, Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::value::RawValue;
 
+use super::json::{Expect, Nesting, parse_number, parse_string, skip_literal, skip_ws};
 use crate::{catalog::Api, error::ApiError};
 
 /// About the nesting `serde_json` itself accepts. It skips nested values without counting, but the
@@ -576,8 +577,7 @@ struct Parser<'a> {
     json: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    depth: u32,
-    is_object: u128,
+    nesting: Nesting,
     /// The level that a value being passed over is in.
     free_in: Option<u32>,
     objects: OpenObjects,
@@ -597,15 +597,6 @@ struct Parser<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Expect {
-    ObjectKeyOrEnd,
-    ObjectKey,
-    ArrayValueOrEnd,
-    Value,
-    CommaOrEnd,
-}
-
-#[derive(Clone, Copy)]
 enum TopKey {
     None,
     Model,
@@ -620,8 +611,7 @@ impl<'a> Parser<'a> {
             json,
             bytes: json.as_bytes(),
             pos: 0,
-            depth: 0,
-            is_object: 0,
+            nesting: Nesting::default(),
             free_in: None,
             objects: OpenObjects::default(),
             top_fields: 0,
@@ -640,12 +630,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    const fn is_current_object(&self) -> bool {
-        self.depth > 0 && (self.is_object & (1u128 << (self.depth - 1))) != 0
-    }
-
     const fn in_stream_options_object(&self) -> bool {
-        self.depth == 2
+        self.nesting.depth() == 2
             && matches!(self.pending_top, TopKey::StreamOptions)
             && matches!(self.options.kind, OptionsKind::Object)
     }
@@ -658,7 +644,7 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         self.pos += 1;
         let mut expect = self.open_container(b'{', start)?;
-        while self.depth > 0 {
+        while self.nesting.depth() > 0 {
             skip_ws(self.bytes, &mut self.pos);
             let Some(&byte) = self.bytes.get(self.pos) else {
                 return Err(NOT_AN_OBJECT);
@@ -685,34 +671,32 @@ impl<'a> Parser<'a> {
 
     const fn step_comma(&mut self) -> Expect {
         self.pos += 1;
-        if self.is_current_object() {
-            Expect::ObjectKey
-        } else {
-            Expect::Value
-        }
+        self.nesting.comma()
     }
 
     fn parse_key(&mut self) -> Result<(), ApiError> {
-        if self.depth == 1 {
+        let depth = self.nesting.depth();
+        if depth == 1 {
             if self.top_fields == MAX_FIELDS {
                 return Err(TOO_MANY_FIELDS);
             }
             self.top_fields += 1;
         }
-        let ((start, end), has_escape) = parse_string(self.bytes, &mut self.pos)?;
+        let ((start, end), has_escape) =
+            parse_string(self.bytes, &mut self.pos).ok_or(NOT_AN_OBJECT)?;
         skip_ws(self.bytes, &mut self.pos);
         if self.bytes.get(self.pos) != Some(&b':') {
             return Err(NOT_AN_OBJECT);
         }
         self.pos += 1;
-        if self.depth == 1 {
+        if depth == 1 {
             self.handle_top_key(start, end, has_escape)?;
         } else if self.in_stream_options_object() {
             self.handle_options_key(start, end, has_escape)?;
         } else if self.free_in.is_none() {
             let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
             let key = unescaped(raw, has_escape)?;
-            self.pending_value = self.objects.add_key(&key, self.depth);
+            self.pending_value = self.objects.add_key(&key, depth);
         }
         Ok(())
     }
@@ -798,7 +782,8 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         match self.bytes.get(start) {
             Some(b'"') => {
-                let ((from, to), has_escape) = parse_string(self.bytes, &mut self.pos)?;
+                let ((from, to), has_escape) =
+                    parse_string(self.bytes, &mut self.pos).ok_or(NOT_AN_OBJECT)?;
                 let pending = std::mem::replace(&mut self.pending_value, Value::Searched);
                 if let Value::Type { unique } = pending {
                     let raw = self.json.get(from..to).ok_or(NOT_AN_OBJECT)?;
@@ -813,7 +798,7 @@ impl<'a> Parser<'a> {
             }
             Some(b'-' | b'0'..=b'9') => {
                 self.pending_value = Value::Searched;
-                parse_number(self.bytes, &mut self.pos)?;
+                parse_number(self.bytes, &mut self.pos).ok_or(NOT_AN_OBJECT)?;
                 self.record_primitive_value(start, self.pos, false);
                 Ok(Expect::CommaOrEnd)
             }
@@ -825,18 +810,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_literal(&mut self, literal: &[u8], start: usize) -> Result<Expect, ApiError> {
-        let rest = self.bytes.get(start..).ok_or(NOT_AN_OBJECT)?;
-        if !rest.starts_with(literal) {
-            return Err(NOT_AN_OBJECT);
-        }
+        skip_literal(self.bytes, &mut self.pos, literal).ok_or(NOT_AN_OBJECT)?;
         self.pending_value = Value::Searched;
-        self.pos += literal.len();
         self.record_primitive_value(start, self.pos, false);
         Ok(Expect::CommaOrEnd)
     }
 
     fn record_primitive_value(&mut self, start: usize, end: usize, escaped: bool) {
-        if self.depth == 1 {
+        if self.nesting.depth() == 1 {
             self.record_top_value(start, end, escaped);
         } else if self.in_stream_options_object() {
             self.options.record_value(start, end);
@@ -845,52 +826,44 @@ impl<'a> Parser<'a> {
 
     const fn open_container(&mut self, byte: u8, start: usize) -> Result<Expect, ApiError> {
         let pending = std::mem::replace(&mut self.pending_value, Value::Searched);
-        if self.depth == MAX_DEPTH {
+        let depth = self.nesting.depth();
+        let Some(expect) = self.nesting.open(byte == b'{', MAX_DEPTH) else {
             return Err(TOO_DEEP);
-        }
-        if self.depth == 1 {
+        };
+        if depth == 1 {
             self.top_value_start = start;
             if matches!(self.pending_top, TopKey::StreamOptions) {
                 self.options.record_open(byte);
             }
-        } else if self.in_stream_options_object() {
+        } else if depth == 2
+            && matches!(self.pending_top, TopKey::StreamOptions)
+            && matches!(self.options.kind, OptionsKind::Object)
+        {
             self.options.val_start = start;
         }
-        self.objects.open(self.depth);
+        self.objects.open(depth);
         if matches!(pending, Value::Free) || matches!(pending, Value::Input) && byte == b'{' {
-            self.free_in = Some(self.depth);
+            self.free_in = Some(depth);
         }
-        let bit = 1u128 << self.depth;
-        if byte == b'{' {
-            self.is_object |= bit;
-            self.depth += 1;
-            Ok(Expect::ObjectKeyOrEnd)
-        } else {
-            self.is_object &= !bit;
-            self.depth += 1;
-            Ok(Expect::ArrayValueOrEnd)
-        }
+        Ok(expect)
     }
 
     fn step_close(&mut self, byte: u8) -> Result<Expect, ApiError> {
         self.pos += 1;
-        let expect_object = byte == b'}';
-        if self.is_current_object() != expect_object {
-            return Err(NOT_AN_OBJECT);
-        }
-        self.depth -= 1;
-        if self.objects.has_model & !self.objects.is_past_call & (1u128 << self.depth) != 0 {
+        let expect = self.nesting.close(byte == b'}').ok_or(NOT_AN_OBJECT)?;
+        let depth = self.nesting.depth();
+        if self.objects.has_model & !self.objects.is_past_call & (1u128 << depth) != 0 {
             return Err(ApiError::UnsupportedParameter(NESTED_MODEL));
         }
-        self.free_in = self.free_in.filter(|&level| level != self.depth);
-        if self.depth == 2 && self.in_stream_options_object() {
+        self.free_in = self.free_in.filter(|&level| level != depth);
+        if depth == 2 && self.in_stream_options_object() {
             self.options.record_value(self.options.val_start, self.pos);
-        } else if self.depth == 1 {
+        } else if depth == 1 {
             self.record_top_value(self.top_value_start, self.pos, false);
-        } else if self.depth == 0 {
+        } else if depth == 0 {
             self.root_close = self.pos - 1;
         }
-        Ok(Expect::CommaOrEnd)
+        Ok(expect)
     }
 
     fn record_top_value(&mut self, start: usize, end: usize, escaped: bool) {
@@ -1022,118 +995,6 @@ impl OpenObjects {
             self.is_past_call |= unique;
         }
         Ok(())
-    }
-}
-
-/// Advances past RFC 8259 whitespace (`SP`, `HT`, `LF`, `CR`).
-fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-        *pos += 1;
-    }
-}
-
-/// Parses and validates an RFC 8259 string, returning its quoted byte span and whether it
-/// contained any backslash escape.
-fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<((usize, usize), bool), ApiError> {
-    let start = *pos;
-    *pos += 1;
-    let mut has_escape = false;
-    while let Some(rest) = bytes.get(*pos..) {
-        let Some(offset) = memchr::memchr2(b'"', b'\\', rest) else {
-            return Err(NOT_AN_OBJECT);
-        };
-        let Some(before) = rest.get(..offset) else {
-            return Err(NOT_AN_OBJECT);
-        };
-        if has_control_byte(before) {
-            return Err(NOT_AN_OBJECT);
-        }
-        *pos += offset;
-        match rest.get(offset) {
-            Some(&b'"') => {
-                *pos += 1;
-                return Ok(((start, *pos), has_escape));
-            }
-            Some(&b'\\') => {
-                has_escape = true;
-                *pos += 1;
-                skip_escape(bytes, pos)?;
-            }
-            _ => return Err(NOT_AN_OBJECT),
-        }
-    }
-    Err(NOT_AN_OBJECT)
-}
-
-fn has_control_byte(bytes: &[u8]) -> bool {
-    let (chunks, remainder) = bytes.as_chunks::<16>();
-    for chunk in chunks {
-        let mut bad = false;
-        for &byte in chunk {
-            bad |= byte < 0x20;
-        }
-        if bad {
-            return true;
-        }
-    }
-    remainder.iter().any(|&byte| byte < 0x20)
-}
-
-fn skip_escape(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
-    match bytes.get(*pos) {
-        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
-            *pos += 1;
-            Ok(())
-        }
-        Some(b'u') => {
-            let Some(hex) = bytes.get(*pos + 1..).and_then(|rest| rest.get(..4)) else {
-                return Err(NOT_AN_OBJECT);
-            };
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return Err(NOT_AN_OBJECT);
-            }
-            *pos += 5;
-            Ok(())
-        }
-        _ => Err(NOT_AN_OBJECT),
-    }
-}
-
-fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
-    if bytes.get(*pos) == Some(&b'-') {
-        *pos += 1;
-    }
-    match bytes.get(*pos) {
-        Some(b'0') => *pos += 1,
-        Some(b'1'..=b'9') => {
-            *pos += 1;
-            consume_digits(bytes, pos);
-        }
-        _ => return Err(NOT_AN_OBJECT),
-    }
-    if bytes.get(*pos) == Some(&b'.') {
-        *pos += 1;
-        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            return Err(NOT_AN_OBJECT);
-        }
-        consume_digits(bytes, pos);
-    }
-    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
-        *pos += 1;
-        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
-            *pos += 1;
-        }
-        if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-            return Err(NOT_AN_OBJECT);
-        }
-        consume_digits(bytes, pos);
-    }
-    Ok(())
-}
-
-fn consume_digits(bytes: &[u8], pos: &mut usize) {
-    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
-        *pos += 1;
     }
 }
 
