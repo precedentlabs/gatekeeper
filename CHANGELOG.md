@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Sharded the endpoint balancer per provider with linearizable outside-lock session-pin lookups and wakes, and stopped queue scans after refilling a single freed slot, cutting ~6.5% CPU cycles/request, ~42% context switches, and ~37% p99 latency under queued contention (+13.6% RPS) while keeping providers independent under load.
 - Batched usage-record database writes with a 5 ms coalescing window and WAL `synchronous = NORMAL` for usage batches (keeping `synchronous = FULL` for all admin, key, policy, and audit changes), cutting database-writer CPU by 40%–70%.
 
+### Security
+
+- Prevented lone UTF-16 surrogate escapes in nested JSON `type` values (such as `"openrouter:advisor\uD800"`) from collapsing to an empty string and bypassing the `openrouter:` server-tool check, while bounding escaped nested-name decoding to a short fixed prefix.
+
 ## [0.3.0] - 2026-12-30
 
 ### Changed

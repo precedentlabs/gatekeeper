@@ -380,7 +380,7 @@ fn splice_raw(
 fn write_json_string(out: &mut Vec<u8>, value: &str) -> Result<(), ApiError> {
     if value
         .bytes()
-        .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+        .any(|byte| byte < 0x20 || byte == b'"' || byte == b'\\')
     {
         serde_json::to_writer(out, value).map_err(anyhow::Error::from)?;
     } else {
@@ -711,7 +711,7 @@ impl<'a> Parser<'a> {
             self.handle_options_key(start, end, has_escape)?;
         } else if self.free_in.is_none() {
             let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
-            let key = unescaped(raw, has_escape);
+            let key = unescaped(raw, has_escape)?;
             self.pending_value = self.objects.add_key(&key, self.depth);
         }
         Ok(())
@@ -1013,7 +1013,7 @@ impl OpenObjects {
 
     /// Notes the value of a `type`, still in quotes.
     fn add_type(&mut self, string: &str, has_escape: bool, unique: u128) -> Result<(), ApiError> {
-        let name = unescaped(string, has_escape);
+        let name = unescaped(string, has_escape)?;
         let start = name.get(..OPENROUTER.len());
         if start.is_some_and(|start| start.eq_ignore_ascii_case(OPENROUTER)) {
             return Err(ApiError::UnsupportedParameter(OPENROUTER_TOOL));
@@ -1065,6 +1065,20 @@ fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<((usize, usize), bool),
     Err(NOT_AN_OBJECT)
 }
 
+fn has_control_byte(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let mut bad = false;
+        for &byte in chunk {
+            bad |= byte < 0x20;
+        }
+        if bad {
+            return true;
+        }
+    }
+    remainder.iter().any(|&byte| byte < 0x20)
+}
+
 fn skip_escape(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
     match bytes.get(*pos) {
         Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
@@ -1083,20 +1097,6 @@ fn skip_escape(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
         }
         _ => Err(NOT_AN_OBJECT),
     }
-}
-
-fn has_control_byte(bytes: &[u8]) -> bool {
-    let (chunks, remainder) = bytes.as_chunks::<16>();
-    for chunk in chunks {
-        let mut bad = false;
-        for &byte in chunk {
-            bad |= byte < 0x20;
-        }
-        if bad {
-            return true;
-        }
-    }
-    remainder.iter().any(|&byte| byte < 0x20)
 }
 
 fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<(), ApiError> {
@@ -1149,9 +1149,81 @@ fn decode_strict_key(raw: &str, has_escape: bool, err: ApiError) -> Result<Cow<'
     }
 }
 
-/// The text of a string in quotes. One that cannot be decoded is no name that matters here.
-fn unescaped(string: &str, has_escape: bool) -> Cow<'_, str> {
-    decode_strict_key(string, has_escape, NOT_AN_OBJECT).unwrap_or(Cow::Borrowed(""))
+/// Strictly greater than every ASCII name matched in [`OpenObjects`]: `FREE_FORM` (max 20 bytes,
+/// `"chat_template_kwargs"`), `"openrouter:"` (11 bytes), `"model"`, `"type"`, and `"input"`.
+const MAX_SCANNED_NAME: usize = 21;
+const _: () = {
+    assert!(OPENROUTER.len() < MAX_SCANNED_NAME);
+    assert!(MODEL.len() < MAX_SCANNED_NAME);
+    assert!("type".len() < MAX_SCANNED_NAME);
+    assert!("input".len() < MAX_SCANNED_NAME);
+    let mut i = 0;
+    while i < FREE_FORM.len() {
+        assert!(FREE_FORM[i].len() < MAX_SCANNED_NAME);
+        i += 1;
+    }
+};
+
+/// The decoded prefix (at least [`MAX_SCANNED_NAME`] bytes when the decoded text is that long) of
+/// an RFC 8259-validated string in quotes.
+///
+/// Every name matched by [`OpenObjects`] is ASCII and shorter than [`MAX_SCANNED_NAME`]. Each
+/// UTF-16 surrogate escape (paired or lone) maps to `U+FFFD` (non-ASCII), so a surrogate escape
+/// cannot collapse a forbidden `type` prefix to `""`, and decoding stops early so oversized
+/// escaped keys allocate at most `MAX_SCANNED_NAME + 3` bytes.
+fn unescaped(string: &str, has_escape: bool) -> Result<Cow<'_, str>, ApiError> {
+    let inner = string
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(NOT_AN_OBJECT)?;
+    if has_escape {
+        Ok(Cow::Owned(decode_name_prefix(inner)?))
+    } else {
+        Ok(Cow::Borrowed(inner))
+    }
+}
+
+fn decode_name_prefix(inner: &str) -> Result<String, ApiError> {
+    let mut out = String::with_capacity(inner.len().min(MAX_SCANNED_NAME + 3));
+    let mut rest = inner;
+    while !rest.is_empty() && out.len() < MAX_SCANNED_NAME {
+        if let Some(after_slash) = rest.strip_prefix('\\') {
+            let (ch, next) = decode_escape(after_slash)?;
+            out.push(ch);
+            rest = next;
+            continue;
+        }
+        let remaining = MAX_SCANNED_NAME - out.len();
+        let run_len = memchr::memchr(b'\\', rest.as_bytes()).unwrap_or(rest.len());
+        let cut = rest.ceil_char_boundary(run_len.min(remaining));
+        let prefix = rest.get(..cut).ok_or(NOT_AN_OBJECT)?;
+        out.push_str(prefix);
+        rest = rest.get(cut..).ok_or(NOT_AN_OBJECT)?;
+    }
+    Ok(out)
+}
+
+fn decode_escape(after_slash: &str) -> Result<(char, &str), ApiError> {
+    let &esc = after_slash.as_bytes().first().ok_or(NOT_AN_OBJECT)?;
+    let tail = after_slash.get(1..).ok_or(NOT_AN_OBJECT)?;
+    let ch = match esc {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\x08',
+        b'f' => '\x0c',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let hex = tail.get(..4).ok_or(NOT_AN_OBJECT)?;
+            let code = u16::from_str_radix(hex, 16).map_err(|_| NOT_AN_OBJECT)?;
+            let ch = char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
+            return Ok((ch, tail.get(4..).ok_or(NOT_AN_OBJECT)?));
+        }
+        _ => return Err(NOT_AN_OBJECT),
+    };
+    Ok((ch, tail))
 }
 
 fn is_misread(name: &str, decided: &[&str]) -> bool {
@@ -1418,6 +1490,7 @@ mod tests {
             r#""input":[{"type":"t","image_generation_call":1,"model":"n"}]"#,
             r#""input":[{"type":"image_generation_call","model":"n","x":{"model":"n"}}]"#,
             r#""x":{"a\\":"b","model":"n"}"#,
+            r#""nested":{"\uD800":"x","model":"other"}"#,
             r#""x":"a\\","y":{"model":"n"}"#,
             r#""x":"\\\\\"model","y":{"model":"n"}"#,
             r#""input":[{"type":"image_generation_call"},{"model":"n"}]"#,
@@ -1431,6 +1504,8 @@ mod tests {
             r#""tools":[{"type":"openrouter:advisor","type":"function"}]"#,
             r#""tools":[{"type":"function","type":"openrouter:advisor"}]"#,
             r#""x":{"y":[{"type":"openrouter:"}]}"#,
+            r#""tools":[{"type":"openrouter:advisor\uD800"}]"#,
+            r#""tools":[{"type":"open\u0072outer:web\uDC00"}]"#,
             r#""type":"openrouter:advisor""#,
         ]
         .map(|rest| (rest.to_owned(), OPENROUTER_TOOL));
@@ -1515,6 +1590,10 @@ mod tests {
             let utf8_pad = "é".repeat(offset);
 
             for prefix in [&pad, &utf8_pad] {
+                // Plain closing quote at chunk boundary.
+                let plain = Bytes::from(format!(r#"{{"model":"m","x":"{prefix}"}}"#));
+                parse_bytes(&plain, Api::Chat);
+
                 // Escaped backslash closes the string before the nested model.
                 let escaped_close = Bytes::from(format!(
                     r#"{{"model":"m","x":"{prefix}\\","y":{{"model":"n"}}}}"#
@@ -1544,14 +1623,76 @@ mod tests {
                 );
             }
         }
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte) crossing 16- and 32-byte chunk boundaries.
+        let utf8_value = format!(
+            r#""{}é{}€{}😀""#,
+            "a".repeat(15),
+            "a".repeat(14),
+            "a".repeat(13)
+        );
+        let utf8_cross = Bytes::from(format!(r#"{{"model":"m","system":{utf8_value}}}"#));
+        let parsed = parse_bytes(&utf8_cross, Api::Chat);
+        assert_eq!(parsed.get(Field::System), Some(utf8_value.as_str()));
+    }
+
+    #[test]
+    fn unescaped_decodes_bounded_prefix_and_replaces_lone_surrogates() {
+        let plain = unescaped(r#""plain""#, false).expect("plain");
+        assert!(matches!(plain, Cow::Borrowed("plain")));
+        assert!(matches!(
+            unescaped("no-quotes", false),
+            Err(ApiError::InvalidRequest(_))
+        ));
+
+        for (raw, expected) in [
+            (r#""\"\\\/\b\f\n\r\t""#, "\"\\/\x08\x0c\n\r\t"),
+            (r#""\u0065""#, "e"),
+            (r#""\uD800""#, "\u{FFFD}"),
+            (r#""\uDC00""#, "\u{FFFD}"),
+            (r#""\uD800\n""#, "\u{FFFD}\n"),
+            (r#""abc\uD800""#, "abc\u{FFFD}"),
+            (r#""\u00e9\/é\ud800""#, "é/é\u{FFFD}"),
+            (r#""\u0063hat_template_kwargs""#, "chat_template_kwargs"),
+            (r#""\u0063hat_template_kwargsX""#, "chat_template_kwargsX"),
+            (r#""\u0063hat_template_kwargs😀""#, "chat_template_kwargs😀"),
+        ] {
+            let decoded = unescaped(raw, true).expect("decodes");
+            assert_eq!(decoded.as_ref(), expected, "{raw}");
+        }
+
+        // Exact 20-byte escaped FREE_FORM key matches; 21-byte prefix does not.
+        parse_bytes(
+            &Bytes::from_static(
+                br#"{"model":"m","x":{"\u0063hat_template_kwargs":{"model":"n"}}}"#,
+            ),
+            Api::Chat,
+        );
+        let too_long_free = Bytes::from_static(
+            br#"{"model":"m","x":{"\u0063hat_template_kwargsX":{"model":"n"}}}"#,
+        );
+        assert!(matches!(
+            Body::parse(&too_long_free, Api::Chat),
+            Err(ApiError::UnsupportedParameter(NESTED_MODEL))
+        ));
+
+        // Large escaped strings stop at the bounded prefix (<= MAX_SCANNED_NAME + 3 bytes).
+        let huge = format!(r#""\u0061{}""#, "a".repeat(65_536));
+        let decoded = unescaped(&huge, true).expect("decodes prefix");
+        assert!(
+            matches!(decoded, Cow::Owned(ref s) if (MAX_SCANNED_NAME..=MAX_SCANNED_NAME + 3).contains(&s.len()) && s.capacity() <= MAX_SCANNED_NAME + 3),
+            "{decoded:?}"
+        );
     }
 
     #[test]
     fn rfc8259_syntax_and_surrogate_rules() {
-        for offset in [0, 15, 16, 17, 31, 32, 64] {
-            for ctrl in ['\x00', '\n', '\t', '\x1f'] {
+        for offset in [0, 15, 16, 17, 31, 32, 33, 64] {
+            for (ctrl, tail) in ['\x00', '\n', '\t', '\x1f']
+                .into_iter()
+                .flat_map(|c| [(c, ""), (c, r"\n")])
+            {
                 let raw = Bytes::from(format!(
-                    r#"{{"model":"m","x":"{}{ctrl}"}}"#,
+                    r#"{{"model":"m","x":"{}{ctrl}{tail}"}}"#,
                     "a".repeat(offset)
                 ));
                 assert!(
@@ -1559,7 +1700,7 @@ mod tests {
                         Body::parse(&raw, Api::Chat),
                         Err(ApiError::InvalidRequest(_))
                     ),
-                    "offset {offset}, ctrl {ctrl:?}"
+                    "offset {offset}, ctrl {ctrl:?}, tail {tail:?}"
                 );
             }
         }
@@ -1611,6 +1752,7 @@ mod tests {
             r#"{"model":"m","x":-1e-5}"#,
             r#"{"model":"m","x":"a\ud800","y":{"z":"\ud800"}}"#,
             r#"{"model":"m","x":"\b\f\n\r\t"}"#,
+            r#"{"model":"m","x":"hello world 0123456789"}"#,
         ] {
             let raw = Bytes::from_static(good.as_bytes());
             parse_bytes(&raw, Api::Chat);
