@@ -36,7 +36,10 @@ use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use reqwest::{Body, RequestBuilder};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpStream,
+};
 
 #[cfg(test)]
 pub mod harness;
@@ -1608,5 +1611,61 @@ async fn zstd_zip_bomb_is_rejected_promptly_and_recovers() {
         (200, OK.to_owned())
     );
     assert_eq!(gateway.usage(1).await.len(), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_http1_headers_are_refused_with_431_and_tunnel_recovers() {
+    let gateway = Gateway::start().await;
+    let upstream = Upstream::start().await;
+    let gpu = gateway.endpoint("gpu", upstream.address, |_| {}).await;
+    gateway.model("m", &[gpu]).await;
+    let bob = gateway.user("bob", BlockSettings::default()).await;
+
+    // A header block under 16 KiB (e.g. an 8 KiB bearer token plus headers) still passes.
+    upstream.script(ok());
+    let allowed = chat(&bob, "m", "")
+        .header(AUTHORIZATION, format!("Bearer {}", "k".repeat(8 << 10)))
+        .header("x-pad", "p".repeat(2 << 10));
+    assert_eq!(text(allowed).await, (200, OK.to_owned()));
+    assert_eq!(upstream.take_seen().len(), 1);
+
+    // Over 16 KiB (and under the 32 KiB read buffer) triggers hyper's max_header_size -> 431.
+    let mut stream = TcpStream::connect(bob.tunnel.local_addr().expect("bound"))
+        .await
+        .expect("connects");
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nx-pad: {}\r\nContent-Length: 0\r\n\r\n",
+        "a".repeat(17 << 10)
+    );
+    stream.write_all(raw.as_bytes()).await.expect("writes raw");
+    let mut reply = Vec::new();
+    within(
+        Duration::from_secs(3),
+        "431 response",
+        stream.read_to_end(&mut reply),
+    )
+    .await
+    .expect("reads response");
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        reply.starts_with("HTTP/1.1 431 "),
+        "expected 431 status line, got: {}",
+        reply.lines().next().unwrap_or_default()
+    );
+    assert!(upstream.take_seen().is_empty());
+
+    // Subsequent valid requests on the same tunnel still succeed.
+    upstream.script(ok());
+    assert_eq!(
+        within(
+            Duration::from_secs(3),
+            "valid request after 431",
+            text(chat(&bob, "m", ""))
+        )
+        .await,
+        (200, OK.to_owned())
+    );
+    assert_eq!(gateway.usage(2).await.len(), 2);
     gateway.stop().await;
 }

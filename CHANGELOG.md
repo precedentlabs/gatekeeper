@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Bound per-channel HTTP/1.1 request line, headers, and chunked trailers to 16 KiB and read/write buffers to 32 KiB, and retain bounded per-user upload budgets across idle gaps, cutting worst-case channel buffer exposure 12.7× and reducing 256 KiB prompt server RSS by ~34%–38% (+4.5% RPS, -16% p99).
 - Extract conversation session keys with a zero-allocation single-pass JSON scanner before falling back to `serde_json` on escaped keys, duplicate fields, tuple arrays, or deep nesting (~0.7% fewer CPU cycles/request on small JSON).
 - **Breaking:** The CLI and desktop tunnel client now open `gatekeeper-zstd:80` for forwarded connections, so upgrade the server before (or together with) clients: older servers reject `gatekeeper-zstd:80`, while newer servers still accept `gatekeeper:80` from older clients.
 - Faster request handling and lower server CPU under load: reduced endpoint-balancer lock contention (nearly halving context switches under queued load), eliminated redundant decompression zeroing and response-buffering copies, accelerated large-body JSON scanning and SSE stream framing with SIMD, skipped duplicate JSON parsing when estimating streaming text length, and pre-computed upstream route URLs (24% fewer CPU cycles/request on 256 KiB prompts, 17% fewer under balancer contention, 9% fewer on small JSON, and 4% fewer on SSE streams).
