@@ -242,8 +242,7 @@ mod tests {
         let _second = compiled
             .admit(&counters, 1, 100, None, at(0))
             .expect("open");
-        first.charge(spent(1200, 9, 20), 80);
-        drop(first);
+        first.finish(spent(1200, 9, 20), 80);
 
         let month = |user: i64, spent: u64, tokens: u64| {
             format!(
@@ -310,11 +309,17 @@ mod tests {
             ..assigned_without_limits()
         };
         let running = [1, 2].map(|user| {
-            let permit = compiled.admit(&counters, user, 100, Some(&limited), at(0));
-            let permit = permit.expect("within the limits");
-            permit.charge(spent(5, 0, 20), 80);
-            permit
+            compiled
+                .admit(&counters, user, 100, Some(&limited), at(0))
+                .expect("within the limits")
         });
+        counters.restore(
+            Counted::Assigned {
+                provider: limited.provider,
+            },
+            Month::of(at(0), &TimeZone::UTC),
+            spent(10, 0, 40),
+        );
         let shown = |assigned: &Assigned| {
             let used = assigned.describe(&counters, at(1));
             let monthly = used.monthly.iter();

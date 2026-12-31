@@ -41,7 +41,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
-| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=3`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
+| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
@@ -121,6 +121,7 @@ None. The pinned seams below take its place.
 | `hours.rs` | Opening hours in words |
 | `proxy.rs` | `/v1` routes and orchestration |
 | `proxy/body.rs` | Top-level rewrite |
+| `proxy/json.rs` | Shared RFC 8259 scanning, container nesting, and value skipping for `body` and `usage` |
 | `proxy/headers.rs` | Request/response header filters |
 | `proxy/session_key.rs` | Session key |
 | `proxy/balance.rs` | Pins, in-flight, health |
@@ -177,7 +178,7 @@ pub mod private_file { pub fn create(..); pub fn replace(path: &Path, contents: 
 // gatekeeper: identity, connections
 #[derive(Clone)]
 pub struct Identity { pub user_id: i64, pub username: Arc<str>, pub key_id: i64,
-                      pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr }
+                      pub key_fingerprint: Arc<str>, pub is_admin_key: bool, pub conn_id: u64, pub ip: IpAddr, pub ip_str: Arc<str> }
 /// Extension on join-only connections; never an Identity.
 #[derive(Clone)]
 pub struct JoinPeer { pub key: Arc<PublicKey>, pub key_fingerprint: Arc<str>, pub ip: IpAddr }   // JoinPeer::new(key, ip)
@@ -261,8 +262,8 @@ impl Compiled {
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
-#[derive(Clone, Default)] pub struct Counters(Arc<Mutex<Inner>>);
-pub struct Permit { /* class, running slot (Counters + key) */ }  // Drop frees the slot
+#[derive(Clone, Default)] pub struct Counters(Arc<Sharded>);  // 64 shards, locked in ascending order
+pub struct Permit { /* class, Option<Counters>, path/assigned limits */ }  // finish records spend & frees slots; Drop frees slots
 pub const CONCURRENCY_RETRY: Duration;            // the `retry-after` of a full concurrency limit
 impl Permit { pub fn qos(&self) -> Qos; }
 ```
@@ -272,9 +273,9 @@ impl Permit { pub fn qos(&self) -> Qos; }
 ```rust
 // gatekeeper: catalog, balance
 pub enum Api { Chat, Completions, Responses, Messages, Embeddings, Rerank }
-pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub base_url: Url,
+pub struct Endpoint { pub id: i64, pub name: Box<str>, pub kind: Kind, pub urls: EndpointUrls,
     pub credential: Credential, pub apis: ApiSet,
-    pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug
+    pub priority: i64, pub weight: u32, pub enabled: bool }      // no Debug; base_url() & url(EndpointRoute)
 pub enum Credential { None, Shared(HeaderName, HeaderValue), PerUser(AuthStyle) }   // no Debug; section 8
 pub struct Route { pub endpoint: Arc<Endpoint>, pub upstream_name: Box<str> }
 pub struct Model { pub id: i64, pub provider_id: i64, pub public_name: Box<str>, pub display_name: Box<str>,
@@ -386,7 +387,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80`, served by hyper h1; `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
 | 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
-| 4 | `proxy/body.rs` | Parse the top level once into `IndexMap<String, Box<RawValue>>`; take `model`, `stream`, `stream_options` |
+| 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |
 | 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
 | 7 | `proxy/meter.rs` | Build `Meter`, which takes the `Permit`. From here every exit records |
@@ -581,7 +582,7 @@ InvalidPrice { model_id: i64 }
 
 ## Queue
 
-The queue is part of the balancer, because both decide which endpoint a request gets, under one lock.
+The queue is part of the balancer, because both decide which endpoint a request gets, under the provider's shard lock.
 
 ```rust
 // gatekeeper/src/catalog.rs: Endpoint gains
@@ -769,7 +770,7 @@ type TokenCheck = { outcome: 'accepted' | 'refused' | 'unknown' }
 
 Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where this section differs from sections 1-8, this section applies.
 
-**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's `gk_policy::Counters` under one lock. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): when the change's turn at the tenant's writer has come, the gate is taken for reading, the key is checked in `service.db`, and the gate is held until the commit; every change in the service realm holds it for writing. Lock order: a tenant's writer, then the gate; so no change of the service waits for a tenant's writer while it holds the gate. No per-endpoint prices.
+**Shape.** One `AppState` per **realm** (the service, or one tenant), all on the same base schema, over one `Shared`. Every store function and route works on a realm without knowing which. Global providers are **mirrored** into the tenant's `provider` and `model` rows (`service_id`), so policies, counters, usage and the access review keep the tenant's own ids; mirrors are never deleted. One `Balancer` per owner of endpoints: each tenant's and the service's. All limits, those of assignments too, are counted in the tenant's sharded `gk_policy::Counters`, locking involved shards in ascending order. Changes of a service admin inside a tenant pass a gate (`Shared::rights`): when the change's turn at the tenant's writer has come, the gate is taken for reading, the key is checked in `service.db`, and the gate is held until the commit; every change in the service realm holds it for writing. Lock order: a tenant's writer, then the gate; so no change of the service waits for a tenant's writer while it holds the gate. No per-endpoint prices.
 
 ## Data flow
 
@@ -801,7 +802,7 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 3. `admit(.., Some(&assigned))`: policy and assignment in one step.
 4. `shared.balancer.acquire`.
 5. Send with the unrestricted client.
-6. `Meter::drop`: charge the counters, `ledger.add`, queue the usage row. The slot is freed after that, so the next waiting request sees the charge.
+6. `Meter::drop`: `Permit::finish` records monthly spend and frees the running slots atomically under the same sorted shard locks, then `ledger.add` and queue the usage row.
 
 **Join.** Preview on one join-only connection, join on a second one. Such a connection lives 20 s, too short for typing a name.
 
@@ -877,7 +878,7 @@ pub enum Counted { Block { block: Uuid, scope: Scope }, Assigned { provider: i64
 pub enum Scope { User(i64), Group(i64) }
 
 pub fn admit(&self, c: &Counters, user: i64, model: i64, assigned: Option<&Assigned>, now: Timestamp) -> Result<Permit, Denial>;
-impl Permit { pub fn charge(&self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;   // no allocation when nothing is crossed
+impl Permit { pub fn finish(mut self, spent: Spent, warn_percent: u8) -> Vec<Crossed>;  // records spend & frees slots atomically; no allocation when nothing is crossed
               pub fn charges(&self) -> Monthly<Option<(Counted, Month)>>; }           // what tenant.db stores
 pub struct Crossed { pub of: Counted, pub kind: MonthlyKind, pub used_up: bool, pub limit: u64, pub used: u64, pub month: Month }
 impl Counters { pub fn restore(&self, of: Counted, month: Month, spent: Spent); }
@@ -885,7 +886,7 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 // PathAccess gains monthly: Vec<MonthlyUse { of: Counted, kind, limit: u64, used: u64, month: Month, resets: ZonedDateTime }>
 ```
 
-- **Take, under the tenant's one lock:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
+- **Take, under sorted shard locks:** first check everything (running, monthly, rpm; path and assignment), then count everything. `Use::count` splits into check and push, because today it does both.
 - **Month:** a request counts in the month it was admitted. The entry keeps the label, its end follows from the present timezone; a zone change with the same label keeps the sum; a clock set back never resets it.
 - **An assignment is always counted**, also without a limit, so a budget set later covers the whole month. Its key is the service's provider id, so withdrawing and assigning again resets nothing.
 
@@ -893,10 +894,10 @@ Denial::Monthly { kind: MonthlyKind, resets: ZonedDateTime, by_assignment: bool 
 
 ```rust
 pub struct Want<'a> { pub tenant: i64, pub class: Qos, /* rest as today */ }
-// queue key: model.pool(); pin key gains tenant
-queues: HashMap<i64, Queue>   // by provider
-struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, served: HashMap<i64, u64>, waiting: usize,
-    sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's pinned endpoint
+// shard key: model.pool(); pin key gains tenant; session pin cache lives outside shard locks
+shards: ArcSwap<Routing>      // by_provider + by_endpoint -> Arc<ProviderShard> (one lock per provider)
+struct Queue { lanes: BTreeMap<(Qos /*class*/, u64 /*served*/, i64 /*tenant*/), BTreeMap<Turn, Waiter>>, tenants: HashMap<i64, TenantMeta>, waiting: usize,
+    sessions: HashMap<PinKey, Session> }   // of the waiting requests: a copy of each session's latest Pin
 impl Balancer {
     pub fn report(&self, endpoint: i64, up: bool, now: Instant);   // connect errors: for all
     pub fn report_answer(&self, endpoint: i64, tenant: Option<i64>, up: bool, now: Instant);   // the tenant if the endpoint is global
@@ -904,7 +905,7 @@ impl Balancer {
 }
 ```
 
-- `served[tenant]` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
+- `tenants[tenant].served` gets the next number at **every** slot taken, also one taken without waiting, and stays when the lane empties. Otherwise a tenant that re-enters with one request at a time would always be first and starve a backlog.
 - **Health:** an endpoint has one for all and, while a tenant's last answers were 502, 503 or 504, one for that tenant, each with its own pause. It serves a tenant if both allow it. After a pause each tenant has one trial at a time. A good answer ends the first and that tenant's own. A tenant waits for its trial at an endpoint that the others keep full only when no other endpoint is usable, and, if the endpoint is unhealthy for all, only while another tenant has a trial there.
 - **Limits:** 256 per provider and tenant; at 4,096 per provider only tenants with fewer than 16 waiting get in. `serve` scans once per event, not once per answer, and once more only when a moved pin concerns a request it has passed, so 200 × 256 waiters would mean a long scan under the lock.
 - **Starvation:** none inside a class. A lower class can starve behind a higher one until its 30 s end in `endpoint_busy`, as with the priority class of requests today.
@@ -933,14 +934,14 @@ pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
-pub struct Upstreams { any: reqwest::Client, public: reqwest::Client }
+pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 sharded clients each, round-robin
 impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<&reqwest::Client, NotPublic>; }
 ```
 
 Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.
 
 - So `client()` calls `public_ip::check_url` for a literal, and the resolver filters names. Both request sites go through it: `proxy/upstream.rs` and `discovery.rs`.
-- **Reuse after the switch:** two clients have two pools. The public one never opened a private connection, so nothing needs flushing. Running requests finish.
+- **Reuse after the switch:** `any` and `public` have separate client pools. The public one never opened a private connection, so nothing needs flushing. Running requests finish.
 - **IPv4 refused:** 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/3, and 168.63.129.16 (Azure's host service).
 - **IPv6:** only 2000::/3, without 2001::/23, 2001:db8::/32, 2002::/16 (6to4) and 3fff::/20. IPv4-mapped and 64:ff9b::/96 are judged by the IPv4 address inside; 64:ff9b:1::/48 is refused.
 
@@ -966,6 +967,9 @@ CREATE TABLE seat_invite_group (invite_id INTEGER NOT NULL REFERENCES seat_invit
 CREATE TABLE seat (id INTEGER PRIMARY KEY, invite_id INTEGER NOT NULL REFERENCES seat_invite (id) ON DELETE CASCADE,
   user_id INTEGER REFERENCES user (id) ON DELETE SET NULL, username TEXT NOT NULL, joined_at INTEGER NOT NULL) STRICT;
 CREATE INDEX seat_invite_id ON seat (invite_id);
+CREATE INDEX policy_block_policy ON policy_block (policy_id);
+CREATE INDEX policy_edge_policy ON policy_edge (policy_id);
+CREATE INDEX policy_edge_to ON policy_edge (to_block);
 ```
 
 `schema/service.sql`, after the base:

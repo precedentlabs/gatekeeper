@@ -1,7 +1,10 @@
 //! What every connection and request shares: with all of the server, and with those of its realm.
 
 use std::{
-    sync::{Arc, OnceLock, Weak, atomic::AtomicU64},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -58,12 +61,22 @@ pub(crate) type AsyncLock = tokio::sync::Mutex<()>;
 #[expect(clippy::disallowed_types, reason = "held while a change is written")]
 pub type Rights = tokio::sync::RwLock<()>;
 
+/// Must be a power of two so [`ClientPool::pick`] can mask with `SHARDS - 1`.
+const SHARDS: usize = 8;
+const MAX_IDLE_PER_HOST: usize = 8;
+const _: () = assert!(SHARDS.is_power_of_two());
+
+struct ClientPool {
+    shards: Box<[reqwest::Client]>,
+    next: AtomicUsize,
+}
+
 /// The clients for all requests to endpoints. [`AppState::client`] picks one.
 pub struct Upstreams {
-    any: reqwest::Client,
+    any: ClientPool,
     /// Connects to public addresses only. It has connections of its own, so none that `any` has
     /// opened is used again.
-    public: reqwest::Client,
+    public: ClientPool,
 }
 
 /// What all realms share.
@@ -244,11 +257,11 @@ impl AppState {
     ) -> Result<&reqwest::Client, NotPublic> {
         let Upstreams { any, public } = &self.shared.upstream;
         if is_global || !self.standing.load().public_only {
-            return Ok(any);
+            return Ok(any.pick());
         }
         // The resolver of the client sees names only.
-        public_ip::check_url(&endpoint.base_url)?;
-        Ok(public)
+        public_ip::check_url(endpoint.base_url())?;
+        Ok(public.pick())
     }
 
     /// The balancer that knows the endpoints of the model.
@@ -345,23 +358,35 @@ pub async fn both_permits(
     Ok([own, Arc::clone(all).acquire_owned().await?])
 }
 
+impl ClientPool {
+    fn new(mut build: impl FnMut() -> reqwest::Result<reqwest::Client>) -> anyhow::Result<Self> {
+        let shards = (0..SHARDS)
+            .map(|_| build().context("creating the HTTP clients for endpoints"))
+            .collect::<anyhow::Result<Box<[_]>>>()?;
+        Ok(Self {
+            shards,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn pick(&self) -> &reqwest::Client {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) & (SHARDS - 1);
+        &self.shards[index]
+    }
+}
+
 impl Upstreams {
     fn new() -> anyhow::Result<Self> {
         let builder = || {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
-                // Between two reads: a model may think for minutes before the next byte.
-                .read_timeout(Duration::from_mins(15))
+                .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
         };
-        let context = "creating the HTTP clients for endpoints";
         Ok(Self {
-            any: builder().build().context(context)?,
-            public: builder()
-                .dns_resolver(PublicOnly)
-                .build()
-                .context(context)?,
+            any: ClientPool::new(|| builder().build())?,
+            public: ClientPool::new(|| builder().dns_resolver(PublicOnly).build())?,
         })
     }
 }
@@ -593,5 +618,75 @@ mod tests {
         assert!(both_permits(&c, &all).now_or_never().is_none(), "all taken");
         drop(of_b);
         assert!(both_permits(&c, &all).now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn upstreams_round_robin_across_shards_and_isolate_public_pool() {
+        use std::net::Ipv4Addr;
+
+        use foldhash::HashSet;
+        use tokio::net::TcpListener;
+
+        use crate::catalog::testing::endpoint;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let private = endpoint("http://127.0.0.1:8080");
+        let public = endpoint("https://api.example.com");
+
+        let cycle = |ep: &Endpoint| {
+            let first: Vec<_> = (0..SHARDS)
+                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
+                .collect();
+            let set: HashSet<_> = first.iter().copied().collect();
+            assert_eq!(set.len(), SHARDS);
+            let second: Vec<_> = (0..SHARDS)
+                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
+                .collect();
+            assert_eq!(second, first);
+            set
+        };
+
+        // `any` cycles deterministically through `SHARDS` distinct clients.
+        let any_set = cycle(&private);
+
+        // Under `public_only`, literal private endpoints are rejected, global ones use `any`,
+        // and public ones cycle through a disjoint `public` shard set.
+        let standing = Standing {
+            public_only: true,
+            ..Standing::service()
+        };
+        state.standing.store(Arc::new(standing));
+
+        state
+            .client(&private, false)
+            .expect_err("private endpoint blocked for public_only tenant");
+        let global_ptr = std::ptr::from_ref(state.client(&private, true).expect("global uses any"));
+        assert!(any_set.contains(&global_ptr));
+
+        let public_set = cycle(&public);
+        assert!(any_set.is_disjoint(&public_set));
+
+        // Verify check_url allows names and every public shard rejects resolving a private name.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let localhost = endpoint(&format!("http://localhost:{}/", address.port()));
+        for shard in 0..SHARDS {
+            let client = state
+                .client(&localhost, false)
+                .expect("check_url allows host names");
+            let error = client
+                .get(localhost.base_url().clone())
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .expect_err("public shard refuses localhost");
+            assert!(
+                anyhow::Chain::new(&error).any(<dyn std::error::Error>::is::<NotPublic>),
+                "shard {shard}: {error:?}"
+            );
+        }
     }
 }

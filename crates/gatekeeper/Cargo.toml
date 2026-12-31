@@ -27,6 +27,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 indexmap.workspace = true
 jiff.workspace = true
+memchr.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 rand.workspace = true

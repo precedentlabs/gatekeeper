@@ -1,13 +1,7 @@
 //! The local-request guard. Web pages and local programs can reach the client's end of the tunnel:
 //! `Host` stops DNS rebinding, `Origin` and the CSRF header stop other web pages.
 
-use std::sync::Arc;
-
-use axum::{
-    extract::{Request, State},
-    middleware::Next,
-    response::Response,
-};
+use axum::{extract::Request, response::Response};
 use http::{
     HeaderMap, HeaderValue, Method,
     header::{HOST, ORIGIN},
@@ -30,25 +24,25 @@ struct Blocked<'a> {
     value: Option<&'a HeaderValue>,
 }
 
-pub async fn check(State(state): State<Arc<AppState>>, request: Request, next: Next) -> Response {
+pub fn check(state: &AppState, request: &Request) -> Option<Response> {
     let path = request.uri().path();
     let allowed = &state.shared.config.extra_allowed_hosts;
-    if let Err(blocked) = inspect(allowed, request.method(), path, request.headers()) {
-        let mut detail = Map::from_iter([(REASON.to_owned(), blocked.reason.into())]);
-        if let Some(value) = blocked.value {
-            let value = String::from_utf8_lossy(value.as_bytes());
-            detail.insert("value".to_owned(), Value::from(value));
-        }
-        state.audit.note(&Event {
-            kind: Kind::GuardBlocked,
-            severity: Severity::Warning,
-            actor: ssh::actor(request.extensions()),
-            target: None,
-            detail,
-        });
-        return blocked.error.render(Dialect::of_path(path));
+    let Err(blocked) = inspect(allowed, request.method(), path, request.headers()) else {
+        return None;
+    };
+    let mut detail = Map::from_iter([(REASON.to_owned(), blocked.reason.into())]);
+    if let Some(value) = blocked.value {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        detail.insert("value".to_owned(), Value::from(value));
     }
-    next.run(request).await
+    state.audit.note(&Event {
+        kind: Kind::GuardBlocked,
+        severity: Severity::Warning,
+        actor: ssh::actor(request.extensions()),
+        target: None,
+        detail,
+    });
+    Some(blocked.error.render(Dialect::of_path(path)))
 }
 
 /// Only `Host` counts: `X-Forwarded-Host` and the like are set by whoever sends the request.

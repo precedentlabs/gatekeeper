@@ -8,11 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Per-channel zstd compression:** forwarded traffic through the tunnel is compressed per channel (`gatekeeper-zstd:80`, level 3, 128 KiB window per direction) with isolated compression state per channel; invites (`join:80`) and limit-event streams (`gatekeeper:80`) remain uncompressed.
+- **Per-channel zstd compression:** forwarded traffic through the tunnel is compressed per channel (`gatekeeper-zstd:80`, level 1, 128 KiB window per direction) with isolated compression state per channel; invites (`join:80`) and limit-event streams (`gatekeeper:80`) remain uncompressed.
 
 ### Changed
 
+- Sharded upstream HTTP client pools across 8 clients each (bounded to 8 idle connections per host) and replaced per-chunk `reqwest` read timeouts with a lazily armed response-body idle timer, cutting ~1.9% CPU cycles/request on SSE streams and ~1.3% cycles/request (-10% p99 latency) under queued contention while releasing finished JSON response buffers immediately.
+- Sharded policy rate, concurrency, and monthly counters across 64 locks with atomic spend-and-release `Permit::finish` and idle RPM buffer reclamation (8.6× faster multi-user concurrent admit/finish throughput and +22% on a single shared counter while preserving single-thread parity).
+- Bound per-channel HTTP/1.1 request line, headers, and chunked trailers to 16 KiB and read/write buffers to 32 KiB, and retain bounded per-user upload budgets across idle gaps, cutting worst-case channel buffer exposure 12.7× and reducing 256 KiB prompt server RSS by ~34%–38% (+4.5% RPS, -16% p99).
+- Extract conversation session keys with a zero-allocation single-pass JSON scanner before falling back to `serde_json` on escaped keys, duplicate fields, tuple arrays, or deep nesting (~0.7% fewer CPU cycles/request on small JSON).
 - **Breaking:** The CLI and desktop tunnel client now open `gatekeeper-zstd:80` for forwarded connections, so upgrade the server before (or together with) clients: older servers reject `gatekeeper-zstd:80`, while newer servers still accept `gatekeeper:80` from older clients.
+- Faster request handling and lower server CPU under load: reduced endpoint-balancer lock contention (nearly halving context switches under queued load), eliminated redundant decompression zeroing and response-buffering copies, accelerated large-body JSON scanning and SSE stream framing with SIMD, skipped duplicate JSON parsing when estimating streaming text length, and pre-computed upstream route URLs (24% fewer CPU cycles/request on 256 KiB prompts, 17% fewer under balancer contention, 9% fewer on small JSON, and 4% fewer on SSE streams).
+- Single-pass request-body JSON validation and zero-copy/minimal-copy upstream forwarding: duplicate-free bodies are validated in one pass and forwarded directly without copying when unchanged (or spliced in place for `model` and `stream_options.include_usage`), while bodies with duplicate keys or escaped decided keys still re-serialize from a deduplicated map (cutting an additional 15%–17% CPU cycles/request on 256 KiB prompts and 3%–4% on small JSON and queued contention).
+- Replaced boxed async middlewares on the proxy hot path (`guard::check` and WebSocket refusal) with a zero-allocation Tower filter layer, cutting ~3%–3.5% CPU cycles/request and lowering memory usage on high-RPS and queued workloads.
+- Sharded the endpoint balancer per provider with linearizable outside-lock session-pin lookups and wakes, and stopped queue scans after refilling a single freed slot, cutting ~6.5% CPU cycles/request, ~42% context switches, and ~37% p99 latency under queued contention (+13.6% RPS) while keeping providers independent under load.
+- Added a zero-allocation single-pass fast path in `UsageReader::read` (with full `serde_json` fallback and shared RFC 8259 lexical scanning), cutting ~4.0% CPU cycles/request on SSE streams (+1.5% RPS) and ~1.8% on small non-streaming JSON responses.
+- Indexed `policy_block(policy_id)`, `policy_edge(policy_id)`, and `policy_edge(to_block)` in SQLite, cutting policy reload time by ~22× (229 ms → 10 ms at 500 policies / 5,500 blocks) and eliminating full-table scans on policy saves and deletions.
+- Batched usage-record database writes with a 5 ms coalescing window and WAL `synchronous = NORMAL` for usage batches (keeping `synchronous = FULL` for all admin, key, policy, and audit changes), cutting database-writer CPU by 40%–70%.
+
+### Security
+
+- Prevented lone UTF-16 surrogate escapes in nested JSON `type` values (such as `"openrouter:advisor\uD800"`) from collapsing to an empty string and bypassing the `openrouter:` server-tool check, while bounding escaped nested-name decoding to a short fixed prefix.
 
 ## [0.3.0] - 2026-12-30
 

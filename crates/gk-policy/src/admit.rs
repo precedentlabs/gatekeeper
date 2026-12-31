@@ -377,8 +377,12 @@ mod tests {
             ]);
             let counters = Counters::default();
             let _running = [(); 2].map(|()| {
-                let permit = compiled.admit(&counters, 1, FIRST, None, at(started));
-                permit.inspect(|permit| drop(permit.charge(spent(1, 1, 1), 80)))
+                let permit = compiled.admit(&counters, 1, FIRST, None, at(started))?;
+                let _ = permit
+                    .charges()
+                    .tokens_out
+                    .inspect(|&(of, month)| counters.restore(of, month, spent(1, 1, 1)));
+                Ok::<_, Denial>(permit)
             });
             assert_eq!(
                 request(&compiled, &counters, (1, FIRST), at(0)),

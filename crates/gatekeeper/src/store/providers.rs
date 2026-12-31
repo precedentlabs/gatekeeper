@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Change, column, must_exist, name, name_is_free, new_id, policies, secret};
 use crate::{
     audit::Actor,
-    catalog::{self, ApiSet, AuthStyle, Credential, Kind},
+    catalog::{self, ApiSet, AuthStyle, Credential, EndpointUrls, Kind},
     error::ApiError,
     seal::{Cipher, Owner},
 };
@@ -411,7 +411,7 @@ fn upstream_from_row(
         id: endpoint.id,
         name: endpoint.name.into(),
         kind: endpoint.kind,
-        base_url: column::parse(row, 4, Url::parse)?,
+        urls: EndpointUrls::new(column::parse(row, 4, Url::parse)?),
         credential,
         apis: endpoint.apis,
         priority: endpoint.priority.into(),

@@ -62,6 +62,14 @@ const MAX_CHANNELS: usize = 256;
 /// the server has not read stays in memory. A join takes a few KiB.
 const MAX_JOIN_DATA: usize = 64 << 10;
 
+/// Maximum HTTP/1.1 read buffer and write-buffer flush threshold per channel (2x the 16 KiB zstd
+/// output buffer in `gk-proto`).
+const MAX_HTTP1_BUF_SIZE: usize = 32 << 10;
+
+/// Maximum HTTP/1.1 request line and headers size (fits 8 KiB tokens plus headers; also applies
+/// hyper's `< 16 KiB` cap to chunked trailers).
+const MAX_HEADER_SIZE: usize = 16 << 10;
+
 /// Time limits. Not configurable; tests replace them.
 #[derive(Clone, Copy)]
 pub struct Timing {
@@ -199,7 +207,10 @@ impl Channels {
 }
 
 async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(stream: S, router: Router) {
+    // Leave `max_headers` unset so hyper keeps stack `smallvec_inline!` storage.
     let served = hyper::server::conn::http1::Builder::new()
+        .max_buf_size(MAX_HTTP1_BUF_SIZE)
+        .max_header_size(MAX_HEADER_SIZE)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
         .await;
     if let Err(error) = served {

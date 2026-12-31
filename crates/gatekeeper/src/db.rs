@@ -44,7 +44,7 @@ const MAX_IDLE_READERS: usize = 8;
 /// How long a reader stays open unused.
 pub const READER_IDLE: Duration = Duration::from_mins(1);
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &mut bool) + Send>;
 
 /// Which database a file holds.
 #[derive(Clone, Copy)]
@@ -93,9 +93,10 @@ impl Db {
         let writer = thread::Builder::new()
             .name("db-writer".to_owned())
             .spawn(move || {
+                let mut normal_sync = false;
                 for job in queue {
                     let before = conn.total_changes();
-                    job(&mut conn);
+                    job(&mut conn, &mut normal_sync);
                     let is_changed = conn.total_changes() != before;
                     counted.fetch_add(is_changed.into(), Relaxed);
                 }
@@ -122,10 +123,15 @@ impl Db {
         let context = || format!("creating the database {}", path.display());
         private_file::create(path, &[]).with_context(context)?;
         let create = || {
-            transact(&mut for_writing(connect(path)?)?, |transaction| {
-                set_up(transaction, schema)?;
-                fill(transaction)
-            })
+            transact(
+                &mut for_writing(connect(path)?)?,
+                false,
+                &mut false,
+                |transaction| {
+                    set_up(transaction, schema)?;
+                    fill(transaction)
+                },
+            )
         };
         create().with_context(context)
     }
@@ -191,9 +197,38 @@ impl Db {
         T: Send + 'static,
         E: From<rusqlite::Error> + Send + 'static,
     {
+        self.write_with_sync(false, f).await
+    }
+
+    /// Like [`Db::write`], but runs this transaction with WAL `PRAGMA synchronous = NORMAL`
+    /// (power-loss rollback window until the next checkpoint or `FULL` write). Only for
+    /// reconstructible or batched telemetry such as usage records; subsequent [`Db::write`] and
+    /// [`Db::write_detached`] calls switch back to `FULL`, flushing prior frames too.
+    pub async fn write_normal<T, E>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<rusqlite::Error> + Send + 'static,
+    {
+        self.write_with_sync(true, f).await
+    }
+
+    async fn write_with_sync<T, E>(
+        &self,
+        use_normal: bool,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<rusqlite::Error> + Send + 'static,
+    {
         let (answer, result) = oneshot::channel();
-        self.queue(move |conn| {
-            let result = catch_unwind(AssertUnwindSafe(|| transact(conn, f)));
+        self.queue(move |conn, normal_sync| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                transact(conn, use_normal, normal_sync, f)
+            }));
             // The caller may have stopped waiting.
             let _ = answer.send(result);
         });
@@ -210,14 +245,13 @@ impl Db {
         what: &'static str,
         f: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()> + Send + 'static,
     ) {
-        let is_queued =
-            self.queue(
-                move |conn| match catch_unwind(AssertUnwindSafe(|| transact(conn, f))) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::error!(what, %error, "database write failed"),
-                    Err(_) => tracing::error!(what, "database write panicked"),
-                },
-            );
+        let is_queued = self.queue(move |conn, normal_sync| {
+            match catch_unwind(AssertUnwindSafe(|| transact(conn, false, normal_sync, f))) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(what, %error, "database write failed"),
+                Err(_) => tracing::error!(what, "database write panicked"),
+            }
+        });
         if !is_queued {
             tracing::error!(what, "database write refused: the database is closed");
         }
@@ -237,9 +271,11 @@ impl Db {
     }
 
     /// Whether `job` will run; if not, it is dropped. What it logs is in the caller's span.
-    fn queue(&self, job: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+    fn queue(&self, job: impl FnOnce(&mut Connection, &mut bool) + Send + 'static) -> bool {
         let span = Span::current();
-        let job = move |conn: &mut Connection| span.in_scope(|| job(conn));
+        let job = move |conn: &mut Connection, normal_sync: &mut bool| {
+            span.in_scope(|| job(conn, normal_sync));
+        };
         let jobs = self.writer.lock().as_ref().map(|(jobs, _)| jobs.clone());
         jobs.is_some_and(|jobs| jobs.send(Box::new(job)).is_ok())
     }
@@ -305,6 +341,7 @@ pub(crate) async fn in_time<T, E: Into<anyhow::Error>>(
 
 fn for_writing(conn: Connection) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
 }
@@ -321,8 +358,15 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
 
 fn transact<T, E: From<rusqlite::Error>>(
     conn: &mut Connection,
+    use_normal: bool,
+    normal_sync: &mut bool,
     f: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
+    if use_normal != *normal_sync {
+        let mode = if use_normal { "NORMAL" } else { "FULL" };
+        conn.pragma_update(None, "synchronous", mode)?;
+        *normal_sync = use_normal;
+    }
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let value = f(&transaction)?;
     transaction.commit()?;
@@ -398,6 +442,29 @@ mod tests {
             .await
             .expect("the writer still works");
         assert_eq!(groups(&db).await, ["c"]);
+    }
+
+    #[tokio::test]
+    async fn writer_uses_wal_and_switches_synchronous_for_write_normal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = testing::open(&dir);
+        let read_pragmas = |transaction: &Transaction<'_>| {
+            Ok::<_, rusqlite::Error>((
+                transaction
+                    .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?,
+                transaction.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))?,
+            ))
+        };
+        assert_eq!(db.write(read_pragmas).await, Ok(("wal".to_owned(), 2)));
+        assert_eq!(
+            db.write_normal(read_pragmas).await,
+            Ok(("wal".to_owned(), 1))
+        );
+        assert_eq!(
+            db.write_normal(read_pragmas).await,
+            Ok(("wal".to_owned(), 1))
+        );
+        assert_eq!(db.write(read_pragmas).await, Ok(("wal".to_owned(), 2)));
     }
 
     /// The ids of two rows that `add` inserts, with all of them deleted in between.

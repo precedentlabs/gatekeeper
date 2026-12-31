@@ -117,14 +117,14 @@ fn forwarded(headers: &HeaderMap, dropped: impl Fn(&str) -> bool) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{ApiSet, AuthStyle, credential};
+    use crate::catalog::{ApiSet, AuthStyle, EndpointUrls, credential};
 
     fn endpoint(kind: Kind, credential: Credential) -> Endpoint {
         Endpoint {
             id: 1,
             name: "e".into(),
             kind,
-            base_url: "http://upstream/v1".parse().expect("a URL"),
+            urls: EndpointUrls::new("http://upstream/v1".parse().expect("a URL")),
             credential,
             apis: ApiSet::default(),
             priority: 0,

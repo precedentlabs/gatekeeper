@@ -35,6 +35,7 @@ indexmap = { version = "2.15.0", features = ["serde"] }
 jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 keyring = "4.2.0"
 keyring-core = "1.1.1"
+memchr = "2.8.4"
 moka = { version = "0.12.16", features = ["sync"] }
 parking_lot = "0.13.0"
 rand = "0.10.5"

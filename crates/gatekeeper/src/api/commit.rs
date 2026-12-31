@@ -306,6 +306,7 @@ pub(super) mod tests {
             is_admin_key: true,
             conn_id: 1,
             ip: [192, 0, 2, 1].into(),
+            ip_str: "192.0.2.1".into(),
         }
     }
 

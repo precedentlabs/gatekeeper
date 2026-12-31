@@ -123,12 +123,17 @@ CREATE TABLE policy_block (
     y           REAL NOT NULL
 ) STRICT;
 
+CREATE INDEX policy_block_policy ON policy_block (policy_id);
+
 CREATE TABLE policy_edge (
     policy_id  TEXT NOT NULL REFERENCES policy (id) ON DELETE CASCADE,
     from_block TEXT NOT NULL REFERENCES policy_block (id) ON DELETE CASCADE,
     to_block   TEXT NOT NULL REFERENCES policy_block (id) ON DELETE CASCADE,
     PRIMARY KEY (from_block, to_block)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX policy_edge_policy ON policy_edge (policy_id);
+CREATE INDEX policy_edge_to ON policy_edge (to_block);
 
 -- No foreign keys: usage outlives the users, models and endpoints it names.
 CREATE TABLE usage (

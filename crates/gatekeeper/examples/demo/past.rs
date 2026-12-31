@@ -185,6 +185,7 @@ fn completion(
             is_admin_key: false,
             conn_id: Who::conn_id(shift.from),
             ip: who.ip,
+            ip_str: who.ip.to_string().into(),
         },
         model: Arc::clone(model),
         endpoint: Some(Arc::clone(&route.endpoint)),

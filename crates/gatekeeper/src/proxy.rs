@@ -6,6 +6,7 @@
 pub mod balance;
 pub mod body;
 pub mod headers;
+mod json;
 pub mod meter;
 pub mod models;
 pub mod records;
@@ -21,7 +22,6 @@ use std::sync::Arc;
 use axum::{
     Extension, Router,
     extract::{Request, State},
-    middleware::{self, Next},
     response::Response,
     routing::{any, get, head, post},
 };
@@ -45,8 +45,9 @@ use self::{
 };
 use crate::{
     audit::{Event, Kind, REASON, Severity},
-    catalog::{Api, Model, Route, UserToken},
+    catalog::{Api, EndpointRoute, Model, Route, UserToken},
     error::{ApiError, Dialect},
+    filter,
     ssh::Identity,
     state::{AppState, Snapshot},
     store::usage::COUNT_TOKENS,
@@ -66,7 +67,7 @@ pub struct ProxyState {
 /// A route that is passed through.
 pub struct Operation {
     /// Below `/v1/`, here and at the endpoint.
-    path: &'static str,
+    route: EndpointRoute,
     api: Api,
     /// In usage records.
     name: &'static str,
@@ -75,22 +76,22 @@ pub struct Operation {
 }
 
 const OPERATIONS: [Operation; 7] = [
-    Operation::new("chat/completions", Api::Chat, "chat"),
-    Operation::new("completions", Api::Completions, "completions"),
-    Operation::new("responses", Api::Responses, "responses"),
-    Operation::new("messages", Api::Messages, "messages"),
-    Operation::new("embeddings", Api::Embeddings, "embeddings"),
-    Operation::new("rerank", Api::Rerank, "rerank"),
+    Operation::new(EndpointRoute::ChatCompletions, Api::Chat, "chat"),
+    Operation::new(EndpointRoute::Completions, Api::Completions, "completions"),
+    Operation::new(EndpointRoute::Responses, Api::Responses, "responses"),
+    Operation::new(EndpointRoute::Messages, Api::Messages, "messages"),
+    Operation::new(EndpointRoute::Embeddings, Api::Embeddings, "embeddings"),
+    Operation::new(EndpointRoute::Rerank, Api::Rerank, "rerank"),
     Operation {
         is_limited: false,
-        ..Operation::new("messages/count_tokens", Api::Messages, COUNT_TOKENS)
+        ..Operation::new(EndpointRoute::CountTokens, Api::Messages, COUNT_TOKENS)
     },
 ];
 
 impl Operation {
-    const fn new(path: &'static str, api: Api, name: &'static str) -> Self {
+    const fn new(route: EndpointRoute, api: Api, name: &'static str) -> Self {
         Self {
-            path,
+            route,
             api,
             name,
             is_limited: true,
@@ -114,20 +115,20 @@ pub fn routes() -> Router<Arc<AppState>> {
                 .await
                 .unwrap_or_else(|error| error.render(dialect))
         };
-        routes = routes.route(&format!("/v1/{}", operation.path), post(handler));
+        routes = routes.route(&format!("/v1/{}", operation.route.path()), post(handler));
     }
     routes
         .method_not_allowed_fallback(unsupported)
-        .layer(middleware::from_fn(refuse_websocket))
+        .layer(filter::filter(refuse_websocket))
 }
 
 /// Codex tries a WebSocket first, and falls back to HTTP at once only on status 426.
-async fn refuse_websocket(request: Request, next: Next) -> Response {
-    let upgrade = request.headers().get(UPGRADE);
-    if !upgrade.is_some_and(|to| to.as_bytes().eq_ignore_ascii_case(b"websocket")) {
-        return next.run(request).await;
-    }
-    ApiError::WebSocketRefused.render(Dialect::of_path(request.uri().path()))
+fn refuse_websocket(request: &Request) -> Option<Response> {
+    let upgrade = request.headers().get(UPGRADE)?;
+    upgrade
+        .as_bytes()
+        .eq_ignore_ascii_case(b"websocket")
+        .then(|| ApiError::WebSocketRefused.render(Dialect::of_path(request.uri().path())))
 }
 
 async fn unsupported(uri: Uri) -> Response {
@@ -377,6 +378,7 @@ mod tests {
             is_admin_key: false,
             conn_id: 1,
             ip: [192, 0, 2, 1].into(),
+            ip_str: "192.0.2.1".into(),
         };
         (state, identity)
     }
@@ -569,5 +571,66 @@ mod tests {
         assert_eq!(request.await, "no_endpoint_available");
         assert!(is_admitted.load(SeqCst));
         drop(others);
+    }
+
+    #[tokio::test]
+    async fn refuse_websocket_short_circuits_with_unsupported_endpoint() {
+        use std::{
+            future::ready,
+            sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        };
+
+        use axum::body::Body;
+        use http::StatusCode;
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let count = move || {
+            counter.fetch_add(1, SeqCst);
+            ready(())
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(count))
+            .layer(filter::filter(refuse_websocket));
+
+        for upgrade in ["websocket", "WebSocket"] {
+            let req = Request::post("/v1/chat/completions")
+                .header(UPGRADE, upgrade)
+                .body(Body::empty())
+                .expect("valid");
+            let res = app.clone().oneshot(req).await.expect("ok");
+            assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED, "{upgrade}");
+            let body = res.into_body().collect().await.expect("short").to_bytes();
+            assert!(
+                body.windows(20).any(|w| w == b"unsupported_endpoint"),
+                "{upgrade}"
+            );
+            assert_eq!(hits.load(SeqCst), 0, "{upgrade}");
+        }
+        for upgrade in [None, Some("h2c")] {
+            let base = Request::post("/v1/chat/completions");
+            let req = upgrade
+                .into_iter()
+                .fold(base, |b, v| b.header(UPGRADE, v))
+                .body(Body::empty())
+                .expect("valid");
+            let res = app.clone().oneshot(req).await.expect("ok");
+            assert_eq!(res.status(), StatusCode::OK, "{upgrade:?}");
+        }
+        assert_eq!(hits.load(SeqCst), 2);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let req = Request::post("/v1/chat/completions")
+            .header(UPGRADE, "WebSocket")
+            .body(Body::empty())
+            .expect("valid");
+        let res = routes()
+            .with_state(state(&dir))
+            .oneshot(req)
+            .await
+            .expect("ok");
+        assert_eq!(res.status(), StatusCode::UPGRADE_REQUIRED);
     }
 }

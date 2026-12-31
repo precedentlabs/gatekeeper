@@ -6,17 +6,19 @@
 
 use std::{
     io,
+    mem::MaybeUninit,
     pin::Pin,
+    slice,
     task::{Context, Poll, ready},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zstd_safe::{
-    CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective,
+    CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, WriteBuf, zstd_sys::ZSTD_EndDirective,
 };
 
 /// Fast compression level with strong ratio on JSON, code and SSE framing.
-pub const STREAM_LEVEL: i32 = 3;
+pub const STREAM_LEVEL: i32 = 1;
 /// 128 KiB sliding window per direction; bounds per-channel encoder and decoder memory.
 pub const STREAM_WINDOW_LOG: u32 = 17;
 
@@ -174,9 +176,19 @@ impl<S> ZstdStream<S> {
 
     fn decompress_step(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
         let mut input = InBuffer::around(&self.in_buf[self.in_pos..self.in_len]);
-        let dst = buf.initialize_unfilled();
-        let dst_len = dst.len();
-        let mut output = OutBuffer::around(dst);
+        let dst_len = buf.remaining();
+        #[expect(
+            unsafe_code,
+            reason = "decompress directly into ReadBuf's uninitialized spare capacity without zeroing it first"
+        )]
+        // SAFETY: `UninitBuf` and `ZSTD_decompressStream` only write initialized `u8` bytes
+        // through `*mut u8` and never de-initialize any already-initialized bytes.
+        let unfilled = unsafe { buf.unfilled_mut() };
+        let mut uninit = UninitBuf {
+            buf: unfilled,
+            len: 0,
+        };
+        let mut output = OutBuffer::around(&mut uninit);
         let hint = self
             .decoder
             .decompress_stream(&mut output, &mut input)
@@ -184,6 +196,16 @@ impl<S> ZstdStream<S> {
         let consumed = input.pos();
         let produced = output.pos();
         self.in_pos += consumed;
+        #[expect(
+            unsafe_code,
+            reason = "mark the bytes just written by ZSTD_decompressStream as initialized"
+        )]
+        // SAFETY: `decompress_stream` returned `Ok`, so `zstd-safe` guarantees the first
+        // `produced` bytes of `buf`'s unfilled region were initialized (`produced <= dst_len`
+        // because `OutBuffer::pos` asserts `pos <= capacity`).
+        unsafe {
+            buf.assume_init(produced);
+        }
         buf.advance(produced);
         if hint == 0 {
             self.ended = true;
@@ -290,6 +312,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ZstdStream<S> {
             ready!(this.poll_end_op(cx, ZSTD_EndDirective::ZSTD_e_end))?;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+struct UninitBuf<'a> {
+    buf: &'a mut [MaybeUninit<u8>],
+    len: usize,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "zstd_safe::WriteBuf has no safe MaybeUninit impl; wrapping ReadBuf::unfilled_mut avoids zeroing spare capacity on every poll_read"
+)]
+// SAFETY:
+// - `as_mut_ptr` points to `self.buf`, valid for writing `capacity()` (`self.buf.len()`) bytes;
+//   neither changes while mutably borrowed.
+// - `as_slice` covers only `self.buf[..self.len]`, starting empty and extended only by
+//   `filled_until(n)`, whose caller guarantees those `n` bytes are initialized.
+unsafe impl WriteBuf for UninitBuf<'_> {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.len` starts at 0 and only updates in `filled_until` when
+        // `n <= self.buf.len()`; `filled_until`'s caller guarantees those `n` bytes are initialized.
+        unsafe { slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len) }
+    }
+
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr().cast::<u8>()
+    }
+
+    unsafe fn filled_until(&mut self, n: usize) {
+        if n <= self.buf.len() {
+            self.len = n;
+        }
     }
 }
 
@@ -481,6 +539,11 @@ mod tests {
             let wire = RecordStream::from_bytes(Vec::new());
             let mut writer = ZstdStream::new(wire).expect("writer");
             writer.write_all(&payload).await.expect(name);
+            let encoder_size = writer.encoder.sizeof();
+            assert!(
+                payload.len() <= 128 * 1024 || (128 * 1024..1_100_000).contains(&encoder_size),
+                "{name}: expected initialized level-1 CCtx size in 128 KiB..1.1 MB, got {encoder_size}"
+            );
             writer.shutdown().await.expect(name);
             let compressed = writer.inner.buf;
             assert!(
@@ -702,5 +765,119 @@ mod tests {
             decode_single_frame(&ending.inner.buf),
             &rand_data[..200 * 1024]
         );
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "read untouched sentinel bytes from a backing array initialized before ReadBuf::uninit"
+    )]
+    fn assert_tail_sentinel(backing: &[MaybeUninit<u8>], start: usize, sentinel: u8, name: &str) {
+        assert!(
+            backing[start..]
+                .iter()
+                // SAFETY: callers initialize every slot of `backing` to `sentinel` before
+                // wrapping it in `ReadBuf::uninit`, and `ZstdStream` only writes initialized `u8`s.
+                .all(|b| unsafe { b.assume_init() } == sentinel),
+            "{name}: bytes beyond {start} were modified"
+        );
+    }
+
+    #[test]
+    fn decompresses_into_uninit_read_buf_without_zeroing_tail() {
+        const SENTINEL: u8 = 0xA5;
+        let mut cx = Context::from_waker(Waker::noop());
+        let small = b"hello uninit";
+        let small_wire = encode_with_window(small, STREAM_WINDOW_LOG);
+
+        // Partial fill: empty, prefixed, and with pre-initialized spare bytes below and above end.
+        for (name, prefix, spare_init) in [
+            ("empty", b"".as_slice(), 0),
+            ("prefixed", b"pre:".as_slice(), 0),
+            ("spare below end", b"pre:".as_slice(), 4),
+            ("spare above end", b"pre:".as_slice(), 20),
+        ] {
+            let mut reader =
+                ZstdStream::new(RecordStream::from_bytes(small_wire.clone())).expect(name);
+            let mut backing = [MaybeUninit::new(SENTINEL); 128];
+            let mut buf = ReadBuf::uninit(&mut backing);
+            buf.put_slice(prefix);
+            if spare_init > 0 {
+                buf.put_slice(&vec![0x5Au8; spare_init]);
+                buf.set_filled(prefix.len());
+            }
+            let poll = Pin::new(&mut reader).poll_read(&mut cx, &mut buf);
+            assert!(
+                matches!(poll, Poll::Ready(Ok(()))),
+                "{name}: unexpected poll: {poll:?}"
+            );
+            let expected: Vec<u8> = [prefix, small.as_slice()].concat();
+            let expected_init = expected.len().max(prefix.len() + spare_init);
+            assert_eq!(buf.filled(), expected.as_slice(), "{name}");
+            assert_eq!(buf.initialized().len(), expected_init, "{name}");
+            assert_tail_sentinel(&backing, expected_init, SENTINEL, name);
+        }
+
+        // Multi-chunk: full fills set `decoder_has_output`, final partial fill keeps tail.
+        let large = b"uninit-chunk-0123\n".repeat(400);
+        let mut large_reader = ZstdStream::new(RecordStream::from_bytes(encode_with_window(
+            &large,
+            STREAM_WINDOW_LOG,
+        )))
+        .expect("large reader");
+        let mut collected = Vec::with_capacity(large.len());
+        let mut saw_decoder_has_output = false;
+        let mut saw_partial_tail = false;
+        loop {
+            let mut chunk_backing = [MaybeUninit::new(SENTINEL); 1024];
+            let mut chunk_buf = ReadBuf::uninit(&mut chunk_backing);
+            let poll = Pin::new(&mut large_reader).poll_read(&mut cx, &mut chunk_buf);
+            assert!(
+                matches!(poll, Poll::Ready(Ok(()))),
+                "unexpected poll: {poll:?}"
+            );
+            let n = chunk_buf.filled().len();
+            if n == 0 {
+                break;
+            }
+            assert_eq!(chunk_buf.initialized().len(), n);
+            saw_decoder_has_output |= large_reader.decoder_has_output;
+            collected.extend_from_slice(chunk_buf.filled());
+            if n < chunk_backing.len() {
+                saw_partial_tail = true;
+                assert_tail_sentinel(&chunk_backing, n, SENTINEL, "partial chunk");
+            }
+        }
+        assert!(
+            saw_decoder_has_output,
+            "expected full fill to buffer output"
+        );
+        assert!(saw_partial_tail, "expected final partial chunk");
+        assert_eq!(collected, large);
+
+        // Error path leaves `buf.filled()` and `buf.initialized()` empty, including when the
+        // checksum fails after decoding the payload into the caller's spare capacity.
+        let mut bad_checksum = small_wire;
+        *bad_checksum.last_mut().expect("non-empty frame") ^= 0xFF;
+        for (name, wire) in [
+            ("invalid magic", b"not-zstd".to_vec()),
+            ("bad checksum", bad_checksum),
+        ] {
+            let mut err_reader = ZstdStream::new(RecordStream::from_bytes(wire)).expect(name);
+            let mut err_backing = [MaybeUninit::new(SENTINEL); 128];
+            let mut err_buf = ReadBuf::uninit(&mut err_backing);
+            let poll = Pin::new(&mut err_reader).poll_read(&mut cx, &mut err_buf);
+            let Poll::Ready(Err(err)) = poll else {
+                panic!("{name}: expected Ready(Err), got {poll:?}");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}: {err}");
+            assert!(
+                err_buf.filled().is_empty(),
+                "{name}: filled must stay empty"
+            );
+            assert!(
+                err_buf.initialized().is_empty(),
+                "{name}: initialized must stay empty"
+            );
+        }
     }
 }
