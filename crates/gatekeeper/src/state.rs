@@ -64,14 +64,12 @@ pub(crate) type AsyncLock<T = ()> = tokio::sync::Mutex<T>;
 pub type Rights = tokio::sync::RwLock<()>;
 
 const SHARDS: usize = 8;
-/// Requests at once on a client before the next one is used, and the idle connections it keeps per
-/// host.
-const MAX_RUNNING: usize = 32;
-/// HTTP/2 receive window per stream; the connection gets [`MAX_RUNNING`] times this, so unread
-/// answers on one client cannot stall the other requests it takes before spilling over.
-const H2_STREAM_WINDOW: u32 = 512 << 10;
-#[expect(clippy::cast_possible_truncation, reason = "MAX_RUNNING is 32")]
-const H2_CONNECTION_WINDOW: u32 = H2_STREAM_WINDOW * MAX_RUNNING as u32;
+/// The idle connections that a client keeps per host.
+const MAX_IDLE_PER_HOST: usize = 32;
+/// HTTP/2 receive window per stream. It limits a large answer from far away: 2 MiB per round trip.
+const H2_STREAM_WINDOW: u32 = 2 << 20;
+/// How many unread answers a connection has room for before they stall its other requests.
+const H2_UNREAD: u32 = 8;
 
 struct Shard {
     client: reqwest::Client,
@@ -423,11 +421,14 @@ impl ClientPool {
         Ok(Self { shards })
     }
 
+    /// The client with the fewest requests, the first of several: what comes one after the other
+    /// keeps one connection warm, and what runs at once is spread, because one HTTP/2 connection
+    /// serves its requests far more slowly than several do.
     fn pick(&self) -> Client<'_> {
         let shard = self
             .shards
             .iter()
-            .min_by_key(|shard| shard.running.count().max(MAX_RUNNING - 1))
+            .min_by_key(|shard| shard.running.count())
             .unwrap_or(&self.shards[0]);
         Client {
             client: &shard.client,
@@ -437,11 +438,18 @@ impl ClientPool {
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    #[cfg(feature = "bench")]
+    let builder = if std::env::var_os("BENCH_HTTP2").is_some() {
+        builder.http2_prior_knowledge()
+    } else {
+        builder
+    };
+    builder
         .connect_timeout(Duration::from_secs(10))
-        .pool_max_idle_per_host(MAX_RUNNING)
+        .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
         .http2_initial_stream_window_size(H2_STREAM_WINDOW)
-        .http2_initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .http2_initial_connection_window_size(H2_STREAM_WINDOW * H2_UNREAD)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
 }
@@ -879,7 +887,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstreams_reuse_first_shard_spill_over_and_isolate_public_pool() {
+    async fn upstreams_reuse_the_first_shard_spread_what_runs_at_once_and_isolate_the_public_pool()
+    {
         use foldhash::HashSet;
 
         use crate::catalog::testing::endpoint;
@@ -897,38 +906,26 @@ mod tests {
         }
         assert_eq!(state.shared.upstream.running(), 0);
 
-        // Fill every shard to MAX_RUNNING; the first stays in use until MAX_RUNNING are held,
-        // then requests spill to the next shard in order.
-        let mut held = Vec::with_capacity(SHARDS);
-        let mut any_set = HashSet::default();
-        for _ in 0..SHARDS {
-            let group: Vec<_> = (0..MAX_RUNNING)
-                .map(|_| state.client(&private, false).expect("client"))
-                .collect();
-            let shard_ptr = ptr(&group[0]);
-            assert!(group.iter().all(|c| ptr(c) == shard_ptr));
-            assert!(
-                any_set.insert(shard_ptr),
-                "each full shard spills to a new one"
-            );
-            held.push(group);
-        }
+        // What runs at once is spread evenly.
+        let all = || {
+            let clients = (0..SHARDS).map(|_| state.client(&private, false).expect("client"));
+            clients.collect::<Vec<_>>()
+        };
+        let mut held = all();
+        let any_set: HashSet<_> = held.iter().map(ptr).collect();
         assert_eq!(any_set.len(), SHARDS);
-
-        // With all shards full, picks go to the shard with the fewest running requests.
-        let overflow: Vec<_> = (0..SHARDS)
-            .map(|_| state.client(&private, false).expect("client"))
-            .collect();
-        let overflow_set: HashSet<_> = overflow.iter().map(ptr).collect();
-        assert_eq!(overflow_set, any_set);
-        let freed_ptr = ptr(&held[3][0]);
-        held[3].pop();
+        let second_round = all();
+        assert_eq!(
+            second_round.iter().map(ptr).collect::<HashSet<_>>(),
+            any_set
+        );
+        let freed_ptr = ptr(&held.swap_remove(3));
         assert_eq!(
             ptr(&state.client(&private, false).expect("client")),
             freed_ptr,
             "picks the shard with the fewest running requests"
         );
-        drop(overflow);
+        drop(second_round);
         drop(held);
         assert_eq!(state.shared.upstream.running(), 0);
 
@@ -953,7 +950,7 @@ mod tests {
             .expect("a free port");
         let address = listener.local_addr().expect("bound");
         let localhost = endpoint(&format!("http://localhost:{}/", address.port()));
-        let mut filler = Vec::with_capacity(SHARDS * MAX_RUNNING);
+        let mut held = Vec::with_capacity(SHARDS);
         let mut public_set = HashSet::default();
         for shard in 0..SHARDS {
             let client = state
@@ -974,11 +971,11 @@ mod tests {
                 "shard {shard}: {error:?}"
             );
             drop(client);
-            filler.extend((0..MAX_RUNNING).map(|_| state.client(&public, false).expect("client")));
+            held.push(state.client(&public, false).expect("client"));
         }
         assert_eq!(public_set.len(), SHARDS);
         assert!(any_set.is_disjoint(&public_set));
-        drop(filler);
+        drop(held);
         assert_eq!(state.shared.upstream.running(), 0);
     }
 
@@ -1013,8 +1010,8 @@ mod tests {
             .http2_prior_knowledge()
             .build()
             .expect("h2 client");
-        let mut held = Vec::with_capacity(MAX_RUNNING - 1);
-        for _ in 0..MAX_RUNNING - 1 {
+        let mut held = Vec::new();
+        for _ in 1..H2_UNREAD {
             let answer = client
                 .get(format!("http://{address}/big"))
                 .send()

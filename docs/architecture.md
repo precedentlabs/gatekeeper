@@ -142,6 +142,7 @@ None. The pinned seams below take its place.
 | `api/service/tenants.rs` | `/service/tenants` |
 | `api/seats.rs` | `/admin/seat-invites` |
 | `web.rs`, `../build.rs` | Embedded UI |
+| `../examples/bench/` | Load bench: whole requests through real processes, alone or against another build; the feature `bench` lets it use HTTP/2 without TLS |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
 **`ui/`**
@@ -941,7 +942,7 @@ pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }  // at 
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
-pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 clients each: first below 32 running (32 idle/host; HTTP/2 512 KiB stream / 16 MiB conn), else fewest
+pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 clients each: fewest running, first of several (32 idle/host; HTTP/2 2 MiB stream / 16 MiB conn)
 impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic>; }
 // `Client::answered` moves `Running` into the response's extensions, and `proxy/upstream.rs` the `Try` whose end takes the request body back; splitting a response (as `Meter::relay` does) must keep the extensions until the body drops.
 ```

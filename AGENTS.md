@@ -23,7 +23,7 @@ compiler; on Linux the desktop app also needs `pkg-config` and the libraries tha
 |---|---|
 | Format | `cargo +nightly fmt --all` |
 | Format check (gate) | `cargo fmt --all --check` |
-| Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --all-targets -- -D warnings` |
+| Lint (gate) | `CARGO_TARGET_DIR=target/nightly cargo +nightly clippy --workspace --all-targets --all-features -- -D warnings` |
 | UI install and build (before any build of the `gatekeeper` crate, which embeds it) | `npm ci --ignore-scripts --prefix ui && npm run build --prefix ui` |
 | Web UI without a server (fixtures) | `VITE_FIXTURES=1 npm run dev --prefix ui` |
 | Tests (gate) | `cargo test --workspace` |
@@ -31,6 +31,7 @@ compiler; on Linux the desktop app also needs `pkg-config` and the libraries tha
 | Browser for the end-to-end tests (once, and after a Playwright update) | `npm exec --prefix ui -- playwright install chromium` |
 | Browser end-to-end (gate) | `npm run e2e --prefix ui` |
 | Server with the data of a made-up company and a school, on ports 8080 to 8082 | `cargo run -p gatekeeper --example demo` |
+| Speed against another build, in about a minute (before a change to a hot path is merged; how to get the other build: the top of `examples/bench/main.rs`) | `cargo build --release -p gatekeeper --example bench --features bench && target/release/examples/bench compare OTHER_BUILD` |
 | README screenshots, from that server (after a visible UI change) | `npm run screenshots --workspace @gatekeeper/e2e --prefix ui` |
 | Desktop app, release build (after `npm ci --ignore-scripts --prefix ui`) | `npm run tauri --workspace @gatekeeper/desktop --prefix ui -- build --no-bundle` |
 | Advisories (gate) | `cargo audit && npm audit --prefix ui` |

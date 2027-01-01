@@ -1066,14 +1066,18 @@ fn is_base64(text: &str) -> bool {
         let mut codes = ["u002f", "u002b", "u003d"].iter();
         part.starts_with('/') || codes.any(|sign| code.eq_ignore_ascii_case(sign))
     };
-    let mut parts = text.split('\\');
-    parts.next().is_some_and(has_only_letters)
-        && parts.all(|escaped| is_sign(escaped) && has_only_letters(escaped))
+    // Most have no escape, and then one look is enough.
+    has_only_letters(text) || {
+        let mut parts = text.split('\\');
+        parts.next().is_some_and(has_only_letters)
+            && parts.all(|escaped| is_sign(escaped) && has_only_letters(escaped))
+    }
 }
 
-/// Of both base64 alphabets.
+/// Of both base64 alphabets. Written with few comparisons, because every byte of a picture comes
+/// here: `/` and the digits are neighbours.
 const fn is_letter(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() | matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+    (byte | 0x20).is_ascii_lowercase() | matches!(byte, b'/'..=b'9' | b'+' | b'-' | b'=' | b'_')
 }
 
 /// Decodes a quoted JSON string strictly, rejecting lone surrogates when `has_escape` is true.

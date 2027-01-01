@@ -49,8 +49,11 @@ const FRAME_BYTES: u64 = 128;
 const PROGRESS_WINDOW: Duration = Duration::from_secs(30);
 const PROGRESS_BYTES: usize = 256 << 10;
 const BODY_UNREADABLE: &str = "The request body could not be read.";
-/// Bodies are sent in copies of at most so many bytes.
-const PIECE: usize = 64 << 10;
+/// Bodies are sent in copies of at most so many bytes. Smaller ones make large uploads slower.
+/// Has to stay well below the 408 KiB that hyper buffers: with more it no longer asks for the next.
+const PIECE: usize = 256 << 10;
+/// A body of so many bytes goes out whole.
+const SMALL: usize = 64 << 10;
 /// How long a request may take to end once its body was cut. The error is there at once, unless the
 /// request waits for something else, such as the window of HTTP/2.
 const CUT_TIME: Duration = Duration::from_secs(1);
@@ -97,13 +100,16 @@ struct Held {
 
 /// A body on its way to an endpoint. hyper closes a connection only after it has written all it has,
 /// unless the body returns an error. For that it has to ask for more: it gets one piece at a time,
-/// and the last byte alone, because after that it does not ask again. The pieces are copies, so that
-/// none keeps the whole buffer.
+/// and the last byte alone, because after that it does not ask again. A small body goes out whole:
+/// the system nearly always takes it at once. The pieces are copies, so that none keeps the whole
+/// buffer.
 pub(super) struct Sending {
     /// Empty before its time once the body was taken back.
     rest: Arc<Mutex<Bytes>>,
     /// How much of the body hyper has not got yet.
     left: usize,
+    /// The size of the last piece.
+    last: usize,
     /// Has one permit, which the present piece holds. Closed when the [`Try`] ends.
     turn: PollSemaphore,
     is_sent: Arc<AtomicBool>,
@@ -274,6 +280,7 @@ impl Sending {
         let sending = Self {
             rest: Arc::clone(&this_try.rest),
             left,
+            last: if left <= SMALL { left } else { 1 },
             turn: PollSemaphore::new(Arc::clone(&this_try.turn)),
             is_sent: Arc::clone(&this_try.is_sent),
         };
@@ -301,7 +308,11 @@ impl hyper::body::Body for Sending {
             };
             let piece = {
                 let mut rest = self.rest.lock();
-                let length = (self.left - 1).clamp(1, PIECE).min(rest.len());
+                let length = match self.left - self.last {
+                    0 => self.last,
+                    before => before.min(PIECE),
+                };
+                let length = length.min(rest.len());
                 rest.split_to(length)
             };
             if piece.is_empty() {
@@ -576,6 +587,15 @@ mod tests {
         }
         assert!(body.is_end_stream());
 
+        // Nothing waits for a last byte of its own in a small one.
+        let (mut small, _try) = Sending::new(vec![b'a'; SMALL].into(), Arc::default());
+        let frame = next(&mut small).expect("its turn").expect("all of it");
+        assert_eq!(
+            frame.expect("a piece").data_ref().map(Bytes::len),
+            Some(SMALL)
+        );
+        assert!(small.is_end_stream());
+
         for is_taken_back in [false, true] {
             let (mut body, this_try) = new();
             drop(next(&mut body));
@@ -608,17 +628,19 @@ mod tests {
         let address = listener.local_addr().expect("bound");
         let client = reqwest::Client::builder().no_proxy().build();
         let client = client.expect("a client");
-        let (body, mut this_try) = Sending::new(vec![b'a'; 32 << 20].into(), Arc::default());
-        let request = client.post(format!("http://{address}/"));
-        let request = request.body(reqwest::Body::wrap(body));
-        let rest = Arc::downgrade(&this_try.rest);
-        let left = || rest.upgrade().map_or(0, |rest| rest.lock().len());
-        let _silent = tokio::select! {
-            _ = this_try.send(request) => panic!("it is silent"),
-            socket = accept(&listener, left) => socket,
-        };
-        drop(this_try);
-        until(|| Handle::current().metrics().num_alive_tasks() == 0).await;
+        for length in [1000, SMALL, 32 << 20] {
+            let (body, mut this_try) = Sending::new(vec![b'a'; length].into(), Arc::default());
+            let request = client.post(format!("http://{address}/"));
+            let request = request.body(reqwest::Body::wrap(body));
+            let rest = Arc::downgrade(&this_try.rest);
+            let left = || rest.upgrade().map_or(0, |rest| rest.lock().len());
+            let _silent = tokio::select! {
+                _ = this_try.send(request) => panic!("it is silent"),
+                socket = accept(&listener, left) => socket,
+            };
+            drop(this_try);
+            until(|| Handle::current().metrics().num_alive_tasks() == 0).await;
+        }
     }
 
     /// Answers with the announced and the real length of a body, or at `/early` before it reads it,
@@ -670,6 +692,8 @@ mod tests {
         let client = client.build().expect("a client");
         for (path, length) in [
             ("read", 1),
+            ("read", SMALL),
+            ("read", SMALL + 1),
             ("read", PIECE),
             ("read", PIECE + 1),
             ("read", 2 * PIECE),
