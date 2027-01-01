@@ -56,10 +56,10 @@ const BODY_UNREADABLE: &str = "The request body could not be read.";
 /// A body of so many bytes goes out whole, zero-copy.
 const SMALL: usize = 256 << 10;
 /// Larger bodies are sent in copies of at most `PIECE` with up to `IN_FLIGHT_PIECES` in flight.
-/// Their product (`256 KiB`) must stay well below hyper's `408 KiB` HTTP/1 `DEFAULT_MAX_BUFFER_SIZE`,
+/// Their product (`384 KiB`) must stay below hyper's `408 KiB` HTTP/1 `DEFAULT_MAX_BUFFER_SIZE`,
 /// or hyper stops calling `poll_frame` when the socket stalls and `Try::drop` cannot abort it.
-const PIECE: usize = 64 << 10;
-const IN_FLIGHT_PIECES: u32 = 4;
+const PIECE: usize = 192 << 10;
+const IN_FLIGHT_PIECES: u32 = 2;
 /// How long a request may take to end once its body was cut. The error is there at once, unless the
 /// request waits for something else, such as the window of HTTP/2.
 const CUT_TIME: Duration = Duration::from_secs(1);
@@ -100,8 +100,8 @@ pub(super) struct Upload {
 type Memory = Arc<dyn Send + Sync>;
 
 /// Bytes kept alive with a guard: the request's memory permits, or an in-flight piece's permit.
-struct Held<G> {
-    bytes: Bytes,
+struct Held<B, G> {
+    bytes: B,
     _guard: G,
 }
 
@@ -316,9 +316,10 @@ impl Upload {
     }
 }
 
-impl<G> Held<G> {
-    fn share(bytes: Bytes, guard: G) -> Bytes
+impl<B, G> Held<B, G> {
+    fn share(bytes: B, guard: G) -> Bytes
     where
+        B: AsRef<[u8]> + Send + 'static,
         G: Send + 'static,
     {
         Bytes::from_owner(Self {
@@ -328,9 +329,9 @@ impl<G> Held<G> {
     }
 }
 
-impl<G> AsRef<[u8]> for Held<G> {
+impl<B: AsRef<[u8]>, G> AsRef<[u8]> for Held<B, G> {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
@@ -449,7 +450,7 @@ impl hyper::body::Body for Sending {
             let Some(piece) = shared.rest.lock().take_piece(left) else {
                 continue; // taken back just now
             };
-            let piece = Held::share(Bytes::copy_from_slice(&piece), permit);
+            let piece = Held::share(piece.to_vec(), permit);
             return Poll::Ready(Some(Ok(Frame::data(piece))));
         }
     }
@@ -802,7 +803,7 @@ mod tests {
         let next = |body: &mut Sending| body.frame().now_or_never();
 
         // Larger bodies pipeline up to IN_FLIGHT_PIECES; the final byte waits until all drain.
-        let (mut body, _try) = new(5 * PIECE);
+        let (mut body, _try) = new((IN_FLIGHT_PIECES as usize + 1) * PIECE);
         let mut held = Vec::new();
         for _ in 0..IN_FLIGHT_PIECES {
             let frame = next(&mut body).expect("pipelined").expect("more");
@@ -893,7 +894,13 @@ mod tests {
             ("small sent", SMALL, false, 1, true),
             ("small taken back before poll", SMALL, true, 1, false),
             ("large partial", SMALL + 1, false, 1, false),
-            ("large sent", SMALL + 1, false, SMALL / PIECE + 1, true),
+            (
+                "large sent",
+                SMALL + 1,
+                false,
+                SMALL.div_ceil(PIECE) + 1,
+                true,
+            ),
         ] {
             let (mut body, mut this_try) = Sending::new(vec![b'a'; length].into(), Arc::default());
             drop(take_back.then(|| this_try.take_back()));
