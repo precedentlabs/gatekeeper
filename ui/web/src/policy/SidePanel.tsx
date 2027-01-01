@@ -58,9 +58,16 @@ type SidePanelProps = {
   timezone: string;
   /** What is missing for the block to grant anything. */
   missing: string | undefined;
+  /** Set to the panel element. */
+  panelRef: RefObject<HTMLElement | null>;
   /** Set to the element around the fields of the token limits. */
   tokenLimits: RefObject<HTMLDivElement | null>;
-  onSettings: (settings: Partial<BlockSettings>) => void;
+  /** Refused text per limit field of this block, kept across block switches. */
+  refused: Partial<Record<LimitName, string | undefined>> | undefined;
+  onSettings: (
+    settings: Partial<BlockSettings>,
+    refused?: Partial<Record<LimitName, string | undefined>>,
+  ) => void;
   onLink: (link: Edge) => void;
   onUnlink: (link: Edge) => void;
   onRemove: () => void;
@@ -74,7 +81,9 @@ export function SidePanel({
   catalog,
   timezone,
   missing,
+  panelRef,
   tokenLimits,
+  refused,
   onSettings,
   onLink,
   onUnlink,
@@ -103,12 +112,14 @@ export function SidePanel({
       inherit
       value={settings[name]}
       initial={INITIAL[name]}
-      onChange={(value) => onSettings({ [name]: value })}
+      refused={refused?.[name]}
+      onChange={(value, text) => onSettings({ [name]: value }, { [name]: text })}
     />
   );
 
   return (
     <aside
+      ref={panelRef}
       aria-label={`Settings of ${name}`}
       className="nokey flex w-88 shrink-0 flex-col gap-4 overflow-y-auto border-l p-4 max-md:w-full max-md:border-t max-md:border-l-0"
     >

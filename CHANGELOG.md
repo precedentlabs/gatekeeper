@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Policy editor: Save is refused while a limit field holds invalid text, and leads to that field. Before, the earlier limit was saved without a word. The text and its error stay until they are corrected.
+
 ## [0.3.5] - 2026-12-31
 
 ### Added

@@ -3,12 +3,16 @@ import type { Block, BlockSettings, BlockTarget, Edge, Policy } from "@gatekeepe
 import type { Edge as FlowEdge, Node, XYPosition } from "@xyflow/react";
 import { useMemo, useState } from "react";
 
+import type { LimitName } from "../limits/names";
 import type { Catalog } from "./catalog";
 import { INHERIT_ALL } from "./describe";
 import { type Graph, autoLink, isSubject } from "./graph";
 
 /** The position of `block` is the one it was loaded with; the node has the current one. */
-export type BlockNode = Node<{ block: Block }, "subject" | "provider" | "model">;
+export type BlockNode = Node<
+  { block: Block; refused?: Partial<Record<LimitName, string | undefined>> },
+  "subject" | "provider" | "model"
+>;
 
 export type Draft = Pick<Policy, "name" | "timezone" | "enabled"> & {
   nodes: BlockNode[];
@@ -100,12 +104,19 @@ export const changeSettings = (
   draft: Draft,
   id: string,
   settings: Partial<BlockSettings>,
+  refused?: Partial<Record<LimitName, string | undefined>>,
 ): Draft => ({
   ...draft,
   nodes: draft.nodes.map((node) => {
     if (node.id !== id) return node;
     const { block } = node.data;
-    return { ...node, data: { block: { ...block, settings: { ...block.settings, ...settings } } } };
+    return {
+      ...node,
+      data: {
+        block: { ...block, settings: { ...block.settings, ...settings } },
+        refused: { ...node.data.refused, ...refused },
+      },
+    };
   }),
 });
 
@@ -189,7 +200,10 @@ export function useDraft(saved: Policy) {
   const [draft, edit] = useState(() => openDraft(saved));
   const content = useMemo(() => contentOf(toPolicy(draft, base)), [draft, base]);
   const baseContent = useMemo(() => contentOf(base), [base]);
-  const dirty = content !== baseContent;
+  const refused = draft.nodes.find(({ data }) =>
+    Object.values(data.refused ?? {}).some((text) => text !== undefined),
+  )?.id;
+  const dirty = content !== baseContent || refused !== undefined;
 
   function load(policy: Policy) {
     setBase(policy);
@@ -203,6 +217,8 @@ export function useDraft(saved: Policy) {
     base,
     draft,
     dirty,
+    /** The first block with a refused limit text, if any. */
+    refused,
     /** Changes with every edit, but not with selection. */
     content,
     edit,

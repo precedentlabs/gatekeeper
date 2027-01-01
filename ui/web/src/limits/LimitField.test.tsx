@@ -86,6 +86,11 @@ test("typed text is stored in the unit's form; invalid text keeps the earlier li
     expect(field.onChange.mock.lastCall?.[0], message).toBe(stored ?? start);
     expect(field.input().value, message).toBe(typed);
     expect(field.alert(), message).toBe(error ?? null);
+    if (error) {
+      fireEvent.blur(field.input());
+      expect(field.input().value, `${message} (after blur)`).toBe(typed);
+      expect(field.alert(), `${message} (after blur)`).toBe(error);
+    }
     cleanup();
   }
 });

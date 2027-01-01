@@ -313,7 +313,7 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 - Three block components share one frame: coloured header with icon and name, then compact rows for requests/min, running at once, per month (budget and token limits in one row, `$500, 10M in`), time windows and priority class. An unset row reads "inherits" in muted text. Clicking a block opens a side panel to edit it: each limit is Inherit / Unlimited / Value; the priority class is Inherit / High / Normal / Low; windows use a weekday-by-hour grid; providers have an "All models" switch; groups have "Count per member / shared".
 - Blocks without a complete path show a warning state and "grants nothing". So does a block of a global provider or model that is not assigned any more ("No longer assigned to your organization.") or that an own model of the same name hides; the palette leaves these out. A global provider or model is marked "from your service" in the palette, on its block and in the link menus.
 - Where a budget applies to a model that has no price above 0 and no token limit applies on that path, the block with the budget names the model and offers the token limits.
-- Edits stay local until Save. Leaving with unsaved changes asks first. A 409 offers Reload or Overwrite. Server validation errors highlight the named block.
+- Edits stay local until Save. Leaving with unsaved changes asks first. Save is refused while a limit field holds text that is no valid limit; the text and its error stay, and Save leads to the field. A 409 offers Reload or Overwrite. Server validation errors highlight the named block.
 
 ### 10. Desktop app
 

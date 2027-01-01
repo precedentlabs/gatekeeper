@@ -82,7 +82,7 @@ type Failure = { message: string; block: string | undefined; content: string };
 type EditorProps = { policy: Policy; catalog: Catalog };
 
 function EditorPage({ policy, catalog }: EditorProps) {
-  const { base, draft, dirty, content, edit, load, setBase } = useDraft(policy);
+  const { base, draft, dirty, refused, content, edit, load, setBase } = useDraft(policy);
   const policies = usePolicies();
   const save = useSavePolicy();
   const scope = useContext(ScopeContext);
@@ -94,6 +94,7 @@ function EditorPage({ policy, catalog }: EditorProps) {
   const graph = useGraph(draft);
   const inert = useMemo(() => grantsNothing(graph, catalog), [graph, catalog]);
   const idle = useMemo(() => idleBudgets(graph, catalog), [graph, catalog]);
+  const panelRef = useRef<HTMLElement>(null);
   /** The token limit fields of the open side panel. */
   const tokenLimits = useRef<HTMLDivElement>(null);
   const openTokenLimits = useCallback((id: string) => {
@@ -126,6 +127,14 @@ function EditorPage({ policy, catalog }: EditorProps) {
 
   async function store(over: Policy) {
     setFailure(undefined);
+    if (refused) {
+      flushSync(() => edit((d) => select(d, refused)));
+      const input = panelRef.current!.querySelector<HTMLInputElement>("input:invalid")!;
+      input.scrollIntoView({ block: "nearest" });
+      input.reportValidity();
+      input.focus();
+      return;
+    }
     const sent = toPolicy(draft, over);
     try {
       const { version } = await save.mutateAsync(sent);
@@ -263,13 +272,17 @@ function EditorPage({ policy, catalog }: EditorProps) {
           {open && (
             <SidePanel
               key={open.id}
+              panelRef={panelRef}
               block={open.data.block}
               graph={graph}
               catalog={catalog}
               timezone={draft.timezone}
               missing={inert.get(open.id)}
               tokenLimits={tokenLimits}
-              onSettings={(settings) => edit((d) => changeSettings(d, open.id, settings))}
+              refused={open.data.refused}
+              onSettings={(settings, refusedLimits) =>
+                edit((d) => changeSettings(d, open.id, settings, refusedLimits))
+              }
               onLink={(link) => edit((d) => addLink(d, link))}
               onUnlink={(link) => edit((d) => removeLink(d, link))}
               onRemove={() => edit((d) => removeBlock(d, open.id))}
