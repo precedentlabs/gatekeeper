@@ -799,10 +799,12 @@ async fn an_error_of_a_global_model_keeps_its_name_and_loses_its_text() {
 }
 
 #[tokio::test]
-async fn a_response_of_a_global_model_that_failed_with_status_200_loses_its_text() {
+async fn an_answer_of_a_global_model_that_failed_with_status_200_loses_its_text() {
     let setup = Setup::start().await;
     let Setup { upstream, .. } = &setup;
-    setup.set_endpoints(r#"apis = '["responses"]'"#).await;
+    setup
+        .set_endpoints(r#"apis = '["chat","responses"]'"#)
+        .await;
     setup.assign("a", json!({})).await;
     let bob = setup.bob("a", &setup.alice).await;
     let own = "The provider of this model could not serve the request.";
@@ -832,6 +834,57 @@ async fn a_response_of_a_global_model_that_failed_with_status_200_loses_its_text
     for row in &rows {
         assert_eq!([&row["tok_in"], &row["tok_out"]], [3, 2]);
     }
+
+    // An answer without an error passes byte for byte.
+    let answer = r#"{"id":"c",  "error":null,"choices":[{"error":null,"message":{"content":"an \"error\""}}]}"#;
+    upstream.script(Reply::default().head(200, &[]).send(answer));
+    let passed = text(chat(&bob, "mini", "")).await;
+    assert_eq!(passed, (200, answer.to_owned()));
+    let events = format!("data: {answer}\n\ndata: [DONE]\n\n");
+    upstream.script(Reply::default().head(200, STREAM).send(events.clone()));
+    let passed = text(chat(&bob, "mini", r#","stream":true"#)).await;
+    assert_eq!(passed, (200, events));
+
+    // As OpenRouter tells of an error of the vendor behind it: alone, or beside what came before it.
+    let error = json!({"code": 429, "message": secret, "metadata": {"raw": secret}});
+    let choice = |part: &str| {
+        let mut choice = json!({"index": 0, "finish_reason": "error", "error": error});
+        choice[part] = json!({"role": "assistant", "content": "partial"});
+        json!({"id": "gen-1", "choices": [choice]})
+    };
+    let alone = json!({"id": "gen-1", "error": error});
+    let of_choice = "/choices/0/error";
+    let mut kept = Vec::new();
+    for (case, sent, place, is_stream) in [
+        ("alone", alone, "/error", false),
+        ("in a choice", choice("message"), of_choice, false),
+        ("in a choice of a stream", choice("delta"), of_choice, true),
+    ] {
+        let (reply, options, begin, end) = if is_stream {
+            (
+                Reply::default().head(200, STREAM),
+                r#","stream":true"#,
+                "data: ",
+                "\n\n",
+            )
+        } else {
+            (Reply::default().head(200, &[]), "", "", "")
+        };
+        upstream.script(reply.send(format!("{begin}{sent}{end}")));
+        let (status, answer) = text(chat(&bob, "mini", options)).await;
+        assert_eq!(status, 200, "{case}");
+        let told = answer.strip_prefix(begin).expect("the same format");
+        let mut told: Value = serde_json::from_str(told).expect("one JSON value");
+        let mut rest = sent;
+        let [told_error, _] = [&mut told, &mut rest]
+            .map(|answer| answer.pointer_mut(place).expect("an error").take());
+        assert_eq!(told, rest, "{case}: what is not the error stays");
+        assert_eq!(told_error["code"], 429, "{case}");
+        if told_error["message"] != own || answer.contains(secret) {
+            kept.push((case, answer));
+        }
+    }
+    assert!(kept.is_empty(), "the text of the upstream: {kept:#?}");
     setup.gateway.stop().await;
 }
 
