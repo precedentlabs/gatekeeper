@@ -967,12 +967,19 @@ async fn an_answer_of_a_global_model_that_failed_with_status_200_loses_its_text(
     // One that is too large to be read passes.
     let usage = json!({"input_tokens": 3, "output_tokens": 2});
     let large = "x".repeat(1 << 20);
-    for (input, sent, expected) in [("", secret, own), (&*large, secret, secret)] {
-        let response = |text: &str| {
-            json!({"id": "resp_1", "status": "failed", "instructions": input, "usage": usage,
-                   "error": {"code": "server_error", "message": text}})
-        };
-        let sent = response(sent).to_string();
+    let response = |text: &str, instructions: Option<&str>| {
+        let mut value = json!({"id": "resp_1", "status": "failed", "usage": usage,
+                               "error": {"code": "server_error", "message": text}});
+        if let Some(instructions) = instructions {
+            value["instructions"] = instructions.into();
+        }
+        value
+    };
+    for (input, sent, expected, kept) in [
+        ("", secret, own, None),
+        (&*large, secret, secret, Some(&*large)),
+    ] {
+        let sent = response(sent, Some(input)).to_string();
         let length = sent.len().to_string();
         let (begin, end) = sent.split_at(40);
         let reply = Reply::default().head(200, &[("content-length", &length)]);
@@ -982,7 +989,7 @@ async fn an_answer_of_a_global_model_that_failed_with_status_200_loses_its_text(
         let request = bob.request(Method::POST, "/v1/responses").body(body);
         let (status, answer) = text(request).await;
         let answer: Value = serde_json::from_str(&answer).expect("JSON");
-        assert!(answer == response(expected), "{} bytes", sent.len());
+        assert!(answer == response(expected, kept), "{} bytes", sent.len());
         assert_eq!(status, 200);
     }
     let rows = gateway::usage(setup.gateway.server.state(), 2).await;

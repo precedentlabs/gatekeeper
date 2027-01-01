@@ -282,18 +282,36 @@ async fn a_continuation_that_is_cut_off_counts_at_least_the_stored_response_as_i
     assert_eq!(text(ask(r#","stream":true"#)).await.0, 200);
 
     let never = gate();
-    // The second one continues a response whose tokens are an estimate too.
-    for (n, (previous, id)) in [("r1", "r2"), ("r2", "r3")].into_iter().enumerate() {
-        let event = format!("data: {{\"response\":{{\"id\":\"{id}\"}}}}\n\n");
-        upstream.script(Reply::default().head(200, STREAM).send(event).wait(&never));
+    let delta = "x".repeat(400); // 100 output tokens at 4 bytes/token
+    // The second one continues a response whose tokens (including streamed output) are an estimate.
+    for (n, (previous, id, expected_in, expected_out)) in
+        [("r1", "r2", 205_000, 100), ("r2", "r3", 205_100, 100)]
+            .into_iter()
+            .enumerate()
+    {
+        let event = format!(
+            "data: {{\"response\":{{\"id\":\"{id}\"}}}}\n\n\
+             data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n\n"
+        );
+        upstream.script(
+            Reply::default()
+                .head(200, STREAM)
+                .send(event.clone())
+                .wait(&never),
+        );
         let request = ask(&format!(
             r#","previous_response_id":"{previous}","stream":true"#
         ));
         let mut answer = request.send().await.expect("an answer");
-        assert!(answer.chunk().await.expect("no error").is_some());
+        let mut received = 0;
+        while received < event.len() {
+            let piece = answer.chunk().await.expect("no error");
+            received += piece.expect("both events").len();
+        }
         drop(answer);
         let rows = gateway.usage(n + 2).await;
-        assert_eq!(rows[n + 1]["tok_in"], 205_000, "{id}");
+        assert_eq!(rows[n + 1]["tok_in"], expected_in, "{id} input");
+        assert_eq!(rows[n + 1]["tok_out"], expected_out, "{id} output");
     }
     gateway.stop().await;
 }

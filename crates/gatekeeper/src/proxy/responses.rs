@@ -60,16 +60,19 @@ impl Default for Responses {
 
 impl Responses {
     /// An id that already belongs to another user stays with that one.
-    pub(super) fn insert(&self, id: &str, user: i64, endpoint: EndpointKey, tokens: u64) {
-        if id.len() <= MAX_ID {
-            let own = || Owner {
-                user,
-                endpoint,
-                tokens,
-            };
-            let entry = self.0.entry(id.into());
-            entry.or_insert_with_if(own, |owner| owner.user == user);
+    /// Returns whether the entry was inserted or updated.
+    pub(super) fn insert(&self, id: &str, user: i64, endpoint: EndpointKey, tokens: u64) -> bool {
+        if id.len() > MAX_ID {
+            return false;
         }
+        let own = || Owner {
+            user,
+            endpoint,
+            tokens,
+        };
+        let entry = self.0.entry(id.into());
+        let saved = entry.or_insert_with_if(own, |owner| owner.user == user);
+        saved.value().user == user
     }
 
     /// The endpoint that has the response, and its tokens, if it belongs to the user.
@@ -125,17 +128,17 @@ mod tests {
     fn only_own_responses_can_be_continued() {
         let responses = Responses::default();
         let [seven, eight] = [7, 8].map(|id| EndpointKey { global: false, id });
-        responses.insert("resp_1", 1, seven, 5);
+        assert!(responses.insert("resp_1", 1, seven, 5));
         assert_eq!(responses.get("resp_1", 1), Some((seven, 5)));
         assert_eq!(responses.get("resp_1", 2), None);
         assert_eq!(responses.get("resp_2", 1), None);
-        responses.insert("resp_1", 2, eight, 6);
+        assert!(!responses.insert("resp_1", 2, eight, 6));
         assert_eq!(responses.get("resp_1", 2), None, "it is taken");
         assert_eq!(responses.get("resp_1", 1), Some((seven, 5)));
-        responses.insert("resp_1", 1, eight, 7);
+        assert!(responses.insert("resp_1", 1, eight, 7));
         assert_eq!(responses.get("resp_1", 1), Some((eight, 7)));
         let long = "x".repeat(MAX_ID + 1);
-        responses.insert(&long, 1, seven, 5);
+        assert!(!responses.insert(&long, 1, seven, 5));
         assert_eq!(responses.get(&long, 1), None, "too long to keep");
     }
 

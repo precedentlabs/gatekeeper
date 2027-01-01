@@ -91,7 +91,9 @@ pub(super) struct Meter {
     queued: Duration,
     waiting_since: Option<Instant>,
     /// The endpoint that was asked last is connected and has got the request, or a part of it.
-    is_sent: Arc<AtomicBool>,
+    sent: bool,
+    /// Shared with the active try's body while it is in flight.
+    sending: Option<Arc<AtomicBool>>,
     /// Of the answer to the client, once there is one.
     status: Option<StatusCode>,
     error_code: Option<&'static str>,
@@ -102,6 +104,8 @@ pub(super) struct Meter {
     usage: UsageReader,
     /// The id of the response is still to come.
     is_unnamed: bool,
+    /// Held until usage completes, so an estimated cutoff updates the stored token count.
+    response_id: Option<Box<str>>,
     /// Those of the answer. They keep the request counted on its upstream client and its body being
     /// sent until the body of the answer is dropped.
     extensions: Extensions,
@@ -118,7 +122,8 @@ impl Meter {
             route: None,
             queued: Duration::ZERO,
             waiting_since: None,
-            is_sent: Arc::default(),
+            sent: false,
+            sending: None,
             status: None,
             error_code: None,
             ttfb: None,
@@ -126,6 +131,7 @@ impl Meter {
             is_ended: false,
             usage: UsageReader::new(api),
             is_unnamed: api == Api::Responses,
+            response_id: None,
             extensions: Extensions::new(),
         }
     }
@@ -171,17 +177,24 @@ impl Meter {
 
     /// The body of an earlier try cannot change it any more.
     pub(super) fn set_sent(&mut self, is_sent: bool) {
-        self.is_sent = Arc::new(AtomicBool::new(is_sent));
+        self.sent = is_sent;
+        self.sending = None;
     }
 
     /// A new try begins. Its body sets the flag as soon as there is a connection to write it to.
     pub(super) fn sending(&mut self) -> Arc<AtomicBool> {
-        self.set_sent(false);
-        Arc::clone(&self.is_sent)
+        let flag = Arc::new(AtomicBool::new(false));
+        self.sent = false;
+        self.sending = Some(Arc::clone(&flag));
+        flag
     }
 
     pub(super) fn is_sent(&self) -> bool {
-        self.is_sent.load(Ordering::Acquire)
+        self.sent
+            || self
+                .sending
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// The client gets `error` instead of an answer.
@@ -259,7 +272,9 @@ impl Meter {
             let spent = usage.spent(0);
             let tokens = spent.tokens_in.saturating_add(spent.tokens_out);
             let responses = &self.state.proxy.responses;
-            responses.insert(&id, user, endpoint, tokens);
+            let inserted = responses.insert(&id, user, endpoint, tokens);
+            self.response_id =
+                (inserted && !self.usage.is_complete()).then(|| id.into_owned().into_boxed_str());
             self.is_unnamed = false;
         }
         is_extra
@@ -298,6 +313,18 @@ impl Meter {
         } else {
             (Usage::default(), false)
         };
+        if estimated
+            && usage.output > 0
+            && let Some(id) = self.response_id.as_deref()
+            && let Some(endpoint) = self.endpoint()
+        {
+            let spent = usage.spent(0);
+            let tokens = spent.tokens_in.saturating_add(spent.tokens_out);
+            self.state
+                .proxy
+                .responses
+                .insert(id, request.identity.user_id, endpoint, tokens);
+        }
         let endpoint = self
             .route
             .and_then(|index| request.model.routes.get(index))
@@ -434,11 +461,15 @@ impl MeteredBody {
                 return;
             }
             Format::Held(held) => {
-                let answer = JsonAnswer::filtered(held, &chunk);
+                let next = if meter.request.operation.is_limited {
+                    Format::Json(JsonAnswer::filtered(held, &chunk))
+                } else {
+                    Format::Unread
+                };
                 if !held.is_empty() {
                     self.ready.push_back(mem::take(held).into());
                 }
-                self.format = Format::Json(answer);
+                self.format = next;
             }
             Format::Events(framer) => framer.read(&chunk, |data| _ = meter.read(data)),
             Format::Edited {
@@ -1036,9 +1067,10 @@ mod tests {
         state: Arc<AppState>,
         upstream: reqwest::Body,
         format: Format,
+        operation: &'static Operation,
     ) -> MeteredBody {
         let model = Arc::new(crate::catalog::testing::model(Arc::from([])));
-        let meter = test_meter(state, model, &super::super::OPERATIONS[2]).await;
+        let meter = test_meter(state, model, operation).await;
         MeteredBody {
             upstream,
             format,
@@ -1067,6 +1099,7 @@ mod tests {
             Arc::clone(&state),
             reqwest::Body::from(Vec::new()),
             Format::Held(Vec::new()),
+            &super::super::OPERATIONS[2],
         )
         .await;
         let big = Bytes::from(format!(
@@ -1084,9 +1117,10 @@ mod tests {
 
         // Two-chunk overflow forwards the held bytes followed by the overflowing chunk.
         let mut body = test_body(
-            state,
+            Arc::clone(&state),
             reqwest::Body::from(Vec::new()),
             Format::Held(Vec::new()),
+            &super::super::OPERATIONS[2],
         )
         .await;
         let held = Bytes::from(format!(
@@ -1109,6 +1143,90 @@ mod tests {
         };
         assert_filtered_cap(answer);
         assert_eq!(answer.as_bytes(), br#"{"usage":{"x":3},"b64":null}"#);
+
+        // Unlimited operation (count_tokens) transitions straight to Unread without filtering.
+        let mut unlimited = test_body(
+            state,
+            reqwest::Body::from(Vec::new()),
+            Format::Held(Vec::new()),
+            &super::super::OPERATIONS[6],
+        )
+        .await;
+        unlimited.read(held.clone());
+        assert!(matches!(unlimited.format, Format::Held(_)));
+        unlimited.read(overflow.clone());
+        assert_eq!(unlimited.ready.pop_front().as_ref(), Some(&held));
+        assert_eq!(unlimited.ready.pop_front().as_ref(), Some(&overflow));
+        assert!(matches!(unlimited.format, Format::Unread));
+    }
+
+    #[tokio::test]
+    async fn meter_is_sent_tracks_sending_and_set_sent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let model = Arc::new(crate::catalog::testing::model(Arc::from([])));
+        let mut meter = test_meter(state, model, &super::super::OPERATIONS[0]).await;
+
+        assert!(!meter.is_sent());
+        let flag = meter.sending();
+        assert!(!meter.is_sent());
+        assert_eq!(Arc::strong_count(&flag), 2);
+        flag.store(true, Ordering::Release);
+        assert!(meter.is_sent());
+
+        meter.set_sent(false);
+        assert!(!meter.is_sent());
+        assert_eq!(Arc::strong_count(&flag), 1);
+
+        let flag2 = meter.sending();
+        assert!(!meter.is_sent());
+        meter.set_sent(true);
+        assert!(meter.is_sent());
+        assert!(!flag2.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&flag2), 1);
+
+        let _flag3 = meter.sending();
+        assert!(!meter.is_sent());
+    }
+
+    #[tokio::test]
+    async fn response_id_is_kept_only_when_inserted_and_usage_is_incomplete() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let endpoint = crate::catalog::testing::endpoint("http://127.0.0.1:1/v1");
+        let route = crate::catalog::Route {
+            endpoint: Arc::new(endpoint),
+            upstream_name: "m".into(),
+        };
+        let model = Arc::new(crate::catalog::testing::model(Arc::from([route])));
+        let foreign = EndpointKey::new(&model, &model.routes[0]);
+        state.proxy.responses.insert("taken", 99, foreign, 1);
+
+        let long = "x".repeat(257);
+        for (case, event, expected) in [
+            ("oversized", format!(r#"{{"id":"{long}"}}"#), None),
+            ("foreign", r#"{"id":"taken"}"#.to_owned(), None),
+            (
+                "complete usage",
+                r#"{"id":"done","usage":{"input_tokens":1,"output_tokens":2}}"#.to_owned(),
+                None,
+            ),
+            (
+                "own incomplete",
+                r#"{"id":"mine"}"#.to_owned(),
+                Some("mine"),
+            ),
+        ] {
+            let mut meter = test_meter(
+                Arc::clone(&state),
+                Arc::clone(&model),
+                &super::super::OPERATIONS[2],
+            )
+            .await;
+            meter.route = Some(0);
+            meter.read(event.as_bytes());
+            assert_eq!(meter.response_id.as_deref(), expected, "{case}");
+        }
     }
 
     struct Owned {
@@ -1130,6 +1248,7 @@ mod tests {
             state,
             reqwest::Body::from(Vec::new()),
             Format::Json(JsonAnswer::default()),
+            &super::super::OPERATIONS[2],
         )
         .await;
         body.read(Bytes::from_owner(Owned {
@@ -1157,7 +1276,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let state = crate::server::testing::state(&dir);
         let (tx, upstream) = upstream();
-        let mut body = test_body(state, upstream, Format::Unread).await;
+        let mut body = test_body(
+            state,
+            upstream,
+            Format::Unread,
+            &super::super::OPERATIONS[2],
+        )
+        .await;
         let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&flag));
         let mut cx = Context::from_waker(&waker);
@@ -1230,7 +1355,13 @@ mod tests {
     ) -> mpsc::Sender<reqwest::Result<Bytes>> {
         let (sender, upstream) = upstream();
         let format = Format::Events(Framer::default());
-        let mut body = test_body(Arc::clone(state), upstream, format).await;
+        let mut body = test_body(
+            Arc::clone(state),
+            upstream,
+            format,
+            &super::super::OPERATIONS[2],
+        )
+        .await;
         body.meter.request.identity.user_id = user;
         body.meter.set_sent(true);
         body.meter.status = Some(StatusCode::OK);
