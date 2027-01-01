@@ -214,7 +214,7 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: Reloads,
     pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
-    pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets (server-wide budget in `Shared::upload_memory`)
+    pub reports: Arc<Semaphore>, pub limit_checks: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets (server-wide budget in `Shared::upload_memory`)
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
     pub warn_percent: u8,
@@ -392,7 +392,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 |---|---|---|
 | 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80` (at most 512 per key across its connections), served by hyper h1 (120 s idle close, cleanly ended); `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
-| 3 | `proxy.rs` | Read the body up to `max_body_mib` (user, tenant and server memory budgets; 64 MiB/s per-user byte bucket; 256 KiB per 30 s progress), else 413 / 429 / 503 / 400 |
+| 3 | `proxy.rs` | Read the body up to `max_body_mib` (user, tenant and server memory budgets, incremental for unknown lengths; 64 MiB/s per-user byte bucket; 5 s first-byte and 256 KiB per 30 s progress), else 413 / 429 / 503 / 400 |
 | 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |
 | 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
@@ -827,6 +827,7 @@ pub struct Shared {
     pub public_address: ArcSwap<PublicAddress>,       // service setting, else the config's
     pub upstream: Upstreams,                          // section "Public addresses"
     pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
+    pub limit_checks: Arc<Semaphore>,                 // 8 in all; per tenant 4 (monthly limits and /me/budgets/events)
     pub lists_at_once: Arc<Semaphore>,                // 32 in all; per tenant 16 (user lists, Test, Discover)
     pub upload_memory: Arc<Semaphore>,                // request bodies, in KiB; per tenant half
     pub service_db: Arc<Db>,
@@ -838,7 +839,7 @@ pub struct Shared {
 pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
-    /* db, audit, conns, reports, lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
+    /* db, audit, conns, reports, limit_checks, lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
        joins: Arc<Semaphore>, 32 per realm and no limit for all */
     // `Snapshot` gains warn_percent: u8, the tenant's setting
     tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
@@ -1183,6 +1184,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
-| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs; but it holds a place of `reports` while it works the list out, and lets other tasks run after each model, because there can be as many paths as groups times models. Measured with 1,000 streams, 50 models and 3 limits per user (release build, 12 cores): all have looked after 40 ms, and the request that crosses the level loses at most 0.4 ms. An event that says nothing new would tell a user that someone else crossed a limit |
+| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs; it holds a place of `limit_checks` (4 per realm, 8 in all, separate from `reports` so limit-event fanout cannot stall usage reports or access-review reads) while it works the list out, reads `now` only after acquiring that place, and lets other tasks run after every 16 models (`YIELD_BATCH`), because there can be as many paths as groups times models. An event that says nothing new would tell a user that someone else crossed a limit |
 
 **Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed). Limit events (R9): a=no b=yes c=yes (3 crates) d=no → refactor first (the two stored facts of a limit's row go into `Snapshot`, the event stream parser into `gk-proto`; the user agreed), then the feature; no decomposition, two units in sequence.

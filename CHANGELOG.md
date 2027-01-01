@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A compressed connection through the tunnel takes about 40% less memory on the server (0.9 MB instead of 1.6 MB). This works with older clients too.
 - A block of a policy can have at most 100 time windows. A policy that has more stays in force, but asks to be trimmed the next time it is saved.
 - Memory for request bodies is limited for the whole server (new optional setting `upload_memory_mib`, by default 2048 MiB or four times `max_body_mib` if that is more), and one tenant can use half of it. A request that finds no room within 10 seconds gets a 503 (`server_busy`) and can be sent again.
-- An upload that stalls ends with a 400: every 30 seconds it must bring at least 256 KiB or its end.
+- An upload that stalls ends with a 400: the first bytes must arrive within 5 seconds, and after that every 30 seconds must bring at least 256 KiB or its end.
 - Each user can send 64 MiB of request bodies per second, and 512 MiB at once (or twice `max_body_mib` if that is more). Beyond that, requests get a 429 that says when to try again.
 
 ### Fixed
