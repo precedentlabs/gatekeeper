@@ -6,7 +6,7 @@ import { ArrowUp, KeyRound, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 
 import { AddConnection } from "./AddConnection";
-import { backend, type Profile } from "./backend";
+import { backend, type Profile, subscribe } from "./backend";
 import { ConnectionCard } from "./ConnectionCard";
 import { isActive, useConnections } from "./connections";
 import { EditConnection } from "./EditConnection";
@@ -50,17 +50,10 @@ export function App() {
     if (shouldCheck) void check();
   };
 
-  useEffect(() => {
-    let isMounted = true;
-    let stop: (() => void) | undefined;
-    void backend
-      .onOpenUpdateDialog(({ check: shouldCheck }) => isMounted && openUpdates(shouldCheck))
-      .then((unlisten) => (isMounted ? (stop = unlisten) : unlisten()));
-    return () => {
-      isMounted = false;
-      stop?.();
-    };
-  }, [check]);
+  useEffect(
+    () => subscribe("open-update-dialog", ({ check: shouldCheck }) => openUpdates(shouldCheck)),
+    [check],
+  );
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -168,15 +161,9 @@ export function App() {
       {open?.kind === "update" && updater.snapshot && (
         <UpdateDialog
           snapshot={updater.snapshot}
-          progress={updater.progress}
+          updater={updater}
           activeConnections={activeConnections}
           onClose={close}
-          onCheck={updater.check}
-          onInstall={updater.install}
-          onSkip={updater.skip}
-          onClearSkipped={updater.clearSkipped}
-          onSetAutoCheck={updater.setAutoCheck}
-          onOpenReleasePage={updater.openReleasePage}
         />
       )}
       {!dialogOpen && prompt && (

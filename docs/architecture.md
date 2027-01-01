@@ -1107,8 +1107,7 @@ impl Notices { pub fn open(dir: &Path) -> Self;
     pub fn due<'a>(&mut self, server: &Fingerprint, tenant: &str, limits: &'a [MonthlyLimit]) -> Vec<&'a MonthlyLimit>; } // recorded before it returns
 pub mod json_file { pub fn read<T: DeserializeOwned + Default>(path: &Path, lost_message: &str) -> T;
     pub fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()>; } // used by notices and updater
-pub struct UpdateWatches { pub state: watch::Receiver<UpdaterSnapshot>, pub tray: watch::Receiver<Option<String>> }
-impl Updater { pub fn new(dir: &Path) -> (Self, UpdateWatches); } // watches consumed by main::follow
+impl Updater { pub fn new(dir: &Path) -> (Self, watch::Receiver<UpdaterSnapshot>); } // state watch consumed by main::follow
 pub async fn shutdown(app: &AppHandle); // stops tunnels before Exit or updater::install restart
 ```
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { backend, type Connection, type Status } from "./backend";
+import { backend, type Connection, type Status, subscribe } from "./backend";
 
 export function isActive(status: Status): boolean {
   return status.state !== "disconnected" && status.state !== "failed";
@@ -27,32 +27,29 @@ export function useConnections() {
   }, []);
 
   useEffect(() => {
-    let isMounted = true;
-    let stop: (() => void) | undefined;
-
     function ask(status: Status) {
       if (!status.passphrase_needed) return;
       setPrompts((ids) => (ids.includes(status.id) ? ids : [...ids, status.id]));
     }
 
-    async function follow() {
-      const unlisten = await backend.onStatus((status) => {
+    const stop = subscribe(
+      "tunnel-status",
+      (status) => {
         setEvents((events) => ({ ...events, [status.id]: status }));
         ask(status);
-      });
-      if (!isMounted) return unlisten();
-      stop = unlisten;
+      },
       // After listening, so that no change falls in between.
-      for (const { status } of await reload()) if (isMounted) ask(status);
-    }
-
-    void follow();
+      (isActive) => {
+        void reload().then((list) => {
+          if (isActive()) for (const { status } of list) ask(status);
+        });
+      },
+    );
     // The command line may have changed the file meanwhile.
     const onFocus = () => void reload();
     window.addEventListener("focus", onFocus);
     return () => {
-      isMounted = false;
-      stop?.();
+      stop();
       window.removeEventListener("focus", onFocus);
     };
   }, [reload]);

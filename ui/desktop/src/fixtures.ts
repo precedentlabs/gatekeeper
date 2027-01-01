@@ -8,17 +8,15 @@
 import type {
   Bridge,
   Connection,
+  Events,
   InvitePreview,
   NewConnection,
-  OpenUpdateDialog,
   PassphraseChange,
   PassphraseStorage,
   Profile,
   ProfileEdit,
-  Status,
   TunnelState,
   UpdateInfo,
-  UpdateProgress,
   UpdaterSnapshot,
 } from "./backend";
 
@@ -45,10 +43,11 @@ const SAMPLES: [string, TunnelState, Partial<Profile>?][] = [
 
 const connections = new Map<string, Connection>();
 const remembered = new Set<string>();
-const listeners = new Set<(status: Status) => void>();
-const stateListeners = new Set<(snapshot: UpdaterSnapshot) => void>();
-const progressListeners = new Set<(progress: UpdateProgress) => void>();
-const openDialogListeners = new Set<(payload: OpenUpdateDialog) => void>();
+const listeners = new Map<keyof Events, Set<(payload: unknown) => void>>();
+
+function emit<K extends keyof Events>(event: K, payload: Events[K]) {
+  for (const listener of listeners.get(event) ?? []) listener(payload);
+}
 
 const updateMode = params.get("update");
 const sampleUpdate = (can_install: boolean): UpdateInfo => ({
@@ -70,7 +69,7 @@ let updater: UpdaterSnapshot = {
 
 function setUpdater(patch: Partial<UpdaterSnapshot>): UpdaterSnapshot {
   updater = { ...updater, ...patch };
-  for (const listener of stateListeners) listener(updater);
+  emit("update-state", updater);
   return updater;
 }
 
@@ -87,7 +86,7 @@ async function simulateInstall() {
   setUpdater({ phase: "downloading", error: null });
   for (const downloaded of [3_000_000, 6_000_000, 9_000_000, 12_000_000]) {
     await new Promise((resolve) => setTimeout(resolve, 250));
-    for (const listener of progressListeners) listener({ downloaded, total: 12_000_000 });
+    emit("update-progress", { downloaded, total: 12_000_000 });
   }
   setUpdater({ phase: "restarting" });
 }
@@ -127,7 +126,7 @@ function publish(id: string, state: TunnelState, passphrase_needed = false) {
   const status = { id, passphrase_needed, ...state };
   const connection = connections.get(id);
   if (connection) connections.set(id, { ...connection, status });
-  for (const listener of listeners) listener(status);
+  emit("tunnel-status", status);
 }
 
 const fail = (message: string, kind = "other") => Promise.reject({ kind, message });
@@ -270,20 +269,19 @@ function answer(command: string, args: Args): unknown {
 }
 
 let startsOnLogin = false;
-const subscribe = <T>(set: Set<(value: T) => void>) => async (listener: (value: T) => void) => {
-  set.add(listener);
-  return () => set.delete(listener);
-};
 
 export const bridge: Bridge = {
   invoke: async (command, args) => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     return answer(command, (args ?? {}) as Args);
   },
-  onStatus: subscribe(listeners),
-  onUpdateState: subscribe(stateListeners),
-  onUpdateProgress: subscribe(progressListeners),
-  onOpenUpdateDialog: subscribe(openDialogListeners),
+  listen: async (event, listener) => {
+    let set = listeners.get(event);
+    if (!set) listeners.set(event, (set = new Set()));
+    const fn = listener as (payload: unknown) => void;
+    set.add(fn);
+    return () => set.delete(fn);
+  },
   autostart: {
     isEnabled: async () => startsOnLogin,
     enable: async () => {

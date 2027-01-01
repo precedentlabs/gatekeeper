@@ -1,7 +1,13 @@
 import { toast } from "@gatekeeper/shared/components/toast";
 import { useCallback, useEffect, useState } from "react";
 
-import { backend, type UpdateProgress, type UpdaterPhase, type UpdaterSnapshot } from "./backend";
+import {
+  backend,
+  subscribe,
+  type UpdateProgress,
+  type UpdaterPhase,
+  type UpdaterSnapshot,
+} from "./backend";
 
 export const isInstalling = (phase: UpdaterPhase): boolean =>
   phase === "downloading" || phase === "restarting";
@@ -26,63 +32,44 @@ export function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+async function run<T>(fn: () => Promise<T>, onOk?: (value: T) => void): Promise<boolean> {
+  try {
+    const value = await fn();
+    onOk?.(value);
+    return true;
+  } catch (reason) {
+    toast.error((reason as Error).message);
+    return false;
+  }
+}
+
 export function useUpdater() {
   const [snapshot, setSnapshot] = useState<UpdaterSnapshot>();
-  const [progress, setProgress] = useState<UpdateProgress | null>(null);
 
-  useEffect(() => {
-    let isMounted = true;
-    const stops: (() => void)[] = [];
-    async function follow() {
-      const stopState = await backend.onUpdateState((next) => {
-        if (!isMounted) return;
-        setSnapshot(next);
-        if (next.phase !== "downloading") setProgress(null);
-      });
-      if (!isMounted) return stopState();
-      stops.push(stopState);
-      const stopProgress = await backend.onUpdateProgress((next) => {
-        if (isMounted) setProgress(next);
-      });
-      if (!isMounted) return stopProgress();
-      stops.push(stopProgress);
-      try {
-        const initial = await backend.updaterState();
-        if (isMounted) setSnapshot((prev) => prev ?? initial);
-      } catch {
-        // Footer stays hidden until updater state loads.
-      }
-    }
-    void follow();
-    return () => {
-      isMounted = false;
-      for (const stop of stops) stop();
-    };
-  }, []);
-
-  const run = useCallback(async <T>(fn: () => Promise<T>, onOk?: (value: T) => void) => {
-    try {
-      const value = await fn();
-      onOk?.(value);
-      return true;
-    } catch (reason) {
-      toast.error((reason as Error).message);
-      return false;
-    }
-  }, []);
-
-  const check = useCallback(() => run(backend.checkForUpdate, setSnapshot), [run]);
-  const install = useCallback(() => {
-    setProgress(null);
-    return run(backend.installUpdate);
-  }, [run]);
-  const openReleasePage = useCallback(() => run(backend.openReleasePage), [run]);
-  const setAutoCheck = useCallback(
-    (enabled: boolean) => run(() => backend.setAutoCheck(enabled), setSnapshot),
-    [run],
+  useEffect(
+    () =>
+      subscribe("update-state", setSnapshot, (isActive) => {
+        void backend.updaterState().then(
+          (initial) => isActive() && setSnapshot((prev) => prev ?? initial),
+          () => {
+            // Footer stays hidden until updater state loads.
+          },
+        );
+      }),
+    [],
   );
-  const skip = useCallback(() => run(backend.skipUpdate, setSnapshot), [run]);
-  const clearSkipped = useCallback(() => run(backend.clearSkippedVersion, setSnapshot), [run]);
 
-  return { snapshot, progress, check, install, openReleasePage, setAutoCheck, skip, clearSkipped };
+  const check = useCallback(() => run(backend.checkForUpdate, setSnapshot), []);
+
+  return {
+    snapshot,
+    check,
+    install: () => run(backend.installUpdate),
+    openReleasePage: () => run(backend.openReleasePage),
+    setAutoCheck: (enabled: boolean) => run(() => backend.setAutoCheck(enabled), setSnapshot),
+    skip: () => run(backend.skipUpdate, setSnapshot),
+    clearSkipped: () => run(backend.clearSkippedVersion, setSnapshot),
+  };
 }
+
+export type UpdaterHandle = ReturnType<typeof useUpdater>;

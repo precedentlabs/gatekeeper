@@ -298,16 +298,12 @@ jobs:
           }
           for kind in $BUNDLES; do
             case $kind in
-              deb|rpm)
-                copy_glob target/release/bundle/"$kind"/*."$kind"
+              deb|rpm|nsis)
+                ext=$kind
+                [ "$kind" = nsis ] && ext=exe
+                copy_glob target/release/bundle/"$kind"/*."$ext"
                 if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-                  copy_glob target/release/bundle/"$kind"/*."$kind".sig
-                fi
-                ;;
-              nsis)
-                copy_glob target/release/bundle/nsis/*.exe
-                if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-                  copy_glob target/release/bundle/nsis/*.exe.sig
+                  copy_glob target/release/bundle/"$kind"/*."$ext".sig
                 fi
                 ;;
               dmg)

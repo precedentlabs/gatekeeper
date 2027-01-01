@@ -8,10 +8,24 @@ import {
   DialogTitle,
 } from "@gatekeeper/shared/components/dialog";
 import { Switch } from "@gatekeeper/shared/components/switch";
+import { useEffect, useState } from "react";
 
-import { sentence, type UpdateProgress, type UpdaterPhase, type UpdaterSnapshot } from "./backend";
+import {
+  sentence,
+  subscribe,
+  type UpdateProgress,
+  type UpdaterPhase,
+  type UpdaterSnapshot,
+} from "./backend";
 import { Notice } from "./Notice";
-import { canStartInstall, formatBytes, isBusy, isInstalling, progressPct } from "./updater";
+import {
+  canStartInstall,
+  formatBytes,
+  isBusy,
+  isInstalling,
+  progressPct,
+  type UpdaterHandle,
+} from "./updater";
 
 const STATUS_TEXT: Partial<Record<UpdaterPhase, string>> = {
   idle: "Not checked yet.",
@@ -21,48 +35,33 @@ const STATUS_TEXT: Partial<Record<UpdaterPhase, string>> = {
 
 type UpdateDialogProps = {
   snapshot: UpdaterSnapshot;
-  progress: UpdateProgress | null;
+  updater: UpdaterHandle;
   activeConnections: number;
   onClose: () => void;
-  onCheck: () => void;
-  onInstall: () => void;
-  onSkip: () => Promise<boolean>;
-  onClearSkipped: () => void;
-  onSetAutoCheck: (enabled: boolean) => void;
-  onOpenReleasePage: () => void;
 };
 
-export function UpdateDialog({
-  snapshot,
-  progress,
-  activeConnections,
-  onClose,
-  onCheck,
-  onInstall,
-  onSkip,
-  onClearSkipped,
-  onSetAutoCheck,
-  onOpenReleasePage,
-}: UpdateDialogProps) {
+export function UpdateDialog({ snapshot, updater, activeConnections, onClose }: UpdateDialogProps) {
   const { update, phase, error } = snapshot;
   const inFlight = isInstalling(phase);
-  const pct = phase === "restarting" ? 100 : progressPct(progress);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const activeProgress = phase === "downloading" ? progress : null;
+  const pct = phase === "restarting" ? 100 : progressPct(activeProgress);
   const releaseDate = update?.date?.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-  const blockClose = (event: Event) => {
-    if (inFlight) event.preventDefault();
-  };
+
+  // Subscribe only while this dialog is open, so chunk ticks never re-render the rest of App.
+  useEffect(() => subscribe("update-progress", setProgress), []);
+
+  useEffect(() => {
+    if (phase !== "downloading") setProgress(null);
+  }, [phase]);
 
   return (
     <Dialog open onOpenChange={(next) => !next && !inFlight && onClose()}>
-      <DialogContent
-        className={cn(inFlight && "[&>button[aria-label=Close]]:hidden")}
-        onEscapeKeyDown={blockClose}
-        onPointerDownOutside={blockClose}
-      >
+      <DialogContent dismissible={!inFlight}>
         <DialogTitle>Updates</DialogTitle>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <DialogDescription>GateKeeper v{snapshot.current_version}</DialogDescription>
-          <Button size="small" disabled={isBusy(phase)} onClick={onCheck}>
+          <Button size="small" disabled={isBusy(phase)} onClick={() => void updater.check()}>
             Check again
           </Button>
         </div>
@@ -126,8 +125,8 @@ export function UpdateDialog({
                 <p className="text-label text-muted">
                   {phase === "restarting"
                     ? "Restarting…"
-                    : progress
-                      ? `${formatBytes(progress.downloaded)}${progress.total ? ` / ${formatBytes(progress.total)}` : ""}`
+                    : activeProgress
+                      ? `${formatBytes(activeProgress.downloaded)}${activeProgress.total ? ` / ${formatBytes(activeProgress.total)}` : ""}`
                       : "Starting download…"}
                 </p>
               </div>
@@ -138,13 +137,13 @@ export function UpdateDialog({
         {!inFlight && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline-faint pt-3">
             <label className="flex cursor-pointer items-center gap-2.5 text-label">
-              <Switch checked={snapshot.auto_check} onCheckedChange={onSetAutoCheck} />
+              <Switch checked={snapshot.auto_check} onCheckedChange={(v) => void updater.setAutoCheck(v)} />
               Check for updates automatically
             </label>
             {snapshot.skipped_version !== null && (
               <div className="flex items-center gap-2 text-label text-muted">
                 <span>Skipped v{snapshot.skipped_version}</span>
-                <Button size="small" variant="ghost" onClick={onClearSkipped}>
+                <Button size="small" variant="ghost" onClick={() => void updater.clearSkipped()}>
                   Clear skipped
                 </Button>
               </div>
@@ -155,7 +154,7 @@ export function UpdateDialog({
         {update !== null && !inFlight && (
           <DialogFooter>
             {snapshot.skipped_version !== update.version && (
-              <Button variant="ghost" onClick={() => void onSkip().then((ok) => ok && onClose())}>
+              <Button variant="ghost" onClick={() => void updater.skip().then((ok) => ok && onClose())}>
                 Skip this version
               </Button>
             )}
@@ -164,13 +163,20 @@ export function UpdateDialog({
             </Button>
             {update.can_install ? (
               <>
-                <Button onClick={onOpenReleasePage}>Release page</Button>
-                <Button variant="primary" disabled={!canStartInstall(snapshot)} onClick={onInstall}>
+                <Button onClick={() => void updater.openReleasePage()}>Release page</Button>
+                <Button
+                  variant="primary"
+                  disabled={!canStartInstall(snapshot)}
+                  onClick={() => {
+                    setProgress(null);
+                    void updater.install();
+                  }}
+                >
                   Install and restart
                 </Button>
               </>
             ) : (
-              <Button variant="primary" onClick={onOpenReleasePage}>
+              <Button variant="primary" onClick={() => void updater.openReleasePage()}>
                 Open release page
               </Button>
             )}

@@ -7,6 +7,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -20,6 +21,7 @@ use tauri_plugin_updater::{Update, UpdaterExt as _};
 use tokio::{
     sync::{Notify, watch},
     task::spawn_blocking,
+    time::Instant,
 };
 
 use crate::{error::AppError, json_file};
@@ -111,6 +113,14 @@ pub struct UpdaterSnapshot {
     skipped_version: Option<String>,
 }
 
+impl UpdaterSnapshot {
+    /// Available version to announce in the tray, or `None` when none is pending or it was skipped.
+    pub fn tray_version(&self) -> Option<&str> {
+        let version = self.update.as_ref()?.version.as_str();
+        (self.skipped_version.as_deref() != Some(version)).then_some(version)
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct Progress {
     downloaded: u64,
@@ -120,12 +130,6 @@ struct Progress {
 #[derive(Clone, Serialize)]
 pub struct OpenDialog {
     pub check: bool,
-}
-
-/// Watch channels updated atomically while holding [`Updater::inner`], consumed by `main::follow`.
-pub struct UpdateWatches {
-    pub state: watch::Receiver<UpdaterSnapshot>,
-    pub tray: watch::Receiver<Option<String>>,
 }
 
 struct Inner<U = Update> {
@@ -160,12 +164,6 @@ impl<U> Inner<U> {
         }
     }
 
-    fn tray_version(&self) -> Option<String> {
-        let info = self.slot.info()?;
-        (self.prefs.skipped_version.as_deref() != Some(info.version.as_str()))
-            .then(|| info.version.clone())
-    }
-
     /// Returns `true` when this call started a new check, `false` when one is already running.
     fn begin_check(&mut self, manual: bool) -> Result<bool, AppError> {
         if matches!(self.slot, Slot::Installing(_)) {
@@ -181,10 +179,12 @@ impl<U> Inner<U> {
         Ok(true)
     }
 
+    /// Commits a check outcome. Returns `Ok(Some(message))` when a suppressed background error
+    /// should be logged by the caller, or `Ok(None)` otherwise.
     fn finish_check(
         &mut self,
         result: Result<Option<(U, UpdateInfo)>, String>,
-    ) -> Result<(UpdaterSnapshot, bool), AppError> {
+    ) -> Result<Option<String>, AppError> {
         if matches!(self.slot, Slot::Installing(_)) {
             return Err(AppError::UpdateBusy);
         }
@@ -197,11 +197,13 @@ impl<U> Inner<U> {
                 };
                 self.phase = Phase::Available;
                 self.error = None;
+                Ok(None)
             }
             Ok(None) => {
                 self.slot = Slot::Empty;
                 self.phase = Phase::UpToDate;
                 self.error = None;
+                Ok(None)
             }
             Err(message) => {
                 self.phase = match (self.slot.info().is_some(), manual) {
@@ -209,10 +211,15 @@ impl<U> Inner<U> {
                     (false, true) => Phase::Error,
                     (false, false) => Phase::Idle,
                 };
-                self.error = manual.then_some(message);
+                if manual {
+                    self.error = Some(message);
+                    Ok(None)
+                } else {
+                    self.error = None;
+                    Ok(Some(message))
+                }
             }
         }
-        Ok((self.snapshot(), manual))
     }
 
     fn claim_for_install(&mut self) -> Result<Box<U>, AppError> {
@@ -277,30 +284,27 @@ pub struct Updater {
     prefs_lock: PrefsLock,
     path: PathBuf,
     state_tx: watch::Sender<UpdaterSnapshot>,
-    tray_tx: watch::Sender<Option<String>>,
     wake: Notify,
 }
 
 impl Updater {
     /// Reads `<dir>/updater.json` once at startup (blocks).
-    pub fn new(dir: &Path) -> (Self, UpdateWatches) {
+    pub fn new(dir: &Path) -> (Self, watch::Receiver<UpdaterSnapshot>) {
         let path = dir.join(FILE_NAME);
         let prefs: Prefs = json_file::read(&path, "the saved update settings are lost");
         let inner = Inner {
             prefs,
             ..Inner::default()
         };
-        let (state_tx, state) = watch::channel(inner.snapshot());
-        let (tray_tx, tray) = watch::channel(None);
+        let (state_tx, state_rx) = watch::channel(inner.snapshot());
         let updater = Self {
             inner: Mutex::new(inner),
             prefs_lock: PrefsLock::default(),
             path,
             state_tx,
-            tray_tx,
             wake: Notify::new(),
         };
-        (updater, UpdateWatches { state, tray })
+        (updater, state_rx)
     }
 
     pub fn snapshot(&self) -> UpdaterSnapshot {
@@ -311,21 +315,13 @@ impl Updater {
         self.inner.lock().prefs.auto_check
     }
 
-    /// Runs `f` under `self.inner`, then publishes both watch channels before releasing the lock
-    /// so concurrent transitions can never arrive out of order (`watch::Sender::send_if_modified`
+    /// Runs `f` under `self.inner`, then publishes the snapshot watch channel before releasing the
+    /// lock so concurrent transitions can never arrive out of order (`watch::Sender::send_if_modified`
     /// is pure in-memory work, no I/O).
     fn mutate_and_publish<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> (UpdaterSnapshot, R) {
         let mut inner = self.inner.lock();
         let out = f(&mut inner);
-        let snapshot = self.publish(&inner);
-        drop(inner);
-        (snapshot, out)
-    }
-
-    /// Publishes both watch channels while `inner` is locked.
-    fn publish(&self, inner: &Inner) -> UpdaterSnapshot {
         let snapshot = inner.snapshot();
-        let tray_version = inner.tray_version();
         self.state_tx.send_if_modified(|current| {
             if *current == snapshot {
                 return false;
@@ -333,14 +329,8 @@ impl Updater {
             current.clone_from(&snapshot);
             true
         });
-        self.tray_tx.send_if_modified(|current| {
-            if *current == tray_version {
-                return false;
-            }
-            *current = tray_version;
-            true
-        });
-        snapshot
+        drop(inner);
+        (snapshot, out)
     }
 
     pub async fn check(&self, app: &AppHandle, manual: bool) -> Result<UpdaterSnapshot, AppError> {
@@ -350,22 +340,16 @@ impl Updater {
         }
 
         // Boxed: tauri-plugin-updater's check future exceeds clippy's future-size threshold.
-        let result = Box::pin(fetch_update(app)).await;
-        let can_install = result.as_ref().is_ok_and(Option::is_some) && self_installable();
-        let err_text = result.as_ref().err().map(ToString::to_string);
-        let mapped = match result {
+        let mapped = match Box::pin(fetch_update(app)).await {
             Ok(Some(update)) => {
-                let info = info_for(&update, can_install);
+                let info = info_for(&update, self_installable());
                 Ok(Some((update, info)))
             }
             Ok(None) => Ok(None),
             Err(error) => Err(error.to_string()),
         };
         let (snapshot, finished) = self.mutate_and_publish(|inner| inner.finish_check(mapped));
-        let (_, was_manual) = finished?;
-        if let Some(error) = err_text
-            && !was_manual
-        {
+        if let Some(error) = finished? {
             tracing::warn!(%error, "background update check failed");
         }
         Ok(snapshot)
@@ -534,14 +518,26 @@ const fn exceeds_download_limit(downloaded: u64, total: Option<u64>) -> bool {
     matches!(total, Some(t) if t > MAX_DOWNLOAD_BYTES)
 }
 
-/// Completes when no chunk notification arrives within `limit`.
-async fn wait_idle_timeout(chunk_seen: &Notify, limit: Duration) {
+/// Completes when `last_chunk_ms` (elapsed milliseconds since `start`) has not advanced for
+/// `limit`. Uses one pinned timer reset only when a deadline expires, avoiding per-chunk timer
+/// churn while data flows.
+async fn wait_idle_timeout(start: Instant, last_chunk_ms: &AtomicU64, limit: Duration) {
+    let sleep = tokio::time::sleep_until(start + limit);
+    tokio::pin!(sleep);
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(limit) => return,
-            () = chunk_seen.notified() => {}
+        sleep.as_mut().await;
+        let last = start + Duration::from_millis(last_chunk_ms.load(Ordering::Relaxed));
+        let deadline = last + limit;
+        if Instant::now() >= deadline {
+            return;
         }
+        sleep.as_mut().reset(deadline);
     }
+}
+
+fn record_chunk_activity(start: Instant, last_chunk_ms: &AtomicU64) {
+    let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    last_chunk_ms.store(elapsed, Ordering::Relaxed);
 }
 
 /// Emits when `PROGRESS_STEP` bytes have passed since `last_emitted`, or when reaching `total`.
@@ -587,7 +583,8 @@ async fn download_and_install(
     if let Err(error) = validate_download_url(&update.download_url) {
         return (Some(update), Err(error.into()));
     }
-    let chunk_seen = Notify::new();
+    let start = Instant::now();
+    let last_chunk_ms = AtomicU64::new(0);
     let oversize = Notify::new();
     let mut downloaded: u64 = 0;
     let mut last_emitted: u64 = 0;
@@ -598,7 +595,7 @@ async fn download_and_install(
                 oversize.notify_one();
                 return;
             }
-            chunk_seen.notify_one();
+            record_chunk_activity(start, &last_chunk_ms);
             if should_emit(last_emitted, downloaded, total) {
                 last_emitted = downloaded;
                 // Progress is cosmetic; a dropped event must not fail the download.
@@ -621,7 +618,7 @@ async fn download_and_install(
                 .into()),
             );
         }
-        () = wait_idle_timeout(&chunk_seen, DOWNLOAD_IDLE_TIMEOUT) => {
+        () = wait_idle_timeout(start, &last_chunk_ms, DOWNLOAD_IDLE_TIMEOUT) => {
             return (
                 Some(update),
                 Err(tauri_plugin_updater::Error::Network(
@@ -759,8 +756,9 @@ mod tests {
                 .await
         }
 
-        let seen = Notify::new();
-        let waiter = wait_idle_timeout(&seen, DOWNLOAD_IDLE_TIMEOUT);
+        let start = Instant::now();
+        let last_chunk_ms = AtomicU64::new(0);
+        let waiter = wait_idle_timeout(start, &last_chunk_ms, DOWNLOAD_IDLE_TIMEOUT);
         tokio::pin!(waiter);
 
         assert!(!poll_once(waiter.as_mut()).await, "must not fire initially");
@@ -770,13 +768,13 @@ mod tests {
             "must not fire before idle limit"
         );
 
-        seen.notify_one();
+        record_chunk_activity(start, &last_chunk_ms);
         assert!(
             !poll_once(waiter.as_mut()).await,
-            "chunk notification must reset, not fire"
+            "chunk activity must reset, not fire"
         );
 
-        // Cumulative 80 s > 60 s DOWNLOAD_IDLE_TIMEOUT: only passes if chunk_seen reset the timer.
+        // Cumulative 80 s > 60 s DOWNLOAD_IDLE_TIMEOUT: only passes if chunk activity reset the deadline.
         tokio::time::advance(Duration::from_secs(40)).await;
         assert!(
             !poll_once(waiter.as_mut()).await,
@@ -893,11 +891,14 @@ mod tests {
         ));
         assert!(matches!(inner.slot, Slot::Empty));
 
-        let (snapshot, _) = inner
-            .finish_check(Ok(Some(((), info("0.4.0")))))
-            .expect("parked");
-        assert_eq!(snapshot.phase, Phase::Available);
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(
+            inner
+                .finish_check(Ok(Some(((), info("0.4.0")))))
+                .expect("parked"),
+            None
+        );
+        assert_eq!(inner.snapshot().phase, Phase::Available);
+        assert_eq!(inner.snapshot().tray_version(), Some("0.4.0"));
 
         let () = *inner.claim_for_install().expect("claimed");
         assert_eq!(inner.phase, Phase::Downloading);
@@ -922,14 +923,14 @@ mod tests {
         inner.restore_after_install_error(Some(Box::new(())), "net".to_owned());
         assert_eq!(inner.phase, Phase::Available);
         assert_eq!(inner.error.as_deref(), Some("net"));
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(inner.snapshot().tray_version(), Some("0.4.0"));
 
         let _ = inner.claim_for_install().expect("re-claimed");
         inner.restore_after_install_error(None, "panicked".to_owned());
         assert_eq!(inner.phase, Phase::Error);
         assert_eq!(inner.slot.info(), None);
         assert_eq!(inner.error.as_deref(), Some("panicked"));
-        assert_eq!(inner.tray_version(), None);
+        assert_eq!(inner.snapshot().tray_version(), None);
         assert!(matches!(inner.slot, Slot::Empty));
     }
 
@@ -939,8 +940,12 @@ mod tests {
         // Background check promoted to manual when user triggers check_for_update mid-flight.
         assert!(matches!(inner.begin_check(false), Ok(true)));
         assert!(matches!(inner.begin_check(true), Ok(false)));
-        let (promoted_err, was_manual) = inner.finish_check(Err("offline".to_owned())).expect("ok");
-        assert!(was_manual, "manual join must promote background check");
+        assert_eq!(
+            inner.finish_check(Err("offline".to_owned())).expect("ok"),
+            None,
+            "manual join must promote background check instead of suppressing its error"
+        );
+        let promoted_err = inner.snapshot();
         assert_eq!(promoted_err.phase, Phase::Error);
         assert_eq!(promoted_err.error.as_deref(), Some("offline"));
 
@@ -949,21 +954,35 @@ mod tests {
         assert_eq!(inner.phase, Phase::Checking);
         assert_eq!(inner.error, None);
 
-        let (bg_err, was_manual) = inner.finish_check(Err("offline".to_owned())).expect("ok");
-        assert!(!was_manual);
+        assert_eq!(
+            inner
+                .finish_check(Err("offline".to_owned()))
+                .expect("ok")
+                .as_deref(),
+            Some("offline")
+        );
+        let bg_err = inner.snapshot();
         assert_eq!(bg_err.phase, Phase::Idle);
         assert_eq!(bg_err.error, None);
-        assert_eq!(inner.tray_version(), None);
+        assert_eq!(bg_err.tray_version(), None);
 
-        let (available, _) = inner
-            .finish_check(Ok(Some(((), info("0.4.0")))))
-            .expect("ok");
+        assert_eq!(
+            inner
+                .finish_check(Ok(Some(((), info("0.4.0")))))
+                .expect("ok"),
+            None
+        );
+        let available = inner.snapshot();
         assert_eq!(available.phase, Phase::Available);
         assert_eq!(available.error, None);
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(available.tray_version(), Some("0.4.0"));
 
         assert!(matches!(inner.begin_check(true), Ok(true)));
-        let (manual_recheck_err, _) = inner.finish_check(Err("timeout".to_owned())).expect("ok");
+        assert_eq!(
+            inner.finish_check(Err("timeout".to_owned())).expect("ok"),
+            None
+        );
+        let manual_recheck_err = inner.snapshot();
         assert_eq!(manual_recheck_err.phase, Phase::Available);
         assert_eq!(
             manual_recheck_err
@@ -973,19 +992,27 @@ mod tests {
             Some("0.4.0")
         );
         assert_eq!(manual_recheck_err.error.as_deref(), Some("timeout"));
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(manual_recheck_err.tray_version(), Some("0.4.0"));
 
         assert!(matches!(inner.begin_check(false), Ok(true)));
-        let (bg_recheck_err, _) = inner.finish_check(Err("blip".to_owned())).expect("ok");
+        assert_eq!(
+            inner
+                .finish_check(Err("blip".to_owned()))
+                .expect("ok")
+                .as_deref(),
+            Some("blip")
+        );
+        let bg_recheck_err = inner.snapshot();
         assert_eq!(bg_recheck_err.phase, Phase::Available);
         assert_eq!(bg_recheck_err.error, None);
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(bg_recheck_err.tray_version(), Some("0.4.0"));
 
-        let (up_to_date, _) = inner.finish_check(Ok(None)).expect("ok");
+        assert_eq!(inner.finish_check(Ok(None)).expect("ok"), None);
+        let up_to_date = inner.snapshot();
         assert_eq!(up_to_date.phase, Phase::UpToDate);
         assert_eq!(up_to_date.update, None);
         assert_eq!(up_to_date.error, None);
-        assert_eq!(inner.tray_version(), None);
+        assert_eq!(up_to_date.tray_version(), None);
         assert!(matches!(inner.slot, Slot::Empty));
     }
 
@@ -999,7 +1026,7 @@ mod tests {
         let _ = inner
             .finish_check(Ok(Some(((), info("0.4.0")))))
             .expect("parked");
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.0"));
+        assert_eq!(inner.snapshot().tray_version(), Some("0.4.0"));
 
         inner.prefs = inner.auto_check_prefs(false).expect("disable auto_check");
         assert!(!inner.prefs.auto_check);
@@ -1009,7 +1036,7 @@ mod tests {
             .skip_update_prefs()
             .expect("skip preserves auto_check");
         assert!(!inner.prefs.auto_check);
-        assert_eq!(inner.tray_version(), None);
+        assert_eq!(inner.snapshot().tray_version(), None);
         assert_eq!(inner.skip_update_prefs(), None);
 
         inner.prefs = inner
@@ -1022,14 +1049,14 @@ mod tests {
         let _ = inner
             .finish_check(Ok(Some(((), info("0.4.1")))))
             .expect("newer");
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.1"));
+        assert_eq!(inner.snapshot().tray_version(), Some("0.4.1"));
 
         inner.prefs = inner
             .clear_skipped_prefs()
             .expect("clear preserves auto_check");
         assert!(!inner.prefs.auto_check);
         assert_eq!(inner.prefs.skipped_version, None);
-        assert_eq!(inner.tray_version().as_deref(), Some("0.4.1"));
+        assert_eq!(inner.snapshot().tray_version(), Some("0.4.1"));
         assert_eq!(inner.clear_skipped_prefs(), None);
     }
 

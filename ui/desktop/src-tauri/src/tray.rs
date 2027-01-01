@@ -149,6 +149,10 @@ impl Tray {
         Ok(Self { icon, shown })
     }
 
+    pub fn update_version(&self) -> Option<&str> {
+        self.shown.update_version.as_deref()
+    }
+
     pub fn show(
         &mut self,
         connections: &[Connection],

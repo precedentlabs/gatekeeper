@@ -669,7 +669,9 @@ test("available update shows literal notes, tunnel warning, progress, and blocks
       updater_state: () => state,
       install_update: () => {
         state = { ...state, phase: "downloading" };
-        void emit("update-state", state);
+        void emit("update-state", state).then(() =>
+          emit("update-progress", { downloaded: 2048, total: 4096 }),
+        );
         return install.promise;
       },
     },
@@ -687,10 +689,9 @@ test("available update shows literal notes, tunnel warning, progress, and blocks
 
   await userEvent.click(within(dialog).getByRole("button", { name: "Install and restart" }));
   expect(calls).toContainEqual(["install_update", {}]);
-  expect(dialog.className).toContain("[&>button[aria-label=Close]]:hidden");
-  await emit("update-progress", { downloaded: 2048, total: 4096 });
+  expect(within(dialog).queryByRole("button", { name: "Close" })).toBeNull();
   const bar = await within(dialog).findByRole("progressbar", { name: "Download progress" });
-  expect(bar.getAttribute("aria-valuenow")).toBe("50");
+  await waitFor(() => expect(bar.getAttribute("aria-valuenow")).toBe("50"));
   within(dialog).getByText("2 KB / 4 KB");
 
   await userEvent.keyboard("{Escape}");
@@ -729,8 +730,9 @@ test("install failure restores available state with inline notice and clears sta
   await within(dialog).findByText("Update failed");
   within(dialog).getByText("Checksum mismatch.");
   expect(within(dialog).queryByRole("progressbar")).toBeNull();
-  expect(dialog.className).not.toContain("[&>button[aria-label=Close]]:hidden");
+  expect(within(dialog).getByRole("button", { name: "Close" })).toBeTruthy();
 
+  await emit("update-progress", { downloaded: 2048, total: 4096 });
   await userEvent.click(within(dialog).getByRole("button", { name: "Install and restart" }));
   await within(dialog).findByText("Starting download…");
 });

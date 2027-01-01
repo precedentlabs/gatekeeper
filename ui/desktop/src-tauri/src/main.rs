@@ -25,7 +25,11 @@ use gk_client::profile::default_dir;
 use gk_proto::{limits::MonthlyLimit, login};
 use tauri::{AppHandle, Emitter as _, Manager as _, RunEvent};
 use tauri_plugin_notification::NotificationExt as _;
-use tokio::{sync::mpsc, task::block_in_place, time::timeout};
+use tokio::{
+    sync::{mpsc, watch},
+    task::block_in_place,
+    time::timeout,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::{
@@ -33,7 +37,7 @@ use crate::{
     error::AppError,
     notices::Notices,
     tray::Tray,
-    updater::{UpdateWatches, Updater},
+    updater::{Updater, UpdaterSnapshot},
 };
 
 /// How long quitting waits for the tunnels; ending the process closes them as well.
@@ -77,7 +81,7 @@ fn main() -> anyhow::Result<()> {
         .context("finding the configuration folder: this user has no home folder")?;
     let (changes, changed) = mpsc::channel(CHANGES);
     let notices = Notices::open(&dir);
-    let (updater, update_watches) = Updater::new(&dir);
+    let (updater, update_state) = Updater::new(&dir);
 
     let app = tauri::Builder::default()
         // First, so that a second start ends before it does anything.
@@ -128,7 +132,7 @@ fn main() -> anyhow::Result<()> {
                 tray,
                 notices,
                 changed,
-                update_watches,
+                update_state,
             ));
             tauri::async_runtime::spawn(start(app.handle().clone()));
             tauri::async_runtime::spawn(updater::background_loop(app.handle().clone()));
@@ -181,42 +185,56 @@ async fn follow(
     mut tray: Tray,
     mut notices: Notices,
     mut changed: mpsc::Receiver<Change>,
-    mut updates: UpdateWatches,
+    mut update_state: watch::Receiver<UpdaterSnapshot>,
 ) {
     let connections = app.state::<Connections>();
-    let mut watching_tray = true;
-    let mut watching_state = true;
+    let mut watching_updates = true;
+    let mut refresh_tray = true;
     loop {
-        match connections.list().await {
-            Ok(list) => {
-                let shown = tray.show(&list, updates.tray.borrow_and_update().as_deref());
-                if let Err(error) = shown {
-                    tracing::warn!(%error, "the tray could not be updated");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "the connections could not be read"),
+        if refresh_tray {
+            refresh_tray = false;
+            update_tray(&connections, &mut tray, &update_state).await;
         }
         tokio::select! {
             change = changed.recv() => match change {
-                Some(change) => handle_change(&app, &mut notices, change).await,
+                Some(change) => {
+                    refresh_tray = !matches!(change, Change::Limits { .. });
+                    handle_change(&app, &mut notices, change).await;
+                }
                 None => break,
             },
-            res = updates.tray.changed(), if watching_tray => {
-                if res.is_err() {
-                    watching_tray = false;
-                }
-            }
-            res = updates.state.changed(), if watching_state => {
+            res = update_state.changed(), if watching_updates => {
                 if res.is_ok() {
-                    let snapshot = updates.state.borrow_and_update().clone();
+                    let snapshot = update_state.borrow_and_update().clone();
                     if let Err(error) = app.emit(updater::STATE_EVENT, &snapshot) {
                         tracing::warn!(%error, "the window was not told about an update state change");
                     }
+                    if snapshot.tray_version() != tray.update_version() {
+                        refresh_tray = true;
+                    }
                 } else {
-                    watching_state = false;
+                    watching_updates = false;
                 }
             }
         }
+    }
+}
+
+async fn update_tray(
+    connections: &Connections,
+    tray: &mut Tray,
+    update_state: &watch::Receiver<UpdaterSnapshot>,
+) {
+    let list = match connections.list().await {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::warn!(%error, "the connections could not be read");
+            return;
+        }
+    };
+    let next = update_state.borrow().tray_version().map(str::to_owned);
+    if let Err(error) = tray.show(&list, next.as_deref()) {
+        tracing::warn!(%error, "the tray could not be updated");
     }
 }
 
