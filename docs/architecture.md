@@ -734,7 +734,7 @@ pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin
 pub struct UserLists { /* moka::sync::Cache<(token_id, endpoint_id), _>, 5 min, weighed by its real size, 64 MiB; one permit per key for the running fetch */ }
 pub enum Outcome { Accepted, Refused, Unknown }       // snake_case
 pub async fn check(state: &Arc<AppState>, live: &Snapshot, user: i64, provider_id: i64) -> Result<Outcome, ApiError>;   // ≤ 8 at once, 5 s each; NotFound without a usable token
-// every fetch with a user's token takes a permit of AppState.user_lists_at_once (16, all users together) before its 5 s start
+// every fetch with a user's token, Test and Discover takes a permit of AppState.lists_at_once and Shared.lists_at_once (16 per realm, 32 in all) via discovery::place
 pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> Shown<'a>;   // waits at most 5 s in total; a request already sent goes on and is kept for the next answer, one still waiting is not sent
 pub struct Shown<'a> { .. }
 impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill (the last two through api::shown_models)
@@ -822,7 +822,7 @@ pub struct Shared {
     pub public_address: ArcSwap<PublicAddress>,       // service setting, else the config's
     pub upstream: Upstreams,                          // section "Public addresses"
     pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
-    pub user_lists_at_once: Arc<Semaphore>,           // 32 in all; per tenant 16 as today
+    pub lists_at_once: Arc<Semaphore>,                // 32 in all; per tenant 16 (user lists, Test, Discover)
     pub service_db: Arc<Db>,
     pub rights: Arc<tokio::sync::RwLock<()>>,              // the gate, see Shape
     pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
@@ -831,7 +831,7 @@ pub struct Shared {
 pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
-    /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
+    /* db, audit, conns, reports, lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
        joins: Arc<Semaphore>, 32 per realm and no limit for all */
     // `Snapshot` gains warn_percent: u8, the tenant's setting
     tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
@@ -931,7 +931,7 @@ pub struct EndpointKey { pub global: bool, pub id: i64 }        // in proxy::res
 ```rust
 // public_ip.rs
 pub fn is_public(ip: IpAddr) -> bool;
-pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
+pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }  // at most 64 lookups at once for the server; blocking task holds the permit to its end
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs

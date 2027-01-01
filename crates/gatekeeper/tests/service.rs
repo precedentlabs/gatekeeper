@@ -305,6 +305,46 @@ async fn a_removed_service_admin_sends_out_no_api_key_and_stores_no_models() {
     server.connect("service/root", true).await;
     let anna = server.connect("service/anna", true).await;
     let key_id = get(&anna, "me").await["key_id"].as_i64().expect("an id");
+    let expected = (403, "admin_key_required".to_owned());
+
+    // Losing the right while waiting for a list permit sends no request to the endpoint.
+    let service = server.realm("service");
+    let permits = Arc::clone(&server.state().lists_at_once);
+    let set_admin = |admin: bool| {
+        write(&service, move |t| {
+            Ok(t.execute(
+                "UPDATE user_key SET is_admin = ?1 WHERE id = ?2",
+                (admin, key_id),
+            )?)
+        })
+    };
+    let check_refs = async |count: usize, what: &'static str| {
+        until(what, async || {
+            (Arc::strong_count(&service.shared.rights) == count).then_some(())
+        })
+        .await;
+    };
+    upstream.script_list(list(&["waited"]));
+    for path in [&discover, &test] {
+        let all = Arc::clone(&permits)
+            .acquire_many_owned(16)
+            .await
+            .expect("open");
+        let hold = service.shared.rights.write().await;
+        let revoke = async {
+            check_refs(2, "first check").await;
+            drop(hold);
+            check_refs(1, "first check done").await;
+            set_admin(false).await;
+            drop(all);
+        };
+        let (answer, ()) = tokio::join!(refused(&anna, Method::POST, path, ""), revoke);
+        assert_eq!(answer, expected, "{path}");
+        assert_eq!(upstream.take_seen().len(), 0, "{path}");
+        set_admin(true).await;
+    }
+    post(&anna, &test, &json!({})).await;
+    assert_eq!(upstream.take_seen().len(), 1);
 
     // The key goes while the endpoint answers, and without the connection, which the API would end.
     let gate = gate();
@@ -318,7 +358,6 @@ async fn a_removed_service_admin_sends_out_no_api_key_and_stores_no_models() {
         gate.add_permits(1);
     };
     let (late, ()) = tokio::join!(refused(&anna, Method::POST, &discover, ""), removal);
-    let expected = (403, "admin_key_required".to_owned());
     assert_eq!(late, expected, "while it is asked");
     assert_eq!(upstream.take_seen().len(), 1);
 

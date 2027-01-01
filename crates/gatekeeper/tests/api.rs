@@ -2186,7 +2186,7 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
         upstream.script_list(Reply::default().wait(&gate).head(200, &[]).send("{}"));
     }
     let path = format!("{own}/check");
-    let permits = &gateway.server.state().user_lists_at_once;
+    let permits = &gateway.server.state().lists_at_once;
     let leaving = [
         send(&alice, "POST", &path, "").await,
         send(&alice, "POST", &path, "").await,
@@ -2217,6 +2217,71 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
     })
     .await;
     assert_eq!(upstream.take_seen().len(), 24);
+
+    // Discover and Test share the same sixteen permits.
+    let admin = gateway.server.connect("admin", true).await;
+    let discover_upstream = Upstream::start().await;
+    let left_id = gateway
+        .endpoint("da", discover_upstream.address, |_| {})
+        .await;
+    let stayed_id = gateway
+        .endpoint("db", discover_upstream.address, |_| {})
+        .await;
+    let left_path = format!("admin/endpoints/{left_id}/discover");
+    let gate = harness::upstream::gate();
+    let reply = || {
+        Reply::default()
+            .wait(&gate)
+            .head(200, &[])
+            .send(r#"{"data":[{"id":"kept-after-leave"}]}"#)
+    };
+    (0..20).for_each(|_| discover_upstream.script_list(reply()));
+    let post_api = |path: String| {
+        spawn(
+            admin
+                .request(Method::POST, &format!("/gatekeeper/api/{path}"))
+                .header("x-gatekeeper-csrf", "1"),
+        )
+    };
+    let test_stays = post_api(format!("admin/endpoints/{stayed_id}/test"));
+    let leaving = join_all((0..15).map(|_| send(&admin, "POST", &left_path, ""))).await;
+    until("no permit left for discover and test", async || {
+        (permits.available_permits() == 0).then_some(())
+    })
+    .await;
+    running(&discover_upstream, 16).await;
+
+    let stays = post_api(format!("admin/endpoints/{stayed_id}/discover"));
+    let waits = send(&admin, "POST", &left_path, "").await;
+    // Another request on the same admin connection so the waiting ones have most likely reached their wait.
+    get(&admin, "admin/providers").await;
+    assert_eq!(leave(waits).await, "");
+
+    // Leaving while a discovery runs keeps its permit until the models are stored.
+    for socket in leaving {
+        assert_eq!(leave(socket).await, "");
+    }
+    assert_eq!(permits.available_permits(), 0);
+    gate.add_permits(20);
+    assert_eq!(stays.await.expect("discover ends").0, 200);
+    assert_eq!(test_stays.await.expect("test ends").0, 200);
+    until("every permit back after discover", async || {
+        (permits.available_permits() == 16).then_some(())
+    })
+    .await;
+    assert_eq!(discover_upstream.take_seen().len(), 17);
+    // The models of the discoveries whose clients left were stored all the same.
+    let providers = get(&admin, "admin/providers").await;
+    let endpoint = providers[0]["endpoints"]
+        .as_array()
+        .expect("endpoints")
+        .iter()
+        .find(|endpoint| endpoint["id"] == left_id)
+        .expect("the discovered endpoint");
+    assert_eq!(
+        endpoint["discovered"][0]["upstream_name"],
+        "kept-after-leave"
+    );
     gateway.stop().await;
 }
 

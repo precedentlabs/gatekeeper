@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Databases of 0.3.0 and 0.3.5 are upgraded when this version first opens them, also by `gatekeeper invite` and `gatekeeper audit verify`. Older versions refuse them afterwards: to go back, restore a backup made before the update.
 - **Breaking:** Saving a group changes only its name and the members you ticked or unticked, so people who joined in the meantime stay in it. Programs that call `PUT /admin/groups/{id}` must send `add_user_ids` and `remove_user_ids` instead of `user_ids`. The audit entry of a membership change now names only who was added or removed; the entries of a created or deleted group still list all members.
+- Test and Discover wait for their turn when 16 lists of models or tests are already running for the organization, or 32 on the server. A discovery that has started stores its models even if the page is closed.
 
 ### Fixed
 
@@ -25,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A request can no longer hide a model or a tool from the policy inside `serde_json`'s private raw value key, which some servers written in Rust unpack: it is refused with 400.
 - FreeBSD `deploy.sh`: code that runs in the build jail can no longer reach root's terminal or environment, or choose where a file of the host is written.
 - An error that the provider of a global model reports inside an answer with status 200, streamed or not, no longer shows the provider's text. Answers over 1 MiB pass unchanged.
+- Endpoints whose names take long to look up can no longer hold up logins and databases: at most 64 names of endpoints limited to public addresses are looked up at once.
 
 ## [0.3.5] - 2026-12-31
 

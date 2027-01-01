@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use rusqlite::Transaction;
 use serde::Deserialize;
 use tokio::{
+    sync::OwnedSemaphorePermit,
     task::spawn_blocking,
     time::{MissedTickBehavior, interval, timeout},
 };
@@ -26,7 +27,7 @@ use crate::{
     error::ApiError,
     proxy::{headers, upstream},
     public_ip::NotPublic,
-    state::AppState,
+    state::{AppState, both_permits},
     store::providers,
     tenants::Tenants,
 };
@@ -127,6 +128,13 @@ pub async fn run(tenants: Arc<Tenants>, stop: CancellationToken) {
         }
     };
     stop.run_until_cancelled(rounds).await;
+}
+
+/// A place for a list asked for with a user's token, Test, or Discover; to be held until the
+/// answer is stored or discarded. The five-minute discovery round takes none.
+pub async fn place(state: &AppState) -> Result<[OwnedSemaphorePermit; 2], ApiError> {
+    let permits = both_permits(&state.lists_at_once, &state.shared.lists_at_once).await;
+    Ok(permits.map_err(anyhow::Error::from)?)
 }
 
 /// Asks one endpoint now, also a disabled one.

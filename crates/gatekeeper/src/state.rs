@@ -43,12 +43,12 @@ pub use crate::snapshot::{Globals, Snapshot};
 const MAX_REPORTS: usize = 4;
 /// The same for all realms together.
 const MAX_ALL_REPORTS: usize = 8;
-/// Lists of models asked for with a user's token at once, of all users together: one user may start
-/// many checks and listings at the same moment, and each answer holds up to 8 MiB and more once it
-/// is parsed.
-const MAX_USER_LISTS: usize = 16;
+/// Lists of models asked for at once (with a user's token, or by Test and Discover): one user or
+/// admin may start many at the same moment, and each answer holds up to 8 MiB and more once it is
+/// parsed.
+const MAX_LISTS: usize = 16;
 /// The same for all realms together.
-const MAX_ALL_USER_LISTS: usize = 32;
+const MAX_ALL_LISTS: usize = 32;
 /// Joins and looks at invites at once. Each waits for its turn at the realm's database, also after
 /// its client has hung up.
 const MAX_JOINS: usize = 32;
@@ -133,8 +133,8 @@ pub struct Shared {
     pub upstream: Upstreams,
     /// Beside [`AppState::reports`].
     pub reports: Arc<Semaphore>,
-    /// Beside [`AppState::user_lists_at_once`].
-    pub user_lists_at_once: Arc<Semaphore>,
+    /// Beside [`AppState::lists_at_once`].
+    pub lists_at_once: Arc<Semaphore>,
     /// Which tenants there are.
     pub service_db: Arc<Db>,
     pub conn_ids: Arc<AtomicU64>,
@@ -168,7 +168,7 @@ impl Shared {
             host_fingerprint,
             upstream: Upstreams::new()?,
             reports: Arc::new(Semaphore::new(MAX_ALL_REPORTS)),
-            user_lists_at_once: Arc::new(Semaphore::new(MAX_ALL_USER_LISTS)),
+            lists_at_once: Arc::new(Semaphore::new(MAX_ALL_LISTS)),
             service_db,
             conn_ids: conns::ids(Timestamp::now()),
             rights: Arc::default(),
@@ -189,8 +189,9 @@ pub struct AppState {
     /// A usage report holds a permit until it has left the blocking pool, which logins and
     /// [`Self::reload`] need too.
     pub reports: Arc<Semaphore>,
-    /// A request with a user's token for a list of models holds a permit until the list is kept.
-    pub user_lists_at_once: Arc<Semaphore>,
+    /// A list asked for with a user's token, Test, or Discover holds a permit until its answer is
+    /// stored or discarded. The five-minute discovery round takes none.
+    pub lists_at_once: Arc<Semaphore>,
     /// Those lists, for the lists of models that `GateKeeper` shows.
     pub user_lists: UserLists,
     /// A join or a look at an invite holds a permit until its answer is worked out. There is no
@@ -234,7 +235,7 @@ impl AppState {
             db,
             conns: Arc::new(Conns::new(Arc::clone(&shared.conn_ids))),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
-            user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
+            lists_at_once: Arc::new(Semaphore::new(MAX_LISTS)),
             user_lists: UserLists::default(),
             joins: Arc::new(Semaphore::new(MAX_JOINS)),
             cipher,
