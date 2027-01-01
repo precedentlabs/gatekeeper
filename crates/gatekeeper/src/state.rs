@@ -393,9 +393,16 @@ impl Upstreams {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use futures_util::FutureExt as _;
     use gk_policy::Qos;
-    use tokio::time::Instant;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream},
+        task::yield_now,
+        time::{Instant, advance, pause, resume},
+    };
 
     use super::*;
     use crate::{
@@ -622,10 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn upstreams_round_robin_across_shards_and_isolate_public_pool() {
-        use std::net::Ipv4Addr;
-
         use foldhash::HashSet;
-        use tokio::net::TcpListener;
 
         use crate::catalog::testing::endpoint;
 
@@ -688,5 +692,60 @@ mod tests {
                 "shard {shard}: {error:?}"
             );
         }
+    }
+
+    /// Answers every request with "ok" and counts the connections in `opened`.
+    async fn serve_ok(listener: TcpListener, opened: Arc<AtomicUsize>) {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            opened.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(answer_ok(stream));
+        }
+    }
+
+    async fn answer_ok(mut stream: TcpStream) {
+        let mut request = [0; 4096];
+        while stream.read(&mut request).await.is_ok_and(|read| read > 0) {
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+            stream.write_all(answer).await.expect("the client reads");
+        }
+    }
+
+    /// Lets the other tasks run: a connection goes back to its pool in one of its own.
+    async fn settle() {
+        for _ in 0..16 {
+            yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_a_few_seconds_apart_reuse_connections_to_their_endpoint() {
+        const REQUESTS: usize = 24;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let listener = listener.expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let opened = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(serve_ok(listener, Arc::clone(&opened)));
+
+        let endpoint = crate::catalog::testing::endpoint(&format!("http://{address}/v1"));
+        for _ in 0..REQUESTS {
+            let client = state.client(&endpoint, false).expect("allowed");
+            let sent = client.get(endpoint.base_url().clone()).send().await;
+            let body = sent.expect("an answer").bytes().await;
+            assert_eq!(body.expect("the whole answer"), "ok");
+            settle().await;
+            pause();
+            advance(Duration::from_secs(12)).await;
+            resume();
+        }
+        server.abort();
+        let opened = opened.load(Ordering::Relaxed);
+        assert!(
+            opened <= REQUESTS / 2,
+            "{REQUESTS} requests opened {opened} connections"
+        );
     }
 }
