@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Desktop app: automatic and manual update checks against signed GitHub Releases, with one-click install and restart on Windows and macOS and release-page links on Linux.
+
 ## [0.3.6] - 2027-01-01
 
 ### Changed

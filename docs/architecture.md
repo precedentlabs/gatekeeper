@@ -156,8 +156,8 @@ None. The pinned seams below take its place.
 | `web/src/policy/` | `graph.ts` (rules), `store.ts` (local edits), `Canvas`, `Palette`, `blocks/`, `SidePanel`, `PriorityField`, `WeekGrid` |
 | `web/src/limits/` | `LimitField`: one limit in counts, tokens or USD, with Inherit, Unlimited or Value. `names.ts`: what the limits of a block and an assignment are called and count. `WholeNumberField`: a whole number in a range; `WarningLevelField`, one of them. The caller's monthly limits: `Banner` above every page, `MonthlyLimits` on the overview; `Meter`, the bar of a limit, and `LimitAmount`, it with the amounts; `view.ts`, how a limit and its state look and read |
 | `web/src/end-date/` | `EndDateField`: the last day of an access that ends, a user's or a tenant's, and `endsAt`, the time it stands for; `isOver`, whether an end date has come |
-| `desktop/src/` | Connections, add, edit |
-| `desktop/src-tauri/src/{main,commands,connections,error,notices,tray,window,secrets}.rs` | Commands, tunnels and profiles, notices of monthly limits, tray, close behaviour, keychain |
+| `desktop/src/` | Connections, add, edit, in-app updater (`updater.ts`, `UpdateDialog.tsx`) |
+| `desktop/src-tauri/src/{main,commands,connections,error,json_file,notices,tray,updater,window,secrets}.rs` | Commands, tunnels and profiles, atomic JSON helpers, notices of monthly limits, tray, in-app updater, close behaviour, keychain |
 | `e2e/` | Playwright against the demo server, screenshots |
 
 ---
@@ -1105,6 +1105,11 @@ impl LimitsWatch { pub async fn next(&mut self) -> Option<Vec<MonthlyLimit>>; } 
 pub enum Change { Status(Status), Profiles, Limits { id: String, limits: Vec<MonthlyLimit> } }
 impl Notices { pub fn open(dir: &Path) -> Self;
     pub fn due<'a>(&mut self, server: &Fingerprint, tenant: &str, limits: &'a [MonthlyLimit]) -> Vec<&'a MonthlyLimit>; } // recorded before it returns
+pub mod json_file { pub fn read<T: DeserializeOwned + Default>(path: &Path, lost_message: &str) -> T;
+    pub fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()>; } // used by notices and updater
+pub struct UpdateWatches { pub state: watch::Receiver<UpdaterSnapshot>, pub tray: watch::Receiver<Option<String>> }
+impl Updater { pub fn new(dir: &Path) -> (Self, UpdateWatches); } // watches consumed by main::follow
+pub async fn shutdown(app: &AppHandle); // stops tunnels before Exit or updater::install restart
 ```
 
 `Profile.username` holds the whole login (`acme/alice`); the profile file keeps its fields.
