@@ -27,8 +27,13 @@ use tracing::Span;
 const BASE_SCHEMA: &str = include_str!("schema/base.sql");
 /// What the service's has besides.
 const SERVICE_SCHEMA: &str = include_str!("schema/service.sql");
-/// The `user_version` of a database with these schemas. No release used it before tenants.
-const SCHEMA_VERSION: u32 = 3;
+/// The oldest `user_version` that [`MIGRATIONS`] can upgrade from. No release used it before
+/// tenants.
+const MIN_SCHEMA_VERSION: u32 = 3;
+/// The `user_version` of a database with these schemas and all migrations applied.
+const SCHEMA_VERSION: u32 = 4;
+/// Numbered migrations in order; each `(to, sql)` upgrades to version `to`.
+const MIGRATIONS: &[(u32, &str)] = &[(4, include_str!("schema/0004_policy_indexes.sql"))];
 
 /// How long to wait for another process, such as `gatekeeper invite` beside `serve`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,18 +76,18 @@ struct Readers {
 }
 
 impl Db {
-    /// Opens the database that [`Db::create`] made at `path`. Refuses one of another version of
-    /// `GateKeeper` and one without tables.
+    /// Opens the database that [`Db::create`] made at `path`, migrating it forward when needed.
+    /// Refuses one of another version of `GateKeeper` and one without tables.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let open = || {
             let conn = connect(path)?;
-            let version: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            anyhow::ensure!(
-                version == SCHEMA_VERSION,
-                "this database is from another version of GateKeeper; set up a new data folder \
-                 with `gatekeeper init`"
-            );
-            for_writing(conn).map_err(anyhow::Error::from)
+            let version = user_version(&conn)?;
+            check_version(version)?;
+            let mut conn = for_writing(conn)?;
+            if version < SCHEMA_VERSION {
+                migrate(&mut conn, path)?;
+            }
+            Ok::<_, anyhow::Error>(conn)
         };
         let context = || format!("opening the database {}", path.display());
         let mut conn = open().with_context(context)?;
@@ -373,11 +378,58 @@ fn transact<T, E: From<rusqlite::Error>>(
     Ok(value)
 }
 
-/// Writes the tables of `schema` into a new database.
+fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+fn check_version(version: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        version >= MIN_SCHEMA_VERSION,
+        "this database is from another version of GateKeeper; set up a new data folder \
+         with `gatekeeper init`"
+    );
+    anyhow::ensure!(
+        version <= SCHEMA_VERSION,
+        "this database was written by a newer version of GateKeeper; use that version or \
+         restore a backup made before the update"
+    );
+    Ok(())
+}
+
+/// Runs every pending migration in one `BEGIN IMMEDIATE` transaction together with `user_version`,
+/// re-reading the version under the write lock so concurrent openers serialize.
+fn migrate(conn: &mut Connection, path: &Path) -> anyhow::Result<()> {
+    let from = transact(conn, false, &mut false, |transaction| {
+        let from = user_version(transaction)?;
+        check_version(from)?;
+        if from < SCHEMA_VERSION {
+            for (_, sql) in MIGRATIONS.iter().filter(|(to, _)| *to > from) {
+                transaction.execute_batch(sql)?;
+            }
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        Ok::<_, anyhow::Error>(from)
+    })
+    .context("migrating the database")?;
+    if from < SCHEMA_VERSION {
+        tracing::info!(
+            path = %path.display(),
+            from,
+            to = SCHEMA_VERSION,
+            "migrated database schema"
+        );
+    }
+    Ok(())
+}
+
+/// Writes the tables of `schema` and every migration into a new database.
 fn set_up(transaction: &Transaction<'_>, schema: Schema) -> rusqlite::Result<()> {
     transaction.execute_batch(BASE_SCHEMA)?;
     if matches!(schema, Schema::Service) {
         transaction.execute_batch(SERVICE_SCHEMA)?;
+    }
+    for (_, sql) in MIGRATIONS {
+        transaction.execute_batch(sql)?;
     }
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)
 }
@@ -689,8 +741,17 @@ mod tests {
     #[test]
     fn a_database_of_another_version_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
+        let older = "this database is from another version of GateKeeper; set up a new data \
+                     folder with `gatekeeper init`";
+        let newer = "this database was written by a newer version of GateKeeper; use that version \
+                     or restore a backup made before the update";
         // 0: also a file that was cut to nothing.
-        for version in [0, 1, 2, 4] {
+        for (version, expected) in [
+            (0, older),
+            (1, older),
+            (2, older),
+            (SCHEMA_VERSION + 1, newer),
+        ] {
             let path = dir.path().join(version.to_string());
             Connection::open(&path)
                 .and_then(|conn| conn.pragma_update(None, "user_version", version))
@@ -701,8 +762,7 @@ mod tests {
             };
             assert_eq!(
                 error.root_cause().to_string(),
-                "this database is from another version of GateKeeper; set up a new data folder \
-                 with `gatekeeper init`",
+                expected,
                 "version {version}"
             );
             assert_eq!(fs::read(&path).expect("readable"), before, "left as it is");
@@ -771,28 +831,114 @@ mod tests {
         }
     }
 
+    const DOWNGRADE_030: &str = "DROP INDEX policy_block_policy; DROP INDEX policy_edge_policy; \
+                                 DROP INDEX policy_edge_to; PRAGMA user_version = 3;";
+
+    async fn indexes(db: &Db) -> Vec<(String, String)> {
+        db.read(|conn| {
+            conn.prepare(
+                "SELECT name, sql FROM sqlite_schema \
+                 WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()
+        })
+        .await
+        .expect("a valid query")
+    }
+
     #[tokio::test]
     async fn a_database_of_version_3_gets_the_policy_indexes_and_keeps_its_rows() {
         let dir = tempfile::tempdir().expect("temp dir");
         for (schema, name) in [(Schema::Tenant, "tenant"), (Schema::Service, "service")] {
-            let path = dir.path().join(name);
-            Db::create(&path, schema, |_| Ok(())).expect("a new file");
-            let new = Db::open(&path).expect("opens what it created");
-            let expected = names(&new, "index").await;
-            new.write(add_group(1)).await.expect("a valid statement");
-            drop(new);
-            // Version 3 had the same tables without these indexes.
-            let old = Connection::open(&path).expect("opens beside no other");
-            let downgrade = "DROP INDEX policy_block_policy; DROP INDEX policy_edge_policy; \
-                             DROP INDEX policy_edge_to; PRAGMA user_version = 3;";
-            old.execute_batch(downgrade).expect("valid statements");
-            drop(old);
+            for (release, downgrade) in [
+                ("0.3.0", DOWNGRADE_030),
+                ("0.3.5", "PRAGMA user_version = 3;"),
+            ] {
+                let case = format!("{name}-{release}");
+                let path = dir.path().join(&case);
+                Db::create(&path, schema, |_| Ok(())).expect("a new file");
+                let new = Db::open(&path).expect("opens what it created");
+                let expected = indexes(&new).await;
+                new.write(add_group(1)).await.expect("a valid statement");
+                drop(new);
+                let old = Connection::open(&path).expect("opens beside no other");
+                old.execute_batch(downgrade).expect("valid statements");
+                drop(old);
 
-            drop(Db::open(&path).expect("opens version 3"));
-            let db = Db::open(&path).expect("opens it again");
-            assert_eq!(names(&db, "index").await, expected, "{name}");
-            assert_eq!(groups(&db).await, ["1"], "{name}");
+                let (logged, _logging) = Log::capture();
+                drop(Db::open(&path).expect("opens version 3"));
+                let upgrade_lines: Vec<_> = logged
+                    .text()
+                    .lines()
+                    .filter(|line| line.contains("migrated database schema"))
+                    .map(ToOwned::to_owned)
+                    .collect();
+                assert_eq!(upgrade_lines.len(), 1, "{case}: {upgrade_lines:?}");
+                let db = Db::open(&path).expect("opens it again");
+                assert_eq!(
+                    db.read(user_version).await.expect("version"),
+                    SCHEMA_VERSION,
+                    "{case}"
+                );
+                assert_eq!(indexes(&db).await, expected, "{case}");
+                assert_eq!(groups(&db).await, ["1"], "{case}");
+            }
         }
+    }
+
+    #[test]
+    fn late_opener_skips_migration_and_failed_step_rolls_back() {
+        let dir = tempfile::tempdir().expect("temp dir");
+
+        // Second opener entering `migrate` after another already upgraded: re-reads under the
+        // write lock, skips cleanly, and logs nothing.
+        let raced = dir.path().join("raced");
+        Db::create(&raced, Schema::Tenant, |_| Ok(())).expect("new db");
+        Connection::open(&raced)
+            .and_then(|conn| conn.execute_batch(DOWNGRADE_030))
+            .expect("downgrade to 3");
+        let mut first = for_writing(connect(&raced).expect("first")).expect("wal");
+        let mut second = for_writing(connect(&raced).expect("second")).expect("wal");
+        let (logged, _logging) = Log::capture();
+        migrate(&mut first, &raced).expect("first migrates");
+        migrate(&mut second, &raced).expect("second sees upgraded version");
+        assert_eq!(user_version(&second).expect("version"), SCHEMA_VERSION);
+        let upgrade_count = logged
+            .text()
+            .lines()
+            .filter(|line| line.contains("migrated database schema"))
+            .count();
+        assert_eq!(
+            upgrade_count,
+            1,
+            "only one opener migrates: {}",
+            logged.text()
+        );
+
+        // Failure mid-migration rolls back earlier statements in the step and keeps version 3.
+        let broken = dir.path().join("broken");
+        Db::create(&broken, Schema::Tenant, |_| Ok(())).expect("new db");
+        Connection::open(&broken)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "DROP INDEX policy_block_policy; DROP TABLE policy_edge; \
+                     PRAGMA user_version = 3;",
+                )
+            })
+            .expect("break policy_edge at version 3");
+        assert!(Db::open(&broken).is_err(), "migration must fail");
+        let check = Connection::open(&broken).expect("opens raw");
+        assert_eq!(user_version(&check).expect("version"), 3);
+        let has_block_idx: i64 = check
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema \
+                 WHERE type = 'index' AND name = 'policy_block_policy'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query");
+        assert_eq!(has_block_idx, 0, "rolled back first index in failed step");
     }
 
     /// `add` inserts a row named `a` with the `service_id` it is given.

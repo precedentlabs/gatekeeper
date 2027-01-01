@@ -86,7 +86,7 @@ None. The pinned seams below take its place.
 | `cli.rs`, `cli/{init,serve,invite,audit,join,connect}.rs` | Commands; the only stdout |
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
-| `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
+| `db.rs`, `schema/base.sql`, `schema/service.sql`, `schema/0004_*.sql` | Writer thread, readers, what every database starts with, what the service's has besides, and numbered migrations |
 | `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`, `remove_tenant`: a tenant's row, folder and database |
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
 | `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |

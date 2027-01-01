@@ -85,7 +85,8 @@ jexec gatekeeper ln -sfh releases/OLD /opt/gatekeeper/current
 jexec gatekeeper service gatekeeper start
 ```
 
-If the log then says that the database was written by a newer version of GateKeeper, restore the backup
+If the log then says that the database was written by a newer version of GateKeeper (or, in 0.3.0
+and 0.3.5, "this database is from another version of GateKeeper"), restore the backup
 `gatekeeper-before-…` of that update as below. Everything since the update is lost with that.
 
 ## Backups

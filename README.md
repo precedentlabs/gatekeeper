@@ -478,7 +478,8 @@ Client and server offer exactly these and nothing else.
   time can reveal that someone sent the same beginning of a prompt before, but not who or what else.
 - **No upgrade from 0.1.0 and 0.2.0.** Their data cannot be taken over: move `gatekeeper.toml` and the
   `data` folder away, run `gatekeeper init`, install the new version on every computer and invite
-  people again.
+  people again. Databases only migrate forward: to go back after an update that changed the schema,
+  restore a backup made before the update.
 - **No FIPS validation.** ML-KEM and P-384 come from Rust crates that are not validated. This is a
   security target, not a certification.
 - **Unsigned files.** Windows and macOS warn about downloaded files that are not signed, and Windows
