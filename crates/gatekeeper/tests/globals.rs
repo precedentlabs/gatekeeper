@@ -36,10 +36,15 @@ pub mod setup {
     use gk_policy::{BlockSettings, Limit, Target};
     use serde_json::{Value, json};
 
+    use http::Method;
+
     use super::harness::{
-        Client, gateway,
+        Client,
+        gateway::{self, chat, text},
         globals::{assigned, grant_with},
         management::{get, post, put},
+        upstream::{Reply, Upstream, gate},
+        within,
     };
 
     pub const SECOND: Duration = Duration::from_secs(1);
@@ -110,6 +115,156 @@ pub mod setup {
             item.as_object_mut().expect("an object").remove("id");
         }
         list
+    }
+
+    /// Several choices can each have an error, and usage of a partial answer is still charged.
+    pub async fn check_two_choice_errors(
+        bob: &Client,
+        upstream: &Upstream,
+        error: &Value,
+        secret: &str,
+        own: &str,
+    ) {
+        let second_error = json!({"type": "server_error", "code": 500, "message": secret});
+        let two_choices = json!({
+            "id": "gen-2",
+            "choices": [
+                {"index": 0, "finish_reason": "error", "error": error, "message": {"role": "assistant", "content": "a"}},
+                {"index": 1, "finish_reason": "error", "error": second_error, "message": {"role": "assistant", "content": "b"}},
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 4},
+        });
+        upstream.script(
+            Reply::default()
+                .head(200, &[])
+                .send(two_choices.to_string()),
+        );
+        let (status, answer) = text(chat(bob, "mini", "")).await;
+        assert_eq!(status, 200, "two choices");
+        assert!(!answer.contains(secret), "two choices leaked: {answer}");
+        let mut told: Value = serde_json::from_str(&answer).expect("JSON");
+        let mut expected = two_choices;
+        for (n, code) in [(0, 429), (1, 500)] {
+            let place = format!("/choices/{n}/error");
+            let [told_error, _] = [&mut told, &mut expected]
+                .map(|value| value.pointer_mut(&place).expect("an error").take());
+            assert_eq!(told_error["code"], code, "choice {n}");
+            assert_eq!(told_error["message"], own, "choice {n}");
+        }
+        assert_eq!(told, expected, "two choices: what is not the error stays");
+    }
+
+    /// Answers above the 1 MiB hold bound pass (chunked chat, and embeddings without waiting).
+    pub async fn check_large_answers_pass(bob: &Client, upstream: &Upstream, large: &str) {
+        let big_chat = json!({
+            "id": "gen-big",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": large}}],
+            "usage": {"prompt_tokens": 7, "completion_tokens": 6},
+        })
+        .to_string();
+        let (head, tail) = big_chat.split_at(100);
+        upstream.script(
+            Reply::default()
+                .head(200, &[])
+                .send(head.to_owned())
+                .send(tail.to_owned()),
+        );
+        let passed = text(chat(bob, "mini", "")).await;
+        assert_eq!(passed, (200, big_chat), "chunked chat above bound");
+
+        let embedding = format!(
+            r#"{{"object":"list","data":[{{"object":"embedding","index":0,"embedding":[{}0]}}],"usage":{{"prompt_tokens":11,"total_tokens":11}}}}"#,
+            "0.125,".repeat(200_000)
+        );
+        assert!(embedding.len() > 1 << 20);
+        let length = embedding.len().to_string();
+        let (first, rest) = embedding.split_at(64);
+        let hold = gate();
+        upstream.script(
+            Reply::default()
+                .head(200, &[("content-length", &length)])
+                .send(first.to_owned())
+                .wait(&hold)
+                .send(rest.to_owned()),
+        );
+        let body = json!({"model": "mini", "input": "hi"}).to_string();
+        let mut response = bob
+            .request(Method::POST, "/v1/embeddings")
+            .body(body)
+            .send()
+            .await
+            .expect("embeddings answer");
+        assert_eq!(response.status(), 200);
+        let arrived = within(
+            Duration::from_secs(5),
+            "first chunk of large embeddings",
+            response.chunk(),
+        )
+        .await
+        .expect("chunk")
+        .expect("bytes");
+        assert_eq!(arrived.as_ref(), first.as_bytes());
+        hold.add_permits(1);
+        let mut whole = arrived.to_vec();
+        while let Some(chunk) = response.chunk().await.expect("chunk") {
+            whole.extend_from_slice(&chunk);
+        }
+        assert_eq!(whole, embedding.as_bytes(), "embeddings body");
+    }
+
+    /// Leading keep-alive lines pass at once, and unlimited operations (`count_tokens`) still lose
+    /// upstream error text in 200 answers.
+    pub async fn check_keepalive_and_count_tokens(
+        bob: &Client,
+        upstream: &Upstream,
+        error: &Value,
+        secret: &str,
+        own: &str,
+    ) {
+        let hold = gate();
+        let keepalive_error = json!({"id": "gen-ka", "error": error}).to_string();
+        upstream.script(
+            Reply::default()
+                .head(200, &[])
+                .send("\n\n")
+                .wait(&hold)
+                .send(keepalive_error),
+        );
+        let mut response = chat(bob, "mini", "").send().await.expect("an answer");
+        assert_eq!(response.status(), 200);
+        let first = within(Duration::from_secs(5), "keep-alive lines", response.chunk())
+            .await
+            .expect("chunk")
+            .expect("bytes");
+        assert_eq!(first.as_ref(), b"\n\n");
+        hold.add_permits(1);
+        let mut whole = first.to_vec();
+        while let Some(chunk) = response.chunk().await.expect("chunk") {
+            whole.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(whole).expect("UTF-8");
+        assert!(!body.contains(secret), "keep-alive answer leaked: {body}");
+        let told: Value = serde_json::from_str(&body).expect("JSON");
+        assert_eq!(told["error"]["message"], own);
+
+        let count_error =
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": secret}});
+        upstream.script(
+            Reply::default()
+                .head(200, &[])
+                .send(count_error.to_string()),
+        );
+        let request = bob
+            .request(Method::POST, "/v1/messages/count_tokens")
+            .body(r#"{"model":"mini"}"#);
+        let (status, answer) = text(request).await;
+        assert_eq!(status, 200, "count_tokens");
+        assert!(!answer.contains(secret), "count_tokens leaked: {answer}");
+        let told: Value = serde_json::from_str(&answer).expect("JSON");
+        assert_eq!(
+            told,
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": own}})
+        );
     }
 }
 
@@ -803,7 +958,7 @@ async fn an_answer_of_a_global_model_that_failed_with_status_200_loses_its_text(
     let setup = Setup::start().await;
     let Setup { upstream, .. } = &setup;
     setup
-        .set_endpoints(r#"apis = '["chat","responses"]'"#)
+        .set_endpoints(r#"apis = '["chat","responses","embeddings","messages"]'"#)
         .await;
     setup.assign("a", json!({})).await;
     let bob = setup.bob("a", &setup.alice).await;
@@ -885,6 +1040,16 @@ async fn an_answer_of_a_global_model_that_failed_with_status_200_loses_its_text(
         }
     }
     assert!(kept.is_empty(), "the text of the upstream: {kept:#?}");
+
+    setup::check_two_choice_errors(&bob, upstream, &error, secret, own).await;
+    setup::check_large_answers_pass(&bob, upstream, &large).await;
+    setup::check_keepalive_and_count_tokens(&bob, upstream, &error, secret, own).await;
+
+    // Two Responses + two ordinary chat + three OpenRouter errors + two choices + big chat + embeddings + keep-alive + count_tokens.
+    let rows = gateway::usage(setup.gateway.server.state(), 12).await;
+    assert_eq!([&rows[7]["tok_in"], &rows[7]["tok_out"]], [5, 4]);
+    assert_eq!([&rows[8]["tok_in"], &rows[8]["tok_out"]], [7, 6]);
+    assert_eq!([&rows[9]["tok_in"], &rows[9]["tok_out"]], [11, 0]);
     setup.gateway.stop().await;
 }
 

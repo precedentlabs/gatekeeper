@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - A request can no longer hide a model or a tool from the policy inside `serde_json`'s private raw value key, which some servers written in Rust unpack: it is refused with 400.
 - FreeBSD `deploy.sh`: code that runs in the build jail can no longer reach root's terminal or environment, or choose where a file of the host is written.
+- An error that the provider of a global model reports inside an answer with status 200, streamed or not, no longer shows the provider's text. Answers over 1 MiB pass unchanged.
 
 ## [0.3.5] - 2026-12-31
 

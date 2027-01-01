@@ -1,7 +1,7 @@
 //! Errors of a global model's upstream, without their text: it can name the account that tenants share
 //! and tell how much of its limits is used. What an error is called stays, for clients and the log.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use http::{
     StatusCode,
@@ -26,6 +26,7 @@ const CODE: &str = "code";
 const OBJECT: &str = "object";
 const ERROR: &str = "error";
 const RESPONSE: &str = "response";
+const CHOICES: &str = "choices";
 const MESSAGE: &str = "message";
 /// Every event that tells of an error has this, and few others.
 const QUOTED_ERROR: &str = r#""error""#;
@@ -122,53 +123,91 @@ pub async fn read(mut answer: reqwest::Response, endpoint: Option<i64>) -> ApiEr
 }
 
 /// The data for the client if that of an `event`, or a whole answer, tells of an error, and what the
-/// error is called. What is not part of the error stays.
+/// error is called. The rest stays, without the `message`, `detail` and `user_id` beside an error at
+/// the top level.
 pub fn retell(event: &[u8]) -> Option<(Names<'_>, Vec<u8>)> {
     let json = std::str::from_utf8(event).ok()?;
     if !json.contains(QUOTED_ERROR) {
         return None;
     }
     let fields: Fields<'_> = serde_json::from_str(json).ok()?;
-    let response = fields.get(RESPONSE);
-    let response = response.and_then(|it| serde_json::from_str::<Fields<'_>>(it.get()).ok());
+    let (top_names, own_error) = retell_error(&fields).unzip();
+    let (resp_names, own_response) = fields
+        .get(RESPONSE)
+        .and_then(|it| retell_object(it))
+        .unzip();
+    let (choice_names, own_choices) = fields
+        .get(CHOICES)
+        .and_then(|it| retell_choices(it))
+        .unzip();
+    if let Some(names) = top_names.or(resp_names).or(choice_names) {
+        let mut fields: Fields<'_> = fields;
+        if own_error.is_some() {
+            fields.retain(|field, _| !matches!(&**field, MESSAGE | "detail" | "user_id"));
+        }
+        for (field, own) in [
+            (ERROR, &own_error),
+            (RESPONSE, &own_response),
+            (CHOICES, &own_choices),
+        ] {
+            if let Some(own) = own {
+                fields.insert(field.to_owned(), own);
+            }
+        }
+        return Some((names, serde_json::to_vec(&fields).ok()?));
+    }
     let is_error = |field: &str| fields.get(field).is_some_and(|it| it.get() == QUOTED_ERROR);
-    let (names, field, own);
-    if let Some(error) = error_in(&fields) {
-        names = Names::of(error);
-        (field, own) = (ERROR, retold(&names)?);
-    } else if let Some((response, error)) = response.and_then(|it| error_in(&it).map(|e| (it, e))) {
-        names = Names::of(error);
-        let error = retold(&names)?;
-        let mut response: Fields<'_> = response;
-        response.insert(ERROR.to_owned(), &error);
-        (field, own) = (RESPONSE, to_raw_value(&response).ok()?);
-    } else if is_error(TYPE) || is_error(OBJECT) {
-        // The event itself is the error.
-        let own = to_raw_value(UPSTREAM_FAILED).ok()?;
-        let told = fields.iter().filter_map(|(field, value)| {
-            let value = match &**field {
-                MESSAGE => &*own,
-                TYPE | CODE | OBJECT | "sequence_number" if is_name(value) => value,
-                TYPE | CODE | OBJECT | "sequence_number" | "param" => RawValue::NULL,
-                _ => return None,
-            };
-            Some((field, value))
-        });
-        let told: IndexMap<_, _> = told.collect();
-        return Some((Names::of(json), serde_json::to_vec(&told).ok()?));
-    } else {
+    if !is_error(TYPE) && !is_error(OBJECT) {
         return None;
     }
+    // The event itself is the error.
+    let own = to_raw_value(UPSTREAM_FAILED).ok()?;
+    let told = fields.iter().filter_map(|(field, value)| {
+        let value = match &**field {
+            MESSAGE => &*own,
+            TYPE | CODE | OBJECT | "sequence_number" if is_name(value) => value,
+            TYPE | CODE | OBJECT | "sequence_number" | "param" => RawValue::NULL,
+            _ => return None,
+        };
+        Some((field, value))
+    });
+    let told: IndexMap<_, _> = told.collect();
+    Some((Names::of(json), serde_json::to_vec(&told).ok()?))
+}
+
+fn retell_error<'a>(fields: &Fields<'a>) -> Option<(Names<'a>, Box<RawValue>)> {
+    let found = Names::of(error_in(fields)?);
+    let own = retold(&found)?;
+    Some((found, own))
+}
+
+fn retell_object<'a>(raw: &'a RawValue) -> Option<(Names<'a>, Box<RawValue>)> {
+    let fields: Fields<'a> = serde_json::from_str(raw.get()).ok()?;
+    let (found, own) = retell_error(&fields)?;
     let mut fields: Fields<'_> = fields;
-    fields.insert(field.to_owned(), &own);
-    let data = serde_json::to_vec(&fields).ok()?;
-    Some((names, data))
+    fields.insert(ERROR.to_owned(), &own);
+    Some((found, to_raw_value(&fields).ok()?))
+}
+
+fn retell_choices<'a>(raw: &'a RawValue) -> Option<(Names<'a>, Box<RawValue>)> {
+    let choices: Vec<&'a RawValue> = serde_json::from_str(raw.get()).ok()?;
+    let mut names = None;
+    let mut out = Vec::with_capacity(choices.len());
+    for choice in choices {
+        if let Some((found, own)) = retell_object(choice) {
+            out.push(Cow::Owned(own));
+            names.get_or_insert(found);
+        } else {
+            out.push(Cow::Borrowed(choice));
+        }
+    }
+    Some((names?, to_raw_value(&out).ok()?))
 }
 
 /// The error among these fields; many events have one that is `null`.
 fn error_in<'a>(fields: &Fields<'a>) -> Option<&'a str> {
     let error = fields.get(ERROR)?.get();
-    error.starts_with(['{', '"']).then_some(error)
+    (error.starts_with(['{', '"', '[']) && !matches!(error, r#""""# | "{}" | "[]")).then_some(error)
 }
 
 fn retold(names: &Names<'_>) -> Option<Box<RawValue>> {
@@ -244,69 +283,88 @@ mod tests {
 
     #[test]
     fn an_error_in_an_event_loses_its_text_and_nothing_else() {
-        let own = UPSTREAM_FAILED;
         let (log, _guard) = Log::capture();
+        let long64 = "x".repeat(64);
+        let long65 = "x".repeat(65);
         for (case, event, expected) in [
             (
                 "chat",
-                format!(
-                    r#"{{"id":"c","error":{{"message":"{SECRET}","type":"tokens","param":null,"code":"rate_limit_exceeded","metadata":{{"raw":"{SECRET}"}}}},"choices":[]}}"#
-                ),
-                format!(
-                    r#"{{"id":"c","error":{{"type":"tokens","code":"rate_limit_exceeded","message":"{own}"}},"choices":[]}}"#
-                ),
+                r#"{"id":"c","error":{"message":"$S","type":"tokens","param":null,"code":"rate_limit_exceeded","metadata":{"raw":"$S"}},"choices":[]}"#,
+                r#"{"id":"c","error":{"type":"tokens","code":"rate_limit_exceeded","message":"$O"},"choices":[]}"#,
             ),
             (
                 "failed response",
-                format!(
-                    r#"{{"type":"response.failed","response":{{"id":"r","error":{{"code":"rate_limit_exceeded","message":"{SECRET}"}},"usage":null}},"sequence_number":3}}"#
-                ),
-                format!(
-                    r#"{{"type":"response.failed","response":{{"id":"r","error":{{"code":"rate_limit_exceeded","message":"{own}"}},"usage":null}},"sequence_number":3}}"#
-                ),
+                r#"{"type":"response.failed","response":{"id":"r","error":{"code":"rate_limit_exceeded","message":"$S"},"usage":null},"sequence_number":3}"#,
+                r#"{"type":"response.failed","response":{"id":"r","error":{"code":"rate_limit_exceeded","message":"$O"},"usage":null},"sequence_number":3}"#,
             ),
             (
                 "messages",
-                format!(
-                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{SECRET}"}}}}"#
-                ),
-                format!(
-                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{own}"}}}}"#
-                ),
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"$S"}}"#,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"$O"}}"#,
             ),
             (
                 "only a text",
-                format!(r#"{{"error":"{SECRET}"}}"#),
-                format!(r#"{{"error":{{"message":"{own}"}}}}"#),
+                r#"{"error":"$S"}"#,
+                r#"{"error":{"message":"$O"}}"#,
             ),
             (
                 "texts instead of names",
-                format!(r#"{{"error":{{"code":"{SECRET}","type":{{"a":"b"}}}}}}"#),
-                format!(r#"{{"error":{{"message":"{own}"}}}}"#),
+                r#"{"error":{"code":"$S","type":{"a":"b"}}}"#,
+                r#"{"error":{"message":"$O"}}"#,
             ),
             (
                 "a long name",
-                format!(
-                    r#"{{"error":{{"code":"{}","type":"{}"}}}}"#,
-                    "x".repeat(65),
-                    "x".repeat(64)
-                ),
-                format!(
-                    r#"{{"error":{{"type":"{}","message":"{own}"}}}}"#,
-                    "x".repeat(64)
-                ),
+                r#"{"error":{"code":"$65","type":"$64"}}"#,
+                r#"{"error":{"type":"$64","message":"$O"}}"#,
             ),
             (
                 "failed answer",
-                format!(
-                    r#"{{"id":"r","object":"response","status":"failed","error":{{"code":"server_error","message":"{SECRET}"}},"output":[]}}"#
-                ),
-                format!(
-                    r#"{{"id":"r","object":"response","status":"failed","error":{{"code":"server_error","message":"{own}"}},"output":[]}}"#
-                ),
+                r#"{"id":"r","object":"response","status":"failed","error":{"code":"server_error","message":"$S"},"output":[]}"#,
+                r#"{"id":"r","object":"response","status":"failed","error":{"code":"server_error","message":"$O"},"output":[]}"#,
+            ),
+            (
+                "choice error",
+                r#"{"id":"c","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"error","error":{"code":429,"message":"$S","metadata":{"raw":"$S"}}}]}"#,
+                r#"{"id":"c","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"error","error":{"code":429,"message":"$O"}}]}"#,
+            ),
+            (
+                "two choices with errors and one without",
+                r#"{"id":"c","choices":[{"index":0,"error":{"code":429,"message":"$S"}},{"index":1,  "error":null,"message":{"content":"ok"}},{"index":2,"error":{"type":"server_error","code":500,"message":"$S"}}]}"#,
+                r#"{"id":"c","choices":[{"index":0,"error":{"code":429,"message":"$O"}},{"index":1,  "error":null,"message":{"content":"ok"}},{"index":2,"error":{"type":"server_error","code":500,"message":"$O"}}]}"#,
+            ),
+            (
+                "top-level and choice errors together",
+                r#"{"id":"c","error":{"code":502,"message":"$S"},"choices":[{"index":0,"error":{"code":429,"message":"$S"}}]}"#,
+                r#"{"id":"c","error":{"code":502,"message":"$O"},"choices":[{"index":0,"error":{"code":429,"message":"$O"}}]}"#,
+            ),
+            (
+                "openrouter envelope with user_id",
+                r#"{"error":{"message":"$S","code":429,"metadata":{"raw":"$S"}},"user_id":"user_SECRET"}"#,
+                r#"{"error":{"code":429,"message":"$O"}}"#,
+            ),
+            (
+                "sibling message and detail beside top-level error",
+                r#"{"error":"Too Many Requests","message":"$S","detail":"$S"}"#,
+                r#"{"error":{"message":"$O"}}"#,
+            ),
+            (
+                "sibling message beside typed error",
+                r#"{"type":"error","error":{"type":"x","message":"m"},"message":"$S"}"#,
+                r#"{"type":"error","error":{"type":"x","message":"$O"}}"#,
+            ),
+            (
+                "error as array",
+                r#"{"error":["$S"]}"#,
+                r#"{"error":{"message":"$O"}}"#,
             ),
         ] {
-            assert_eq!(told(case, &event), expected, "{case}");
+            let expand = |text: &str| {
+                text.replace("$S", SECRET)
+                    .replace("$O", UPSTREAM_FAILED)
+                    .replace("$65", &long65)
+                    .replace("$64", &long64)
+            };
+            assert_eq!(told(case, &expand(event)), expand(expected), "{case}");
         }
         let log = log.text();
         assert!(!log.contains("org-AAA"), "{log}");
@@ -346,6 +404,10 @@ mod tests {
             r#"{"type":"response.completed","response":{"id":"r","error":null}}"#,
             r#"{"choices":[{"delta":{"content":"{\"error\":\"x\"}"}}]}"#,
             r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"error"}],"error":null}"#,
+            r#"{"error":"","choices":[{"message":{"content":"fine"}}]}"#,
+            r#"{"error":{},"choices":[{"message":{"content":"fine"}}]}"#,
+            r#"{"error":[],"choices":[{"message":{"content":"fine"}}]}"#,
+            r#"{"choices":[{"error":"","message":{"content":"fine"}}]}"#,
             "[DONE]",
             r#""error""#,
         ] {

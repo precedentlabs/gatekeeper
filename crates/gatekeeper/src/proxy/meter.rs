@@ -166,7 +166,8 @@ impl Meter {
     }
 
     /// The answer for the client. With `hides_usage`, a stream loses the usage event that only
-    /// `GateKeeper` asked for. The errors in a stream or a response of a global model lose their text.
+    /// `GateKeeper` asked for. The errors in a stream or a JSON answer of a global model lose their
+    /// text.
     pub(super) fn relay(mut self, answer: reqwest::Response, hides_usage: bool) -> Response {
         let (head, upstream) = http::Response::<reqwest::Body>::from(answer).into_parts();
         let is_global = self.request.model.global.is_some();
@@ -175,11 +176,19 @@ impl Meter {
         let is_stream = kind
             .and_then(|kind| kind.get(..EVENT_STREAM.len()))
             .is_some_and(|kind| kind.eq_ignore_ascii_case(EVENT_STREAM));
-        let format = if !head.status.is_success() || !self.request.operation.is_limited {
+        let held_capacity = usize::try_from(upstream.size_hint().lower())
+            .ok()
+            .filter(|&length| length <= MAX_KEPT);
+        let format = if !head.status.is_success() {
             Format::Unread
-        } else if !is_stream && is_global && self.request.operation.api == Api::Responses {
+        } else if !is_stream
+            && is_global
+            && let Some(capacity) = held_capacity
+        {
             headers.remove(CONTENT_LENGTH);
-            Format::Held(Vec::new())
+            Format::Held(Vec::with_capacity(capacity))
+        } else if !self.request.operation.is_limited {
+            Format::Unread
         } else if !is_stream {
             Format::Json(JsonAnswer::default())
         } else if hides_usage || is_global {
@@ -377,6 +386,7 @@ impl MeteredBody {
         let meter = &mut self.meter;
         match &mut self.format {
             Format::Json(answer) => answer.read(&chunk),
+            Format::Held(held) if held.is_empty() && chunk.trim_ascii().is_empty() => {}
             Format::Held(held) if held.len() + chunk.len() <= MAX_KEPT => {
                 held.extend_from_slice(&chunk);
                 return;

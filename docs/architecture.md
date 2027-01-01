@@ -501,7 +501,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 **B6. Disable can race with login.** Commit first, then close connections. In `auth_succeeded`, register and then re-read the key row.
 
-**B7. Hiding the usage event conflicts with "bytes are forwarded as they arrive".** Buffer to event boundaries only for streamed chat and completions where GateKeeper added `include_usage`. Forward events above 1 MiB raw. Everything else stays a plain tee.
+**B7. Hiding the usage event conflicts with "bytes are forwarded as they arrive".** Buffer to event boundaries only for streamed chat and completions where GateKeeper added `include_usage`, and for streams of global models. Hold non-streamed 200 answers of global models up to 1 MiB until complete, passing leading whitespace through. Forward events and answers above 1 MiB raw. Everything else stays a plain tee.
 
 **B8. `build.rs` requiring `ui/web/dist` breaks steps 1-7.** Add `build.rs`, `web.rs` and `rust-embed` only in card M.
 
@@ -924,7 +924,7 @@ pub struct EndpointKey { pub global: bool, pub id: i64 }        // in proxy::res
 
 - **`EndpointKey` is a security fix.** `relay` accepts a stored response when the endpoint *id* matches. Own endpoint 3 and service endpoint 3 would match, and a tenant admin's own endpoint can return any response id, including another tenant's.
 - **`to_client`** passes only a short list of headers for global models. The others can show the shared account, its use or the upstream's address.
-- **`upstream_error`** takes the text out of errors of global models (401 to 404, 429, 5xx, error events in a stream, and failed responses with status 200) and keeps `type` and `code` if they are plain names.
+- **`upstream_error`** takes the text out of errors of global models (401 to 404, 429, 5xx, and errors at the top, under `response`, or in `choices[]` of a stream or a 200 answer up to 1 MiB) and keeps `type` and `code` if they are plain names.
 
 ## Public addresses
 
