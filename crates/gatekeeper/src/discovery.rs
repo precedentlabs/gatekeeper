@@ -133,7 +133,7 @@ pub async fn run(tenants: Arc<Tenants>, stop: CancellationToken) {
 /// A place for a list asked for with a user's token, Test, or Discover; to be held until the
 /// answer is stored or discarded. The five-minute discovery round takes none.
 pub async fn place(state: &AppState) -> Result<[OwnedSemaphorePermit; 2], ApiError> {
-    let permits = both_permits(&state.lists_at_once, &state.shared.lists_at_once).await;
+    let permits = both_permits(&state.lists_at_once, &state.shared.lists_at_once, 1).await;
     Ok(permits.map_err(anyhow::Error::from)?)
 }
 

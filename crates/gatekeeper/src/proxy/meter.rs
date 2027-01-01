@@ -18,7 +18,7 @@ use foldhash::HashMap;
 use gk_policy::{Permit, Qos};
 use gk_proto::sse::{Edit, Framer};
 use http::{
-    HeaderValue, StatusCode,
+    Extensions, HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
 use http_body_util::BodyExt as _;
@@ -43,7 +43,7 @@ use crate::{
     prices::Usage,
     realm::Realm,
     ssh::Identity,
-    state::{AppState, Running},
+    state::AppState,
     store::{monthly_use::Charged, usage::Completion},
 };
 
@@ -102,8 +102,9 @@ pub(super) struct Meter {
     usage: UsageReader,
     /// The id of the response is still to come.
     is_unnamed: bool,
-    /// Keeps the request counted on its upstream client until the body ends.
-    running: Option<Running>,
+    /// Those of the answer. They keep the request counted on its upstream client and its body being
+    /// sent until the body of the answer is dropped.
+    extensions: Extensions,
 }
 
 impl Meter {
@@ -125,7 +126,7 @@ impl Meter {
             is_ended: false,
             usage: UsageReader::new(api),
             is_unnamed: api == Api::Responses,
-            running: None,
+            extensions: Extensions::new(),
         }
     }
 
@@ -194,8 +195,8 @@ impl Meter {
     /// `GateKeeper` asked for. The errors in a stream or a JSON answer of a global model lose their
     /// text.
     pub(super) fn relay(mut self, answer: reqwest::Response, hides_usage: bool) -> Response {
-        let (mut head, upstream) = http::Response::<reqwest::Body>::from(answer).into_parts();
-        self.running = head.extensions.remove::<Running>();
+        let (head, upstream) = http::Response::<reqwest::Body>::from(answer).into_parts();
+        self.extensions = head.extensions;
         let is_global = self.request.model.global.is_some();
         let mut headers = headers::to_client(&head.headers, is_global);
         let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);

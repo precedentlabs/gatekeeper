@@ -1,10 +1,9 @@
 //! Sends a request to the endpoints that the balancer picks, until one of them answers.
 
-use std::{io, sync::atomic::Ordering, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use gk_policy::Qos;
 use http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
-use http_body_util::{BodyExt as _, Full};
 use reqwest::Response;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -14,8 +13,8 @@ use super::{
     body::Body,
     headers,
     meter::Meter,
-    off_runtime,
     session_key::SessionKey,
+    uploads::{Sending, Try, Upload},
 };
 use crate::{
     catalog::{Model, Route, UserToken},
@@ -41,7 +40,7 @@ pub(super) struct Outgoing<'a> {
     /// As the client sent them.
     pub(super) headers: &'a HeaderMap,
     pub(super) body: &'a Body<'a>,
-    pub(super) body_bytes: usize,
+    pub(super) upload: &'a Upload,
     pub(super) session: Option<SessionKey>,
     pub(super) forced: Option<i64>,
     pub(super) arrived: Instant,
@@ -63,7 +62,7 @@ pub(super) async fn send(
     });
     let mut tried = Vec::new();
     // The last 429 or 529, for when nobody else can serve the request.
-    let mut overloaded = None;
+    let mut overloaded: Option<(usize, Response)> = None;
     let mut error = ApiError::NoEndpoint;
     while tried.len() < MAX_ENDPOINTS {
         let want = Want {
@@ -96,6 +95,12 @@ pub(super) async fn send(
         let Some(route) = request.model.routes.get(index) else {
             break; // it is an index into these routes
         };
+        // Kept in case nobody else can serve the request, but not with one more form of the body.
+        if let Some((_, answer)) = &overloaded
+            && let Some(its_try) = answer.extensions().get::<Arc<Try>>()
+        {
+            drop(its_try.take_back());
+        }
         meter.start(index, pick.lease);
         match reach(state, balancer, request, route, meter).await {
             // Moving a session would lose its prompt cache.
@@ -139,13 +144,7 @@ async fn reach(
             return Ok(None);
         }
     };
-    let body = if request.body.is_unchanged(&route.upstream_name) {
-        request.body.render(&route.upstream_name)?
-    } else {
-        off_runtime(request.body_bytes, || {
-            request.body.render(&route.upstream_name)
-        })?
-    };
+    let body = request.upload.render(request.body, &route.upstream_name)?;
     let route_url = endpoint.url(request.operation.route);
     for is_retry in [false, true] {
         if is_retry {
@@ -155,9 +154,8 @@ async fn reach(
         if let Some(query) = request.query {
             url.set_query(Some(query));
         }
-        let sent = meter.sending();
-        let body = Full::new(body.clone());
-        let body = body.inspect_frame(move |_| sent.store(true, Ordering::Release));
+        // Dropped with this try, or with the body of its answer.
+        let (body, mut this_try) = Sending::new(body.clone(), meter.sending());
         let outgoing = client
             .post(url)
             .headers(headers::to_upstream(
@@ -169,14 +167,16 @@ async fn reach(
             // reqwest cannot send such a body twice, so this loop is the only retry.
             .body(reqwest::Body::wrap(body));
         let (status, is_over, is_unreachable, cause) =
-            match timeout(READ_TIMEOUT, outgoing.send()).await {
+            match timeout(READ_TIMEOUT, this_try.send(outgoing)).await {
                 Ok(Ok(answer)) => {
                     let status = answer.status();
                     let up = !is_down(status);
                     balancer.report_answer(endpoint.id, sharer, up, Instant::now());
                     if up {
                         meter.set_sent(true); // it may answer before it reads the body
-                        return Ok(Some(client.answered(answer)));
+                        let mut answer = client.answered(answer);
+                        answer.extensions_mut().insert(Arc::new(this_try));
+                        return Ok(Some(answer));
                     }
                     (Some(status.as_u16()), false, false, None)
                 }
@@ -323,8 +323,9 @@ mod tests {
         let mut meter =
             super::super::meter::test_meter(Arc::clone(&state), Arc::clone(&model), operation)
                 .await;
-        let raw = Bytes::from_static(br#"{"model":"m"}"#);
-        let body = Body::parse(&raw, Api::Chat).expect("valid body");
+        let upload = state.proxy.uploads.read(1, r#"{"model":"m"}"#.into()).await;
+        let upload = upload.expect("a body");
+        let body = Body::parse(&upload.bytes, Api::Chat).expect("valid body");
         let headers = HeaderMap::new();
         let request = Outgoing {
             model: &model,
@@ -334,7 +335,7 @@ mod tests {
             query: None,
             headers: &headers,
             body: &body,
-            body_bytes: raw.len(),
+            upload: &upload,
             session: None,
             forced: None,
             arrived: Instant::now(),

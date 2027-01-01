@@ -130,7 +130,7 @@ None. The pinned seams below take its place.
 | `proxy/usage.rs` | Per-API usage parsing, cost |
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/records.rs` | Bounded queue of usage rows and their writer |
-| `proxy/uploads.rs` | Memory budget for request bodies, per user |
+| `proxy/uploads.rs` | Request-body memory budgets (user, tenant, server), per-user decoded-byte bucket and stall limit; the body of a try, which is taken back at its end |
 | `proxy/responses.rs` | Owner, endpoint and tokens of stored responses |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
@@ -213,7 +213,7 @@ pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub
     pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: Reloads,
     pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
-    pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
+    pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets (server-wide budget in `Shared::upload_memory`)
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
     pub warn_percent: u8,
@@ -391,7 +391,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 |---|---|---|
 | 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80` (at most 512 per key across its connections), served by hyper h1 (120 s idle close, cleanly ended); `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
-| 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
+| 3 | `proxy.rs` | Read the body up to `max_body_mib` (user, tenant and server memory budgets; 64 MiB/s per-user byte bucket; 256 KiB per 30 s progress), else 413 / 429 / 503 / 400 |
 | 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |
 | 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
@@ -827,6 +827,7 @@ pub struct Shared {
     pub upstream: Upstreams,                          // section "Public addresses"
     pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
     pub lists_at_once: Arc<Semaphore>,                // 32 in all; per tenant 16 (user lists, Test, Discover)
+    pub upload_memory: Arc<Semaphore>,                // request bodies, in KiB; per tenant half
     pub service_db: Arc<Db>,
     pub rights: Arc<tokio::sync::RwLock<()>>,              // the gate, see Shape
     pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
@@ -942,7 +943,7 @@ pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
 pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 clients each: first below 32 running (32 idle/host; HTTP/2 512 KiB stream / 16 MiB conn), else fewest
 impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic>; }
-// `Client::answered` moves `Running` into the response's extensions; splitting a response (as `Meter::relay` does) must keep `Running` until the body drops.
+// `Client::answered` moves `Running` into the response's extensions, and `proxy/upstream.rs` the `Try` whose end takes the request body back; splitting a response (as `Meter::relay` does) must keep the extensions until the body drops.
 ```
 
 Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.

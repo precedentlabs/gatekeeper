@@ -149,6 +149,8 @@ pub struct Shared {
     pub globals: ArcSwap<Globals>,
     /// Of the service's endpoints, which the tenants share.
     pub balancer: Arc<Balancer>,
+    /// Of all request bodies held across all realms.
+    pub upload_memory: Arc<Semaphore>,
     /// What the tenants use of the service's models.
     pub ledger: Ledger,
     /// Answers whose client left that are read on for their usage.
@@ -162,6 +164,7 @@ impl Shared {
         host_fingerprint: Fingerprint,
     ) -> anyhow::Result<Self> {
         let balancer = Balancer::new(session_idle(&config));
+        let upload_memory = crate::proxy::uploads::memory(config.upload_memory_bytes());
         let zone = TimeZone::get(&config.timezone).context("the timezone of the config")?;
         Ok(Self {
             ledger: Ledger::new(Arc::clone(&service_db), zone.clone()),
@@ -178,6 +181,7 @@ impl Shared {
             globals: ArcSwap::default(),
             balancer: Arc::new(balancer),
             read_ons: ReadOns::default(),
+            upload_memory,
         })
     }
 }
@@ -245,7 +249,7 @@ impl AppState {
             cipher,
             counters: Counters::default(),
             balancer,
-            proxy: ProxyState::default(),
+            proxy: ProxyState::new(&shared),
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
                 catalog: Catalog::default(),
@@ -395,14 +399,15 @@ fn session_idle(config: &Config) -> Duration {
     Duration::from_mins(config.session_idle_minutes.get().into())
 }
 
-/// Waits for a permit of a realm and then for one of all realms: a realm with too many of its own
-/// waits without taking places from the others.
+/// Waits for `permits` of a realm and then for `permits` of all realms: a realm with too many of
+/// its own waits without taking places from the others.
 pub async fn both_permits(
     own: &Arc<Semaphore>,
     all: &Arc<Semaphore>,
+    permits: u32,
 ) -> Result<[OwnedSemaphorePermit; 2], AcquireError> {
-    let own = Arc::clone(own).acquire_owned().await?;
-    Ok([own, Arc::clone(all).acquire_owned().await?])
+    let own = Arc::clone(own).acquire_many_owned(permits).await?;
+    Ok([own, Arc::clone(all).acquire_many_owned(permits).await?])
 }
 
 impl ClientPool {
@@ -859,15 +864,18 @@ mod tests {
     async fn a_realm_that_waits_for_its_own_permits_takes_none_from_the_others() {
         let all = Arc::new(Semaphore::new(2));
         let [a, b] = [(); 2].map(|()| Arc::new(Semaphore::new(1)));
-        let _first = both_permits(&a, &all).await.expect("never closed");
-        let mut second = std::pin::pin!(both_permits(&a, &all));
+        let _first = both_permits(&a, &all, 1).await.expect("never closed");
+        let mut second = std::pin::pin!(both_permits(&a, &all, 1));
         assert!(second.as_mut().now_or_never().is_none());
-        let of_b = both_permits(&b, &all).now_or_never();
+        let of_b = both_permits(&b, &all, 1).now_or_never();
         let of_b = of_b.expect("there is a place").expect("never closed");
         let c = Arc::new(Semaphore::new(1));
-        assert!(both_permits(&c, &all).now_or_never().is_none(), "all taken");
+        assert!(
+            both_permits(&c, &all, 1).now_or_never().is_none(),
+            "all taken"
+        );
         drop(of_b);
-        assert!(both_permits(&c, &all).now_or_never().is_some());
+        assert!(both_permits(&c, &all, 1).now_or_never().is_some());
     }
 
     #[tokio::test]

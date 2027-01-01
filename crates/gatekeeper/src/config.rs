@@ -32,6 +32,9 @@ pub struct Config {
     pub extra_allowed_hosts: Vec<String>,
     #[serde(default = "default::max_body_mib")]
     pub max_body_mib: NonZeroU32,
+    /// See [`Self::upload_memory_bytes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_memory_mib: Option<NonZeroU32>,
     #[serde(default = "default::session_idle_minutes")]
     pub session_idle_minutes: NonZeroU32,
     /// Where audit entries and requests are exported to, relative to `data_dir`;
@@ -110,6 +113,7 @@ impl Config {
             timezone: default::timezone(),
             extra_allowed_hosts: Vec::new(),
             max_body_mib: default::max_body_mib(),
+            upload_memory_mib: None,
             session_idle_minutes: default::session_idle_minutes(),
             audit_file: default::audit_file(),
             audit_file_max_mib: default::audit_file_max_mib(),
@@ -126,7 +130,31 @@ impl Config {
         let text = std::fs::read_to_string(path).with_context(context)?;
         let config: Self = toml::from_str(&text).with_context(context)?;
         TimeZone::get(&config.timezone).with_context(context)?;
+        if let Some(memory) = config.upload_memory_mib
+            && memory < config.max_body_mib
+        {
+            return Err(anyhow::anyhow!(
+                "upload_memory_mib ({memory}) must be at least max_body_mib ({})",
+                config.max_body_mib,
+            ))
+            .with_context(context);
+        }
         Ok(config.resolved(path))
+    }
+
+    /// Largest permitted request body, in bytes.
+    pub fn max_body_bytes(&self) -> u64 {
+        u64::from(self.max_body_mib.get()) << 20
+    }
+
+    /// Server-wide budget for request bodies in memory, in bytes. Unless it is set, a tenant's half
+    /// has room for two of the largest bodies.
+    pub fn upload_memory_bytes(&self) -> u64 {
+        let mib = self.upload_memory_mib.map_or_else(
+            || 2048.max(4 * u64::from(self.max_body_mib.get())),
+            |mib| mib.get().into(),
+        );
+        mib << 20
     }
 
     /// The config as it applies when it is stored in `file`.
@@ -246,18 +274,30 @@ mod tests {
             timezone: "UTC".to_owned(),
             extra_allowed_hosts: Vec::new(),
             max_body_mib: above_0(64),
+            upload_memory_mib: None,
             session_idle_minutes: above_0(60),
             audit_file: Some(dir.path().join("data").join("audit.jsonl")),
             audit_file_max_mib: above_0(100),
             audit_file_keep: above_0(10),
         };
+        let saved = std::fs::read_to_string(&path).expect("readable");
+        assert!(
+            !saved.contains("upload_memory_mib"),
+            "init does not write upload_memory_mib"
+        );
         for path in [path, minimal] {
-            assert_eq!(
-                Config::load(&path).expect("valid"),
-                expected,
-                "{}",
-                path.display()
-            );
+            let loaded = Config::load(&path).expect("valid");
+            assert_eq!(loaded, expected, "{}", path.display());
+            assert_eq!(loaded.upload_memory_bytes(), 2048 << 20);
+        }
+        for (lines, mib) in [
+            ("max_body_mib = 512", 2048),
+            ("max_body_mib = 513", 2052),
+            ("upload_memory_mib = 64", 64),
+        ] {
+            let config = load(&format!("public_address = \"gate.example:2222\"\n{lines}"));
+            let memory = config.expect(lines).upload_memory_bytes();
+            assert_eq!(memory, mib << 20, "{lines}");
         }
     }
 
@@ -281,10 +321,21 @@ mod tests {
             "public_address = \"gate.example:2222\"\ntimezone = \"Mars/Base\"",
             "public_address = \"gate.example:2222\"\nmax_body = 1",
             "public_address = \"gate.example:2222\"\nmax_body_mib = 0",
+            "public_address = \"gate.example:2222\"\nupload_memory_mib = 0",
             "public_address = \"gate.example:2222\"\nsession_idle_minutes = 0",
             "public_address = \"gate.example:2222\"\naudit_file_keep = 0",
         ] {
             assert!(load(text).is_err(), "{text:?}");
+        }
+        for text in [
+            "public_address = \"gate.example:2222\"\nupload_memory_mib = 32",
+            "public_address = \"gate.example:2222\"\nmax_body_mib = 128\nupload_memory_mib = 64",
+        ] {
+            let error = format!("{:#}", load(text).expect_err(text));
+            assert!(
+                error.contains("upload_memory_mib") && error.contains("max_body_mib"),
+                "{text:?}: {error}"
+            );
         }
     }
 

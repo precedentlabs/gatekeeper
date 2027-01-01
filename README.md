@@ -415,6 +415,7 @@ really offers. `http://` is allowed, for model servers on your own network.
 | `timezone` | `UTC` | time zone of usage reports, invoices and the monthly limits of assignments; each policy has its own |
 | `extra_allowed_hosts` | `[]` | further `Host` names accepted on the tunnel besides `localhost`, `127.0.0.1` and `[::1]` |
 | `max_body_mib` | `64` | largest request body |
+| `upload_memory_mib` | `2048` (or 4 x `max_body_mib` if larger) | memory shared by request bodies across the server, of which one tenant gets half (but at least `max_body_mib`); up to twice as much is used while requests wait, because one that goes out under another model name is held in both forms; optional, not written by `init` |
 | `session_idle_minutes` | `60` | how long an idle conversation stays tied to its endpoint |
 | `audit_file` | `audit.jsonl` | export file, relative to `data_dir`; `""` turns the export off |
 | `audit_file_max_mib` | `100` | size at which the export file is rotated |

@@ -56,6 +56,10 @@ pub enum ApiError {
     InvalidRequest(&'static str),
     #[error("The request body is too large.")]
     TooLarge,
+    #[error("The server is busy. Try again in a moment.")]
+    ServerBusy,
+    #[error("Too much data was sent in a short time. Try again later.")]
+    TooMuchSent { retry_in: Duration },
     #[error("The parameter {0} is not supported.")]
     UnsupportedParameter(&'static str),
     #[error("The previous response was not found.")]
@@ -222,6 +226,8 @@ impl ApiError {
             Self::Upstream { status, .. } => (*status, "upstream_error"),
             Self::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+            Self::ServerBusy => (StatusCode::SERVICE_UNAVAILABLE, "server_busy"),
+            Self::TooMuchSent { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded"),
             Self::UnsupportedParameter(_) => (StatusCode::BAD_REQUEST, "unsupported_parameter"),
             Self::PreviousResponseNotFound => {
                 (StatusCode::BAD_REQUEST, "previous_response_not_found")
@@ -250,10 +256,12 @@ impl ApiError {
     /// Seconds after which the same request may succeed.
     fn retry_after(&self) -> Option<u64> {
         match self {
-            Self::Denied(Denial::Rate { retry_in }) => Some(whole_seconds(*retry_in)),
+            Self::Denied(Denial::Rate { retry_in }) | Self::TooMuchSent { retry_in } => {
+                Some(whole_seconds(*retry_in))
+            }
             Self::Denied(Denial::Concurrency) => Some(gk_policy::CONCURRENCY_RETRY.as_secs()),
             Self::NoEndpoint => Some(10),
-            Self::EndpointBusy => Some(5),
+            Self::EndpointBusy | Self::ServerBusy => Some(5),
             Self::JoinRateLimited | Self::TooManyChanges => Some(60),
             _ => None,
         }
@@ -392,6 +400,10 @@ mod tests {
         ApiError::Denied(Denial::Rate { retry_in })
     }
 
+    fn too_much(retry_in: Duration) -> ApiError {
+        ApiError::TooMuchSent { retry_in }
+    }
+
     fn used_up(kind: MonthlyKind, by_assignment: bool) -> ApiError {
         let resets = "2027-02-01T00:00[Europe/Berlin]";
         ApiError::Denied(Denial::Monthly {
@@ -452,14 +464,6 @@ mod tests {
                 "429 rate_limit_exceeded rate_limit_error rate_limit_error 3600",
             ),
             (
-                rate(Duration::from_millis(12_001)),
-                "429 rate_limit_exceeded rate_limit_error rate_limit_error 13",
-            ),
-            (
-                rate(Duration::ZERO),
-                "429 rate_limit_exceeded rate_limit_error rate_limit_error 1",
-            ),
-            (
                 E::Denied(Denial::Concurrency),
                 "429 concurrency_limit_exceeded rate_limit_error rate_limit_error 2",
             ),
@@ -491,6 +495,7 @@ mod tests {
                 E::TooLarge,
                 "413 request_too_large invalid_request_error request_too_large -",
             ),
+            (E::ServerBusy, "503 server_busy server_error api_error 5"),
             (
                 E::UnsupportedParameter("n"),
                 "400 unsupported_parameter invalid_request_error invalid_request_error -",
@@ -517,6 +522,12 @@ mod tests {
             ),
         ] {
             assert_eq!(summary(&error).await, expected);
+        }
+        for (wait, secs) in [(Duration::from_millis(12_001), 13), (Duration::ZERO, 1)] {
+            let expected =
+                format!("429 rate_limit_exceeded rate_limit_error rate_limit_error {secs}");
+            assert_eq!(summary(&rate(wait)).await, expected);
+            assert_eq!(summary(&too_much(wait)).await, expected);
         }
     }
 
@@ -644,6 +655,16 @@ mod tests {
                 &ApiError::QuotaReached("own providers"),
                 Dialect::OpenAi,
                 r#"{"error":{"message":"The organization's quota of own providers is reached.","type":"invalid_request_error","param":null,"code":"quota_reached"}}"#,
+            ),
+            (
+                &ApiError::ServerBusy,
+                Dialect::OpenAi,
+                r#"{"error":{"message":"The server is busy. Try again in a moment.","type":"server_error","param":null,"code":"server_busy"}}"#,
+            ),
+            (
+                &too_much(Duration::from_secs(2)),
+                Dialect::OpenAi,
+                r#"{"error":{"message":"Too much data was sent in a short time. Try again later.","type":"rate_limit_error","param":null,"code":"rate_limit_exceeded"}}"#,
             ),
         ] {
             assert_eq!(answer(error, dialect).await.2, expected);

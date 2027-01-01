@@ -38,7 +38,7 @@ pub(super) async fn report(
 
 /// A place for work that may take long, to hold while it runs. There are only a few.
 pub(super) async fn place(state: &AppState) -> Result<impl Send + use<>, ApiError> {
-    let permits = both_permits(&state.reports, &state.shared.reports).await;
+    let permits = both_permits(&state.reports, &state.shared.reports, 1).await;
     Ok(permits.map_err(anyhow::Error::from)?)
 }
 
