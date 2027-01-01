@@ -9,13 +9,13 @@ use gatekeeper::{audit::Kind, prices::Prices};
 use gk_policy::{BlockSettings, Counting, Spent, Target};
 use harness::{
     detail,
-    gateway::{MESSAGE, STREAM, chat, settings, status, text},
+    gateway::{MESSAGE, STREAM, chat, running, settings, spawn, status, text},
     management::{call, get, next_limits, put},
     pass, refusal,
     upstream::{Reply, gate},
 };
 use http::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[cfg(test)]
 pub mod harness;
@@ -280,6 +280,87 @@ async fn a_continuation_that_is_cut_off_counts_at_least_the_stored_response_as_i
         .filter_map(|&kind| rows[1][kind].as_u64())
         .sum();
     assert!(input >= 205_000, "{input} input tokens");
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn an_estimate_counts_text_by_its_bytes_but_not_base64_media() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    let words = "word ".repeat(8000);
+    let base64 = "QUJD".repeat(150_000);
+    let png = format!("data:image/png;base64,{base64}");
+    let pdf = format!("data:application/pdf;base64,{base64}");
+    let message = |path, parts: Value| {
+        let content = json!({"model": "m", "messages": [{"role": "user", "content": parts}]});
+        (path, content)
+    };
+    let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
+    let source = |media_type| json!({"type": "base64", "media_type": media_type, "data": base64});
+    let input = json!([{"role": "user", "content": [
+        {"type": "input_text", "text": words}, {"type": "input_image", "image_url": png},
+    ]}]);
+    let cases = [
+        ("text only", message(chat, json!(words))),
+        (
+            "chat, an image",
+            message(
+                chat,
+                json!([
+                    {"type": "text", "text": words}, {"type": "image_url", "image_url": {"url": png}},
+                ]),
+            ),
+        ),
+        (
+            "chat, a file",
+            message(
+                chat,
+                json!([
+                    {"type": "text", "text": words}, {"type": "file", "file": {"file_data": pdf}},
+                ]),
+            ),
+        ),
+        (
+            "responses, an image",
+            ("/v1/responses", json!({"model": "m", "input": input})),
+        ),
+        (
+            "messages, an image",
+            message(
+                messages,
+                json!([
+                    {"type": "text", "text": words}, {"type": "image", "source": source("image/png")},
+                ]),
+            ),
+        ),
+        (
+            "messages, a document",
+            message(
+                messages,
+                json!([
+                    {"type": "text", "text": words},
+                    {"type": "document", "source": source("application/pdf")},
+                ]),
+            ),
+        ),
+    ];
+    let never = gate();
+    for (n, (case, (path, body))) in cases.into_iter().enumerate() {
+        upstream.script(Reply::default().wait(&never));
+        let request = alice.request(Method::POST, path).body(body.to_string());
+        let request = spawn(request);
+        running(&upstream, 1).await;
+        request.abort();
+        let rows = gateway.usage(n + 1).await;
+        running(&upstream, 0).await;
+        let counted = rows[n]["tok_in"].as_u64().expect("a number");
+        // The text, and at most some thousand tokens for what else is there.
+        let text = words.len() as u64 / 4;
+        assert!(
+            (text..text + 10_000).contains(&counted),
+            "{case}: {counted} input tokens"
+        );
+    }
     gateway.stop().await;
 }
 
