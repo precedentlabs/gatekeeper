@@ -19,7 +19,7 @@ use http::Method;
 use jiff::{Timestamp, ToSpan as _};
 use life::{
     SECOND, TENANTS, all_closed, change, folder, hold_reads, last_reason, listed, new_tenant,
-    removed, rows, suspend,
+    removed, rows, suspend, users_and_entries, with_forgotten,
 };
 use serde_json::{Value, json};
 
@@ -35,7 +35,11 @@ pub mod life {
     };
 
     use gatekeeper::{
-        audit::Kind, config::Config, files::database_path, realm::Realm, state::AppState,
+        audit::Kind,
+        config::Config,
+        files::{self, database_path},
+        realm::Realm,
+        state::AppState,
     };
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -120,6 +124,40 @@ pub mod life {
         let mut path = database_path(config, Realm::Tenant(id));
         path.pop();
         path
+    }
+
+    /// A server with the folder of tenant 2, which its service does not know, so the next tenant gets
+    /// the same id. `fill` adds to the tenant's database; with `is_cut` only an empty file is left.
+    pub async fn with_forgotten(fill: Option<&'static str>, is_cut: bool) -> Server {
+        let server = Server::start().await;
+        let config = server.state().shared.config.clone();
+        let [service, tenant] =
+            [Realm::Service, Realm::Tenant(2)].map(|realm| database_path(&config, realm));
+        let [backup, empty] = ["bak", "empty"].map(|name| service.with_extension(name));
+        tokio::fs::write(&empty, "").await.expect("writable");
+        let copy = |from: &Path, to: &Path| std::fs::copy(from, to).map(drop).expect("copies");
+        let server = server.restart(|_| copy(&service, &backup)).await;
+        let forgotten = server.tenant("b").await;
+        if let Some(fill) = fill {
+            write(&forgotten, |t| Ok(t.execute(fill, [])?)).await;
+        }
+        drop(forgotten);
+        let forget = |_: &Config| {
+            copy(&backup, &service);
+            if is_cut {
+                copy(&empty, &tenant);
+            }
+        };
+        server.restart(forget).await
+    }
+
+    /// How many users and audit entries the database of a tenant that is not served has.
+    pub async fn users_and_entries(config: &Config, id: i64) -> (i64, i64) {
+        let db = files::database(config, Realm::Tenant(id)).expect("opens");
+        let count = "SELECT (SELECT count(*) FROM user), (SELECT count(*) FROM audit_event)";
+        let counts =
+            db.read(move |conn| conn.query_row(count, [], |row| Ok((row.get(0)?, row.get(1)?))));
+        counts.await.expect("a valid query")
     }
 
     /// `<slug> <name> <contact fields> <whether it is deleted>` of every row, also of deleted tenants.
@@ -450,6 +488,35 @@ async fn a_deleted_tenant_leaves_its_name_its_exported_log_and_nothing_else() {
     let last = refused(&anna, Method::DELETE, &format!("{TENANTS}/a"), "").await;
     assert_eq!(last, (409, "last_tenant".to_owned()));
     server.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_tenant_replaces_what_is_left_of_an_unfinished_one_but_no_data() {
+    let user = "INSERT INTO user (username, display_name, enabled, created_at) \
+                VALUES ('bob', '', 1, 0)";
+    let entry = "INSERT INTO audit_event (id, ts, severity, kind, detail, count, hash) \
+                 VALUES (1, 1800000000000, 'info', 'admin.changed', '{}', 1, '')";
+    for (case, fill, is_cut, expected) in [
+        ("users", Some(user), false, Some((1, 0))),
+        ("audit entries", Some(entry), false, Some((0, 1))),
+        ("no rows", None, false, None),
+        ("an empty file", None, true, None),
+    ] {
+        let server = with_forgotten(fill, is_cut).await;
+        let config = server.state().shared.config.clone();
+        let anna = server.connect("service/anna", true).await;
+        let new = new_tenant("b").to_string();
+        let (status, answer) = call(&anna, Method::POST, TENANTS, Some(&new)).await;
+        if let Some(expected) = expected {
+            assert!(status >= 400, "{case}: {status} {answer}");
+            assert_eq!(rows(&server).await, ["a Tenant a  0"], "{case}");
+            assert_eq!(users_and_entries(&config, 2).await, expected, "{case}");
+        } else {
+            assert_eq!((status, &answer["id"]), (200, &json!(2)), "{case}");
+            server.connect("b/bob", false).await;
+        }
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
