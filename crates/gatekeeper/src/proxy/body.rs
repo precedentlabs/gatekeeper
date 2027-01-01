@@ -60,6 +60,8 @@ const FREE_FORM: [&str; 13] = [
 /// Estimated input tokens of an image, a file or a recording, beside [`MEDIA_BYTES_PER_TOKEN`].
 const MEDIA_TOKENS: u64 = 2_000;
 const MEDIA_BYTES_PER_TOKEN: u64 = 400;
+/// Minimum payload length for unlabelled base64 under `data` or `file_data`.
+const MIN_PLAIN_MEDIA_BYTES: usize = 64;
 /// The longest beginning of a `data:` URL. Behind a longer one, text could pass for media.
 const MAX_MEDIA_LABEL: usize = 128;
 /// The `type` of an item that records which model made an image. Clients send it back.
@@ -298,7 +300,6 @@ impl<'a> Body<'a> {
 
 /// Cold fallback for bodies with duplicate keys or escaped decided keys.
 fn parse_deduplicated<'a>(parser: &Parser<'a>, check_options: bool) -> Result<Body<'a>, ApiError> {
-    let options_state = &parser.options;
     let mut fields: Fields<'a> = serde_json::from_str(parser.json).map_err(|_| NOT_AN_OBJECT)?;
     let model = fields
         .get(MODEL)
@@ -306,12 +307,12 @@ fn parse_deduplicated<'a>(parser: &Parser<'a>, check_options: bool) -> Result<Bo
         .ok_or(INVALID_MODEL)?;
     let stream = is_true(fields.get(STREAM).map(|value| value.get())).ok_or(INVALID_STREAM)?;
     let (stream_options, hides_usage) = if stream && check_options {
-        options_state.check_errors()?;
+        parser.options.check_errors()?;
         // Keeps its place if the client sent it.
         let options = *fields
             .entry(STREAM_OPTIONS.to_owned())
             .or_insert(RawValue::NULL);
-        with_usage(options, options_state.needs_dedup)?
+        with_usage(options, parser.options.needs_dedup)?
     } else {
         (None, false)
     };
@@ -714,28 +715,30 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
-        let key = unescaped(raw, has_escape)?;
-        if key == RAW_VALUE_MARKER {
-            return Err(NOT_AN_OBJECT);
-        }
         if depth == 1 {
-            self.handle_top_key(start, end, has_escape)?;
+            self.handle_top_key(raw, has_escape)?;
         } else if self.in_stream_options_object() {
-            self.handle_options_key(start, end, has_escape)?;
+            self.handle_options_key(raw, has_escape)?;
         } else if self.free_in.is_none() {
+            let key = unescaped(raw, has_escape)?;
+            if key == RAW_VALUE_MARKER {
+                return Err(NOT_AN_OBJECT);
+            }
             self.pending_value = self.objects.add_key(&key, depth);
+        } else if raw.len() >= RAW_VALUE_MARKER.len() + 2
+            && matches!(raw.as_bytes().get(1), Some(b'$' | b'\\'))
+            && unescaped(raw, has_escape)? == RAW_VALUE_MARKER
+        {
+            return Err(NOT_AN_OBJECT);
         }
         Ok(())
     }
 
-    fn handle_top_key(
-        &mut self,
-        start: usize,
-        end: usize,
-        has_escape: bool,
-    ) -> Result<(), ApiError> {
-        let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+    fn handle_top_key(&mut self, raw: &'a str, has_escape: bool) -> Result<(), ApiError> {
         let key = decode_strict_key(raw, has_escape, NOT_AN_OBJECT)?;
+        if key == RAW_VALUE_MARKER {
+            return Err(NOT_AN_OBJECT);
+        }
         if is_misread(&key, &DECIDED) {
             self.first_bad_name = true;
         }
@@ -773,13 +776,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn handle_options_key(
-        &mut self,
-        start: usize,
-        end: usize,
-        has_escape: bool,
-    ) -> Result<(), ApiError> {
-        let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+    fn handle_options_key(&mut self, raw: &'a str, has_escape: bool) -> Result<(), ApiError> {
         self.options.pending_include_usage = false;
         if self.options.count == MAX_FIELDS {
             self.options.too_many = true;
@@ -791,6 +788,9 @@ impl<'a> Parser<'a> {
             self.pending_value = Value::Searched;
             return Ok(());
         };
+        if key == RAW_VALUE_MARKER {
+            return Err(NOT_AN_OBJECT);
+        }
         self.pending_value = self.objects.add_key(&key, 2);
         if is_misread(&key, &[INCLUDE_USAGE]) {
             self.options.bad_name = true;
@@ -815,7 +815,7 @@ impl<'a> Parser<'a> {
                 let raw = self.json.get(from..to).ok_or(NOT_AN_OBJECT)?;
                 match pending {
                     Value::Type { unique } => self.objects.add_type(raw, has_escape, unique)?,
-                    Value::Media { is_plain } if is_media(raw, is_plain) => {
+                    Value::Media { is_plain } if is_media(raw, is_plain, has_escape) => {
                         self.media += 1;
                         self.media_bytes += raw.len() as u64;
                     }
@@ -1011,7 +1011,7 @@ impl OpenObjects {
             self.is_past_call &= !level;
             return Value::Type { unique };
         }
-        if matches!(key, "data" | "file_data" | "url" | "image_url") {
+        if depth > 1 && matches!(key, "data" | "file_data" | "url" | "image_url") {
             let is_plain = matches!(key, "data" | "file_data");
             return Value::Media { is_plain };
         }
@@ -1038,46 +1038,120 @@ impl OpenObjects {
     }
 }
 
-/// Whether a string, still in quotes, is a base64 `data:` URL or, with `is_plain`, base64 alone.
-/// Looks at every byte: a prompt must not pass for media.
-fn is_media(string: &str, is_plain: bool) -> bool {
-    let text = string.trim_matches('"');
-    let data = match text.split_once(',') {
-        Some((label, data)) if is_base64_label(label) => data,
-        _ if is_plain => text,
-        _ => return false,
+/// Whether a string, still in quotes, is a base64 `data:` URL or, with `is_plain`, at least
+/// [`MIN_PLAIN_MEDIA_BYTES`] decoded bytes of base64 alone. Looks at every byte: a prompt must
+/// not pass for media.
+fn is_media(string: &str, is_plain: bool, has_escape: bool) -> bool {
+    let bytes = string.trim_matches('"').as_bytes();
+    let (data, min_len) = if bytes
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+        && let Some(comma) = bytes
+            .get(..bytes.len().min(MAX_MEDIA_LABEL + 1))
+            .and_then(|window| memchr::memchr(b',', window))
+        && bytes.get(..comma).is_some_and(is_base64_label)
+        && let Some(data) = bytes.get(comma + 1..)
+    {
+        (data, 1)
+    } else if is_plain {
+        (bytes, MIN_PLAIN_MEDIA_BYTES)
+    } else {
+        return false;
     };
-    !data.is_empty() && is_base64(data)
+    // Raw length is an O(1) upper bound on decoded length.
+    data.len() >= min_len && is_base64(data, has_escape, min_len)
 }
 
-fn is_base64_label(label: &str) -> bool {
-    let label = (label.len() <= MAX_MEDIA_LABEL).then(|| label.to_ascii_lowercase());
-    label.is_some_and(|label| label.starts_with("data:") && label.ends_with(";base64"))
+/// Caller verified `label.len() <= MAX_MEDIA_LABEL` and the `data:` prefix.
+fn is_base64_label(label: &[u8]) -> bool {
+    label.len() >= 12
+        && label
+            .get(label.len() - 7..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b";base64"))
 }
 
-/// `text` is the inside of a JSON string, in which some encoders escape `/`, `+` and `=`.
-fn is_base64(text: &str) -> bool {
-    let has_only_letters = |part: &str| {
-        let mut chunks = part.as_bytes().chunks(64);
-        chunks.all(|chunk| chunk.iter().fold(true, |all, &byte| all & is_letter(byte)))
+/// `bytes` is the inside of a JSON string, in which some encoders escape `/`, `+` and `=`.
+/// Padding (`=` or `\u003d`) is allowed only as at most 2 trailing characters after data.
+fn is_base64(bytes: &[u8], has_escape: bool, min_len: usize) -> bool {
+    if !has_escape {
+        let body = trim_padding(bytes);
+        return bytes.len() - body.len() <= 2 && !body.is_empty() && has_only_data_letters(body);
+    }
+    let mut parts = bytes.split(|&byte| byte == b'\\');
+    let Some(mut seg) = parts.next() else {
+        return false;
     };
-    let is_sign = |part: &str| {
-        let code = part.get(..5).unwrap_or_default();
-        let mut codes = ["u002f", "u002b", "u003d"].iter();
-        part.starts_with('/') || codes.any(|sign| code.eq_ignore_ascii_case(sign))
-    };
-    // Most have no escape, and then one look is enough.
-    has_only_letters(text) || {
-        let mut parts = text.split('\\');
-        parts.next().is_some_and(has_only_letters)
-            && parts.all(|escaped| is_sign(escaped) && has_only_letters(escaped))
+    let mut is_pad = false;
+    let mut padding = 0;
+    let mut decoded = 0;
+    loop {
+        let body = trim_padding(seg);
+        let eqs = seg.len() - body.len();
+        padding += eqs + usize::from(is_pad);
+        if padding > 2 {
+            return false;
+        }
+        let valid = if is_pad {
+            body.is_empty()
+        } else {
+            has_only_data_letters(body)
+        };
+        if !valid {
+            return false;
+        }
+        decoded += body.len() + eqs + usize::from(is_pad);
+        let Some(escaped) = parts.next() else {
+            return decoded > padding && decoded >= min_len;
+        };
+        let Some((next_pad, tail)) = parse_base64_escape(escaped) else {
+            return false;
+        };
+        if !next_pad && padding > 0 {
+            return false;
+        }
+        decoded += usize::from(!next_pad);
+        is_pad = next_pad;
+        seg = tail;
     }
 }
 
-/// Of both base64 alphabets. Written with few comparisons, because every byte of a picture comes
-/// here: `/` and the digits are neighbours.
+/// Returns `(is_padding, tail)` for an escape segment after `\`.
+fn parse_base64_escape(escaped: &[u8]) -> Option<(bool, &[u8])> {
+    if let Some(tail) = escaped.strip_prefix(b"/") {
+        return Some((false, tail));
+    }
+    let code = escaped.get(..5)?;
+    let tail = escaped.get(5..)?;
+    if code.eq_ignore_ascii_case(b"u002f") || code.eq_ignore_ascii_case(b"u002b") {
+        Some((false, tail))
+    } else if code.eq_ignore_ascii_case(b"u003d") {
+        Some((true, tail))
+    } else {
+        None
+    }
+}
+
+/// Strips up to 3 trailing `=` bytes, stopping early so long runs stay O(1).
+fn trim_padding(mut bytes: &[u8]) -> &[u8] {
+    for _ in 0..3 {
+        let Some(rest) = bytes.strip_suffix(b"=") else {
+            break;
+        };
+        bytes = rest;
+    }
+    bytes
+}
+
+fn has_only_data_letters(bytes: &[u8]) -> bool {
+    bytes
+        .chunks(64)
+        .all(|chunk| chunk.iter().fold(true, |all, &byte| all & is_letter(byte)))
+}
+
+/// Of both base64 alphabets, excluding `=`. Written with few comparisons, because every byte of a
+/// picture comes here: `/` and the digits are neighbours.
 const fn is_letter(byte: u8) -> bool {
-    (byte | 0x20).is_ascii_lowercase() | matches!(byte, b'/'..=b'9' | b'+' | b'-' | b'=' | b'_')
+    (byte | 0x20).is_ascii_lowercase() | matches!(byte, b'/'..=b'9' | b'+' | b'-' | b'_')
 }
 
 /// Decodes a quoted JSON string strictly, rejecting lone surrogates when `has_escape` is true.
@@ -1102,6 +1176,10 @@ const _: () = {
     assert!(MODEL.len() < MAX_SCANNED_NAME);
     assert!("type".len() < MAX_SCANNED_NAME);
     assert!("input".len() < MAX_SCANNED_NAME);
+    assert!("data".len() < MAX_SCANNED_NAME);
+    assert!("file_data".len() < MAX_SCANNED_NAME);
+    assert!("url".len() < MAX_SCANNED_NAME);
+    assert!("image_url".len() < MAX_SCANNED_NAME);
     let mut i = 0;
     while i < FREE_FORM.len() {
         assert!(FREE_FORM[i].len() < MAX_SCANNED_NAME);
@@ -1468,6 +1546,9 @@ mod tests {
     /// string, which here is what the check refuses.
     #[test]
     fn what_serde_json_would_unpack_is_refused() {
+        let ApiError::InvalidRequest(not_an_object) = NOT_AN_OBJECT else {
+            panic!("NOT_AN_OBJECT must be InvalidRequest");
+        };
         for body in [
             r#"{"model":"m","tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}"#,
             r#"{"model":"m","tools":[{"$serde_json::private::RawValue":"{\"type\":\"openrouter:advisor\"}"}]}"#,
@@ -1477,7 +1558,12 @@ mod tests {
             r#"{"$serde_json::private::RawValue":"{\"model\":\"n\"}","model":"m"}"#,
             r#"{"\u0024serde_json::private::RawValue":"{\"model\":\"n\"}","model":"m"}"#,
             r#"{"model":"m","$serde_json::private::RawValue":"{\"model\":\"n\"}"}"#,
+            r#"{"model":"a","model":"m","x":{"$serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"a","model":"m","x":{"\u0024serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"a","model":"m","$serde_json::private::RawValue":"{\"model\":\"n\"}"}"#,
             r#"{"model":"m","stream":true,"stream_options":{"$serde_json::private::RawValue":"{\"include_usage\":false}"}}"#,
+            r#"{"model":"m","stream":true,"stream_options":{"\u0024serde_json::private::RawValue":"{\"include_usage\":false}"}}"#,
+            r#"{"model":"m","stream":false,"stream_options":{"\u0024serde_json::private::RawValue":"{\"include_usage\":false}"}}"#,
             r#"{"model":"m","metadata":{"$serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
             r#"{"model":"m","metadata":{"\u0024serde_json::private::R\u0061wValue":"{\"model\":\"n\"}"}}"#,
             r#"{"model":"m","x":{"a":1,"$serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
@@ -1488,7 +1574,7 @@ mod tests {
             let raw = Bytes::from_static(body.as_bytes());
             for api in Api::ALL {
                 assert!(
-                    matches!(Body::parse(&raw, api), Err(ApiError::InvalidRequest(_))),
+                    matches!(Body::parse(&raw, api), Err(ApiError::InvalidRequest(msg)) if msg == not_an_object),
                     "{raw:?}"
                 );
             }
@@ -1501,6 +1587,8 @@ mod tests {
             r#"{"model":"m","x":{"$serde_json::private::RawValueX":"1"}}"#,
             r#"{"model":"m","x":{"\u0024serde_json::private::RawValueX":"1"}}"#,
             r#"{"model":"m","x":{"$serde_json::private::RawValu":"1"}}"#,
+            r#"{"model":"m","metadata":{"\u0024serde_json::private::RawValueX":"1"}}"#,
+            r#"{"model":"m","metadata":{"hello\\world\\this\\is\\a\\long\\escaped\\key":"1"}}"#,
         ] {
             let raw = Bytes::from_static(body.as_bytes());
             for api in Api::ALL {
@@ -2006,11 +2094,29 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table-driven test for all media estimate cases"
+    )]
     fn the_input_estimate_takes_only_base64_in_media_fields_for_media() {
         let base64 = format!("{}QQ==", "QUJDREVG+/-_".repeat(1000));
+        let (a61, a62, a63, a64) = (
+            "A".repeat(61),
+            "A".repeat(62),
+            "A".repeat(63),
+            "A".repeat(64),
+        );
+        let (p1, p2) = (format!("{a63}="), format!("{a62}=="));
+        let (e1, e2, m2) = (
+            format!(r"{a63}\u003d"),
+            format!(r"{a62}\u003d\u003D"),
+            format!(r"{a62}=\u003d"),
+        );
         let png = format!("data:image/png;base64,{base64}");
         let php = png.replace('/', r"\/");
         let gson = png.replace('+', r"\u002B").replace('=', r"\u003d");
+        let label = |n: usize| format!("data:{};base64,{a64}", "a".repeat(n - 12));
+        let (label_128, label_129) = (label(128), label(129));
         let words = "These are plain words. ".repeat(1000);
         let hidden = format!("data:;base64,{words}");
         let escaped = words.replace(['.', ' '], r"\u0020");
@@ -2018,6 +2124,16 @@ mod tests {
         let plain = format!("data:text/plain,{base64}");
         let content = |part: &str| format!(r#"{{"model":"m","input":[{{"content":[{part}]}}]}}"#);
         let only = |key: &str, value: &str| content(&format!(r#"{{"{key}":"{value}"}}"#));
+        let top = |key: &str, value: &str| format!(r#"{{"model":"m","{key}":"{value}"}}"#);
+        let (short_u, short_p, short_s) = (
+            r"\u002f".repeat(11),
+            format!(r"{a61}\u003d\u003d"),
+            r"a\/".repeat(22),
+        );
+        let mid_eq = format!("{}={}", "A".repeat(32), "B".repeat(32));
+        let mid_esc_eq = format!(r"{}\u003d{}", "A".repeat(32), "B".repeat(32));
+        let after_pad = format!(r"{}=\/A", "A".repeat(60));
+        let after_esc_pad = format!(r"{}\u003d\/A", "A".repeat(60));
         for (case, json, media) in [
             ("an image", only("image_url", &png), &*png),
             ("/ escaped", only("url", &php), &php),
@@ -2027,8 +2143,20 @@ mod tests {
                 only("url", "DATA:A/B;BASE64,QQ=="),
                 "DATA:A/B;BASE64,QQ==",
             ),
+            (
+                "mixed case",
+                only("url", "DATA:image/png;BASE64,QQ=="),
+                "DATA:image/png;BASE64,QQ==",
+            ),
+            ("exact 128-byte label", only("url", &label_128), &label_128),
             ("a file", only("file_data", &base64), &base64),
             ("a file with a label", only("file_data", &png), &png),
+            ("64-byte plain no pad", only("data", &a64), &a64),
+            ("64-byte plain 1 pad", only("file_data", &p1), &p1),
+            ("64-byte plain 2 pad", only("data", &p2), &p2),
+            ("64-byte plain 1 escaped pad", only("data", &e1), &e1),
+            ("64-byte plain 2 escaped pad", only("data", &e2), &e2),
+            ("64-byte plain mixed 2 pad", only("data", &m2), &m2),
             (
                 "before its type",
                 content(&format!(
@@ -2041,6 +2169,51 @@ mod tests {
                 format!(r#"{{"model":"a","model":"m","x":{{"url":"{png}"}}}}"#),
                 &png,
             ),
+            ("top-level data", top("data", &base64), ""),
+            ("top-level file_data", top("file_data", &png), ""),
+            ("top-level url", top("url", &png), ""),
+            ("top-level image_url", top("image_url", &png), ""),
+            ("short plain ok", only("data", "ok"), ""),
+            ("short plain user_42", only("data", "user_42"), ""),
+            ("short plain 12345", only("file_data", "12345"), ""),
+            ("63-byte plain", only("data", &a63), ""),
+            ("63-byte plain file_data", only("file_data", &a63), ""),
+            ("11 escaped / (66 raw)", only("data", &short_u), ""),
+            ("61 A + 2 escaped = (73 raw)", only("data", &short_p), ""),
+            ("22x a\\/ (66 raw)", only("data", &short_s), ""),
+            ("mid-string k=v", only("data", "k=v"), ""),
+            ("mid-string k=v url", only("url", "data:a;base64,k=v"), ""),
+            ("64+ mid-string =", only("data", &mid_eq), ""),
+            ("64+ mid-string escaped =", only("data", &mid_esc_eq), ""),
+            ("3 trailing ===", only("data", &format!("{a61}===")), ""),
+            (
+                "3 trailing escaped =",
+                only("data", &format!(r"{a61}\u003d\u003d\u003d")),
+                "",
+            ),
+            (
+                "mixed ==\\u003d",
+                only("data", &format!(r"{a61}==\u003d")),
+                "",
+            ),
+            (
+                "mixed =\\u003d=",
+                only("data", &format!(r"{a61}=\u003d=")),
+                "",
+            ),
+            ("data escape after =", only("data", &after_pad), ""),
+            (
+                "data escape after \\u003d",
+                only("data", &after_esc_pad),
+                "",
+            ),
+            ("padding-only label", only("url", "data:a;base64,=="), ""),
+            (
+                "escaped padding-only label",
+                only("url", r"data:a;base64,\u003d\u003d"),
+                "",
+            ),
+            ("129-byte label", only("url", &label_129), ""),
             ("a text", only("text", &png), ""),
             ("a content", only("content", &png), ""),
             ("words in a file", only("data", &words), ""),
@@ -2066,7 +2239,7 @@ mod tests {
             let (bytes, parts) = if media.is_empty() {
                 (0, 0)
             } else {
-                (media.len() + 2, 1) // with the quotes
+                (media.len() + 2, 1)
             };
             let expected = (raw.len() - bytes).div_ceil(4) + 2000 * parts + bytes.div_ceil(400);
             assert_eq!(tokens, expected as u64, "{case}");
