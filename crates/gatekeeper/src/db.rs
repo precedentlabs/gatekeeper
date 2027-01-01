@@ -712,13 +712,14 @@ mod tests {
         assert!(!missing.exists(), "it creates nothing");
     }
 
-    async fn tables(db: &Db) -> Vec<String> {
-        db.read(|conn| {
+    /// The names of what the schema has of `kind`, such as `table`.
+    async fn names(db: &Db, kind: &'static str) -> Vec<String> {
+        db.read(move |conn| {
             conn.prepare(
                 "SELECT name FROM sqlite_schema \
-                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                 WHERE type = ?1 AND name NOT LIKE 'sqlite_%' ORDER BY name",
             )?
-            .query_map([], |row| row.get(0))?
+            .query_map([kind], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()
         })
         .await
@@ -766,7 +767,31 @@ mod tests {
             let db = Db::open(&path).expect("opens what it created");
             let mut expected = [BASE, besides].concat();
             expected.sort_unstable();
-            assert_eq!(tables(&db).await, expected, "{name}");
+            assert_eq!(names(&db, "table").await, expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_of_version_3_gets_the_policy_indexes_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (schema, name) in [(Schema::Tenant, "tenant"), (Schema::Service, "service")] {
+            let path = dir.path().join(name);
+            Db::create(&path, schema, |_| Ok(())).expect("a new file");
+            let new = Db::open(&path).expect("opens what it created");
+            let expected = names(&new, "index").await;
+            new.write(add_group(1)).await.expect("a valid statement");
+            drop(new);
+            // Version 3 had the same tables without these indexes.
+            let old = Connection::open(&path).expect("opens beside no other");
+            let downgrade = "DROP INDEX policy_block_policy; DROP INDEX policy_edge_policy; \
+                             DROP INDEX policy_edge_to; PRAGMA user_version = 3;";
+            old.execute_batch(downgrade).expect("valid statements");
+            drop(old);
+
+            drop(Db::open(&path).expect("opens version 3"));
+            let db = Db::open(&path).expect("opens it again");
+            assert_eq!(names(&db, "index").await, expected, "{name}");
+            assert_eq!(groups(&db).await, ["1"], "{name}");
         }
     }
 
