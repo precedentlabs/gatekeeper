@@ -41,7 +41,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
-| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
+| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `SERVER_WINDOW_LOG=15` (32 KiB server encoder window), `CLIENT_WINDOW_LOG=17` (128 KiB client encoder window), `MAX_WINDOW_LOG=17` (128 KiB decoder maximum) |
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
@@ -385,7 +385,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 | # | Module | Action |
 |---|---|---|
-| 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80`, served by hyper h1; `Identity` inserted as an extension |
+| 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80` (at most 512 per key across its connections), served by hyper h1 (120 s idle close, cleanly ended); `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
 | 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
 | 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |

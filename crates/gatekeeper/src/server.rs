@@ -377,6 +377,7 @@ mod tests {
         let exported = config.data_dir.join("audit.jsonl");
         let timing = Timing {
             login_deadline: Duration::from_millis(300),
+            ..Timing::default()
         };
         let running = start_with(config, timing).await.expect("starts");
         let connected = TcpStream::connect(running.address()).await;

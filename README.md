@@ -446,7 +446,7 @@ Client and server offer exactly these and nothing else.
 | Key exchange | `mlkem1024nistp384-sha384` |
 | Host keys and user keys | `ssh-mldsa87-p384` |
 | Cipher | `aes256-gcm@openssh.com` |
-| Compression | none (SSH layer); per-channel zstd (`windowLog = 17`, 128 KiB window per direction) on forwarded channels |
+| Compression | none (SSH layer); per-channel zstd (`windowLog = 17` / 128 KiB client to server, `windowLog = 15` / 32 KiB server to client) on forwarded channels |
 | Key fingerprints | SHA-512 |
 
 ## Honest limits
@@ -463,11 +463,12 @@ Client and server offer exactly these and nothing else.
     is allowed, and the requirements above do not apply to HTTPS.
   - Your providers receive the prompts.
 - **Compressing forwarded channels carries a narrow BREACH risk.** Forwarded requests and responses
-  use per-channel zstd (`windowLog = 17`, 128 KiB sliding window per direction), with separate state
-  per channel and never on `join`. If untrusted input and sensitive data share the same HTTP
-  connection (or sequential requests on a keep-alive connection within the 128 KiB window) and an
-  attacker can watch encrypted packet sizes on the wire, compressed lengths can still leak
-  information within that channel.
+  use per-channel zstd (`windowLog = 17` / 128 KiB client to server, `windowLog = 15` / 32 KiB
+  server to client), with separate state per channel and never on `join`. If untrusted input and
+  sensitive data share the same HTTP connection (or sequential requests on a keep-alive connection
+  within that direction's window: 128 KiB for requests, 32 KiB for responses) and an attacker can
+  watch encrypted packet sizes on the wire, compressed lengths can still leak information within
+  that channel.
 - **Service admins have full access to every organization.** The audit log shows what they did, it
   does not stop them.
 - **Cost figures are estimates**, and budgets and invoices use the same figures. They come from the

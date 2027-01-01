@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Databases of 0.3.0 and 0.3.5 are upgraded when this version first opens them, also by `gatekeeper invite` and `gatekeeper audit verify`. Older versions refuse them afterwards: to go back, restore a backup made before the update.
 - **Breaking:** Saving a group changes only its name and the members you ticked or unticked, so people who joined in the meantime stay in it. Programs that call `PUT /admin/groups/{id}` must send `add_user_ids` and `remove_user_ids` instead of `user_ids`. The audit entry of a membership change now names only who was added or removed; the entries of a created or deleted group still list all members.
 - Test and Discover wait for their turn when 16 lists of models or tests are already running for the organization, or 32 on the server. A discovery that has started stores its models even if the page is closed.
+- Connections through the tunnel that carry no request for 2 minutes are now closed, and programs open a new one when they need it. Running answers and event streams are not affected, however long they take.
+- One key can have at most 512 compressed connections open at once, over all its tunnels. Further ones are refused and recorded in the audit log as refused tunnels.
+- A compressed connection through the tunnel takes about 40% less memory on the server (0.9 MB instead of 1.6 MB). This works with older clients too.
 
 ### Fixed
 

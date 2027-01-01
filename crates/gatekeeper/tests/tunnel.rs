@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::future::join_all;
 use gatekeeper::{
     audit::{self, Actor, Kind, Record},
-    conns::{Holder, MAX_PER_KEY},
+    conns::{Holder, MAX_PER_KEY, MAX_ZSTD_CHANNELS},
     files::{self, database_path},
     realm::Realm,
     ssh::{self, Timing},
@@ -29,7 +29,7 @@ use gk_client::{
 use gk_policy::{BlockSettings, Target};
 use gk_proto::{
     JOIN_HOST, JOIN_USER, TUNNEL_HOST, TUNNEL_PORT, TUNNEL_ZSTD_HOST,
-    compress::ZstdStream,
+    compress::{CLIENT_WINDOW_LOG, ZstdStream},
     crypto,
     invite::{Invite, InviteFor},
 };
@@ -49,13 +49,16 @@ use http::{
 use jiff::Timestamp;
 use raw::{
     Open, REQUEST, assert_tunnel_refused, check_channel_limit, check_connect, exchange, log_in,
-    relay, run,
+    read_response, relay, run,
 };
 use realms::{fill, init_and_serve, invite_in, json, log_of};
-use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg};
+use russh::{
+    ChannelOpenFailure,
+    keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg},
+};
 use serde_json::Value;
 use tokio::{
-    io::AsyncReadExt as _,
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
     time::Instant,
 };
@@ -78,7 +81,11 @@ pub mod raw {
     use bytes::Bytes;
     use gatekeeper::{audit::Kind, config::Config};
     use gk_client::profile::{Profile, Profiles};
-    use gk_proto::{JOIN_USER, TUNNEL_PORT, TUNNEL_ZSTD_HOST, compress::ZstdStream, crypto};
+    use gk_proto::{
+        JOIN_USER, TUNNEL_PORT, TUNNEL_ZSTD_HOST,
+        compress::{CLIENT_WINDOW_LOG, ZstdStream},
+        crypto,
+    };
     use http::header::HOST;
     use russh::{
         ChannelOpenFailure,
@@ -229,7 +236,8 @@ pub mod raw {
         let request = Bytes::from(request);
         for (host, channel) in channels {
             if host == TUNNEL_ZSTD_HOST {
-                let mut stream = ZstdStream::new(channel.into_stream()).expect("zstd stream");
+                let mut stream =
+                    ZstdStream::new(channel.into_stream(), CLIENT_WINDOW_LOG).expect("zstd stream");
                 stream.write_all(&request).await.expect("sends");
                 stream.flush().await.expect("flushes");
             } else {
@@ -344,6 +352,40 @@ pub mod raw {
             .await
             .expect("readable");
         answer
+    }
+
+    /// Reads one HTTP/1.1 response with a `content-length` header on a keep-alive stream without
+    /// waiting for EOF.
+    pub async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> String {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        let head_end = loop {
+            let n = in_time("response head", stream.read(&mut buf))
+                .await
+                .expect("readable");
+            assert!(n > 0, "unexpected EOF before HTTP head");
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = std::str::from_utf8(&data[..head_end]).expect("UTF-8 head");
+        let len: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().expect("length"))
+            })
+            .expect("content-length");
+        while data.len() < head_end + len {
+            let n = in_time("response body", stream.read(&mut buf))
+                .await
+                .expect("readable");
+            assert!(n > 0, "unexpected EOF in HTTP body");
+            data.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(data).expect("UTF-8 response")
     }
 
     /// A running `gatekeeper`, killed on drop.
@@ -927,7 +969,7 @@ async fn zstd_channel_exchanges_compressed_http_while_plain_stays_uncompressed()
         .await
         .expect("zstd channel opens")
         .into_stream();
-    let zstd_stream = ZstdStream::new(zstd_channel).expect("zstd stream");
+    let zstd_stream = ZstdStream::new(zstd_channel, CLIENT_WINDOW_LOG).expect("zstd stream");
     let zstd_answer = exchange(zstd_stream, &zstd_request).await;
     assert!(zstd_answer.starts_with("HTTP/1.1 200 "), "{zstd_answer}");
     let (_, response_body) = zstd_answer.split_once("\r\n\r\n").expect("HTTP headers");
@@ -1246,6 +1288,139 @@ async fn channels_are_limited_until_their_tasks_have_ended() {
 }
 
 #[tokio::test]
+async fn zstd_channels_are_limited_per_key_across_connections() {
+    async fn open(
+        ssh: &russh::client::Handle<raw::AnyServer>,
+        host: &str,
+    ) -> Result<russh::Channel<russh::client::Msg>, Box<russh::Error>> {
+        ssh.channel_open_direct_tcpip(host, TUNNEL_PORT, "127.0.0.1", 1)
+            .await
+            .map_err(Box::new)
+    }
+
+    let server = Server::start().await;
+    let [bob_key1, bob_key2] = [(); 2].map(|()| new_key());
+    server.add_key("bob", &bob_key1, false).await;
+    server.add_key("bob", &bob_key2, false).await;
+    let address = server.running().address();
+
+    let (conn1, ok1) = log_in(address, "a/bob", &bob_key1, 0).await;
+    let (conn2, ok2) = log_in(address, "a/bob", &bob_key1, 0).await;
+    let (conn3, ok3) = log_in(address, "a/bob", &bob_key1, 0).await;
+    let (other_key, ok_other) = log_in(address, "a/bob", &bob_key2, 0).await;
+    assert!(ok1 && ok2 && ok3 && ok_other);
+
+    let mut channels = Vec::with_capacity(MAX_ZSTD_CHANNELS);
+    for conn in [&conn1, &conn2] {
+        for _ in 0..(MAX_ZSTD_CHANNELS / 2) {
+            channels.push(open(conn, TUNNEL_ZSTD_HOST).await.expect("below limit"));
+        }
+    }
+
+    // 513th zstd channel on a third connection of the same key is refused and audited.
+    let refused = open(&conn3, TUNNEL_ZSTD_HOST).await.err();
+    assert!(
+        matches!(
+            refused.as_deref(),
+            Some(russh::Error::ChannelOpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ),
+        "expected ResourceShortage at 513th zstd channel: {refused:?}"
+    );
+    let entry = server
+        .audited(Kind::TunnelRefused, 1)
+        .await
+        .pop()
+        .expect("audited");
+    assert_eq!(
+        (
+            entry.severity.as_ref(),
+            entry.username.as_deref(),
+            entry.detail.as_str()
+        ),
+        (
+            "warning",
+            Some("bob"),
+            r#"{"channel":"direct-tcpip","host":"gatekeeper-zstd","port":80}"#
+        )
+    );
+
+    // Plain channels and the same user's other key are not affected.
+    let plain = open(&conn3, TUNNEL_HOST).await.expect("plain not counted");
+    let other = open(&other_key, TUNNEL_ZSTD_HOST)
+        .await
+        .expect("another key of the same user is not affected");
+
+    // Closing one zstd channel frees a permit even after data was written on a 0-window channel.
+    let freed = channels.pop().expect("512 open");
+    let mut stream = ZstdStream::new(freed.into_stream(), CLIENT_WINDOW_LOG).expect("zstd stream");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("sent");
+    stream.flush().await.expect("flushed");
+    drop(stream);
+
+    let reopened = Box::pin(until("a closed zstd channel is free again", async || {
+        open(&conn3, TUNNEL_ZSTD_HOST).await.ok()
+    }))
+    .await;
+    let refused_again = open(&conn3, TUNNEL_ZSTD_HOST).await.err();
+    assert!(
+        matches!(
+            refused_again.as_deref(),
+            Some(russh::Error::ChannelOpenFailure(
+                ChannelOpenFailure::ResourceShortage
+            ))
+        ),
+        "limit holds again: {refused_again:?}"
+    );
+    drop((
+        reopened, channels, plain, other, conn1, conn2, conn3, other_key,
+    ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn idle_channels_close_cleanly_as_eof() {
+    let server = Server::start_with(
+        Timing {
+            http_idle: Duration::from_secs(2),
+            ..Timing::default()
+        },
+        |_| {},
+    )
+    .await;
+    let key = new_key();
+    server.add_key("bob", &key, false).await;
+
+    // Local TCP keep-alive through gk-client closes cleanly on idle, and a fresh connection works.
+    let bob = server.client("bob", Arc::clone(&key));
+    bob.connected().await;
+    let local_addr = bob.tunnel.local_addr().expect("bound");
+    let mut local = TcpStream::connect(local_addr).await.expect("connects");
+    local
+        .write_all(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("sent");
+    let local_resp = read_response(&mut local).await;
+    assert!(local_resp.starts_with("HTTP/1.1 404 "), "{local_resp}");
+    let mut buf = [0u8; 64];
+    let n = in_time("local idle EOF", local.read(&mut buf))
+        .await
+        .expect("clean EOF");
+    assert_eq!(n, 0);
+    let next = in_time("next request", bob.request(Method::GET, "/missing").send())
+        .await
+        .expect("succeeds");
+    assert_eq!(next.status(), 404);
+
+    bob.tunnel.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn a_connection_that_may_only_join_sends_little() {
     let server = Server::start().await;
     let key = new_key();
@@ -1382,7 +1557,14 @@ async fn unauthenticated_connections_are_few_and_short() {
 
     assert_eq!(Timing::default().login_deadline, Duration::from_secs(20));
     let login_deadline = Duration::from_secs(4);
-    let server = Server::start_with(Timing { login_deadline }, |_| {}).await;
+    let server = Server::start_with(
+        Timing {
+            login_deadline,
+            ..Timing::default()
+        },
+        |_| {},
+    )
+    .await;
     let since = Instant::now();
     let address = server.running().address();
     let (idle, is_accepted) = log_in(address, JOIN_USER, &new_key(), 65536).await;

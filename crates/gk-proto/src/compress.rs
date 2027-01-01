@@ -1,8 +1,9 @@
 //! Per-channel streaming zstd codec shared by `gk-client` and `gatekeeper`.
 //!
-//! Each [`ZstdStream`] owns an isolated `CCtx` and `DCtx` configured with [`STREAM_LEVEL`] and
-//! [`STREAM_WINDOW_LOG`], so memory per channel is strictly bounded and compression state is never
-//! shared across channels.
+//! Each [`ZstdStream`] owns an isolated `CCtx` and `DCtx` configured with [`STREAM_LEVEL`], the
+//! caller's encoder window ([`SERVER_WINDOW_LOG`] or [`CLIENT_WINDOW_LOG`]) and
+//! [`MAX_WINDOW_LOG`] for the decoder, so memory per channel is strictly bounded and compression
+//! state is never shared across channels.
 
 use std::{
     io,
@@ -19,8 +20,12 @@ use zstd_safe::{
 
 /// Fast compression level with strong ratio on JSON, code and SSE framing.
 pub const STREAM_LEVEL: i32 = 1;
-/// 128 KiB sliding window per direction; bounds per-channel encoder and decoder memory.
-pub const STREAM_WINDOW_LOG: u32 = 17;
+/// 32 KiB server encoder sliding window; bounds per-channel encoder memory on the server.
+pub const SERVER_WINDOW_LOG: u32 = 15;
+/// 128 KiB client encoder sliding window; keeps repeated conversations compressed.
+pub const CLIENT_WINDOW_LOG: u32 = 17;
+/// 128 KiB maximum decoder window; accepts frames from current and 0.3.5 peers.
+pub const MAX_WINDOW_LOG: u32 = 17;
 
 const IN_BUF_SIZE: usize = 16 * 1024;
 const OUT_BUF_SIZE: usize = 16 * 1024;
@@ -56,8 +61,9 @@ pub struct ZstdStream<S> {
 }
 
 impl<S> ZstdStream<S> {
-    /// Creates a stream wrapping `inner` with bounded level and window parameters.
-    pub fn new(inner: S) -> io::Result<Self> {
+    /// Creates a stream wrapping `inner` with bounded level, encoder `window_log`, and
+    /// [`MAX_WINDOW_LOG`] for the decoder.
+    pub fn new(inner: S, window_log: u32) -> io::Result<Self> {
         let mut encoder = CCtx::try_create().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -68,7 +74,7 @@ impl<S> ZstdStream<S> {
             .set_parameter(CParameter::CompressionLevel(STREAM_LEVEL))
             .map_err(zstd_err)?;
         encoder
-            .set_parameter(CParameter::WindowLog(STREAM_WINDOW_LOG))
+            .set_parameter(CParameter::WindowLog(window_log))
             .map_err(zstd_err)?;
 
         let mut decoder = DCtx::try_create().ok_or_else(|| {
@@ -80,7 +86,7 @@ impl<S> ZstdStream<S> {
         // Bounds streaming window allocation; small frames fitting in `in_buf` and the caller's
         // buffer take libzstd's single-pass shortcut without allocating a window.
         decoder
-            .set_parameter(DParameter::WindowLogMax(STREAM_WINDOW_LOG))
+            .set_parameter(DParameter::WindowLogMax(MAX_WINDOW_LOG))
             .map_err(zstd_err)?;
 
         Ok(Self {
@@ -537,12 +543,12 @@ mod tests {
 
         for (name, payload, should_compress) in cases {
             let wire = RecordStream::from_bytes(Vec::new());
-            let mut writer = ZstdStream::new(wire).expect("writer");
+            let mut writer = ZstdStream::new(wire, SERVER_WINDOW_LOG).expect("writer");
             writer.write_all(&payload).await.expect(name);
             let encoder_size = writer.encoder.sizeof();
             assert!(
-                payload.len() <= 128 * 1024 || (128 * 1024..1_100_000).contains(&encoder_size),
-                "{name}: expected initialized level-1 CCtx size in 128 KiB..1.1 MB, got {encoder_size}"
+                payload.len() <= 128 * 1024 || (128 * 1024..400_000).contains(&encoder_size),
+                "{name}: expected initialized level-1 windowLog-15 CCtx size in 128 KiB..400 KB, got {encoder_size}"
             );
             writer.shutdown().await.expect(name);
             let compressed = writer.inner.buf;
@@ -553,18 +559,52 @@ mod tests {
                 compressed.len()
             );
 
-            let mut reader = ZstdStream::new(RecordStream::from_bytes(compressed)).expect("reader");
+            let mut reader =
+                ZstdStream::new(RecordStream::from_bytes(compressed), CLIENT_WINDOW_LOG)
+                    .expect("reader");
             let mut got = Vec::new();
             reader.read_to_end(&mut got).await.expect(name);
             assert_eq!(got, payload, "{name}: roundtrip mismatch");
+            let decoder_size = reader.decoder.sizeof();
+            assert!(
+                decoder_size < 300_000,
+                "{name}: expected windowLog-15 DCtx size below 300 KB, got {decoder_size}"
+            );
         }
+
+        // Client window (17) uses the larger encoder window and decodes on a server reader.
+        let payload = pseudo_random(200 * 1024);
+        let mut client_writer =
+            ZstdStream::new(RecordStream::from_bytes(Vec::new()), CLIENT_WINDOW_LOG)
+                .expect("client writer");
+        client_writer
+            .write_all(&payload)
+            .await
+            .expect("client write");
+        let client_encoder_size = client_writer.encoder.sizeof();
+        assert!(
+            (400_000..1_100_000).contains(&client_encoder_size),
+            "expected initialized level-1 windowLog-17 CCtx size in 400 KB..1.1 MB, got {client_encoder_size}"
+        );
+        client_writer.shutdown().await.expect("client shutdown");
+        let mut server_reader = ZstdStream::new(
+            RecordStream::from_bytes(client_writer.inner.buf),
+            SERVER_WINDOW_LOG,
+        )
+        .expect("server reader");
+        let mut decoded = Vec::new();
+        server_reader
+            .read_to_end(&mut decoded)
+            .await
+            .expect("server decode");
+        assert_eq!(decoded, payload);
     }
 
     #[tokio::test]
     async fn bidirectional_keep_alive_and_tiny_reads_do_not_deadlock() {
         let (client_io, server_io) = duplex(1024 * 1024);
-        let mut client = ZstdStream::new(client_io).expect("client");
-        let mut server = ZstdStream::new(server_io).expect("server");
+        let mut client = ZstdStream::new(client_io, CLIENT_WINDOW_LOG).expect("client");
+        let mut server = ZstdStream::new(server_io, SERVER_WINDOW_LOG).expect("server");
 
         let req1 = b"POST /v1/messages HTTP/1.1\r\nContent-Length: 5\r\n\r\nturn1";
         let resp1 = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nok-1";
@@ -618,8 +658,8 @@ mod tests {
     #[tokio::test]
     async fn sse_chunks_arrive_incrementally_before_shutdown() {
         let (tx, rx) = duplex(16 * 1024);
-        let mut writer = ZstdStream::new(tx).expect("writer");
-        let mut reader = ZstdStream::new(rx).expect("reader");
+        let mut writer = ZstdStream::new(tx, SERVER_WINDOW_LOG).expect("writer");
+        let mut reader = ZstdStream::new(rx, CLIENT_WINDOW_LOG).expect("reader");
 
         for i in 0..50 {
             let chunk = format!("data: {i}\n\n");
@@ -642,19 +682,32 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_oversized_window_corrupt_and_truncated_streams_and_accepts_empty() {
-        let valid = encode_with_window(&b"payload".repeat(200), STREAM_WINDOW_LOG);
-        let too_large = encode_with_window(&vec![b'a'; 300 * 1024], STREAM_WINDOW_LOG + 1);
+        let valid = encode_with_window(&b"payload".repeat(200), SERVER_WINDOW_LOG);
+        let peer_035_payload = vec![b'b'; 200 * 1024];
+        let peer_035 = encode_with_window(&peer_035_payload, MAX_WINDOW_LOG);
+        let too_large = encode_with_window(&vec![b'a'; 300 * 1024], MAX_WINDOW_LOG + 1);
         let mut corrupt = valid.clone();
         let mid = corrupt.len() / 2;
         corrupt[mid] ^= 0xFF;
         let truncated = valid[..valid.len() - 1].to_vec();
 
-        let mut check = ZstdStream::new(RecordStream::from_bytes(valid)).expect("reader");
+        let mut check =
+            ZstdStream::new(RecordStream::from_bytes(valid), SERVER_WINDOW_LOG).expect("reader");
         let mut decoded = Vec::new();
         check.read_to_end(&mut decoded).await.expect("valid frame");
         assert_eq!(decoded, b"payload".repeat(200));
 
-        let mut empty = ZstdStream::new(RecordStream::from_bytes(Vec::new())).expect("empty");
+        let mut compat =
+            ZstdStream::new(RecordStream::from_bytes(peer_035), SERVER_WINDOW_LOG).expect("compat");
+        let mut compat_out = Vec::new();
+        compat
+            .read_to_end(&mut compat_out)
+            .await
+            .expect("windowLog 17 frame from 0.3.5 peer");
+        assert_eq!(compat_out, peer_035_payload);
+
+        let mut empty = ZstdStream::new(RecordStream::from_bytes(Vec::new()), SERVER_WINDOW_LOG)
+            .expect("empty");
         let mut out = Vec::new();
         empty.read_to_end(&mut out).await.expect("empty clean EOF");
         assert_eq!(out, b"");
@@ -667,7 +720,8 @@ mod tests {
         ];
 
         for (name, wire, needle) in cases {
-            let mut reader = ZstdStream::new(RecordStream::from_bytes(wire)).expect("reader");
+            let mut reader =
+                ZstdStream::new(RecordStream::from_bytes(wire), SERVER_WINDOW_LOG).expect("reader");
             let mut buf = Vec::new();
             let err = reader.read_to_end(&mut buf).await.expect_err(name);
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}: {err}");
@@ -680,7 +734,8 @@ mod tests {
 
     #[tokio::test]
     async fn empty_write_is_ignored_and_shutdown_is_idempotent_across_pending() {
-        let mut stream = ZstdStream::new(RecordStream::from_bytes(Vec::new())).expect("stream");
+        let mut stream = ZstdStream::new(RecordStream::from_bytes(Vec::new()), SERVER_WINDOW_LOG)
+            .expect("stream");
         let wrote = stream.write(&[]).await.expect("empty write");
         assert_eq!(wrote, 0);
         assert!(!stream.inner.saw_empty_write);
@@ -714,11 +769,11 @@ mod tests {
 
         // Mid-frame Pending with 1-byte reads.
         let payload = b"hello gatekeeper streaming".repeat(20);
-        let mut r_io = RecordStream::from_bytes(encode_with_window(&payload, STREAM_WINDOW_LOG));
+        let mut r_io = RecordStream::from_bytes(encode_with_window(&payload, SERVER_WINDOW_LOG));
         r_io.read_max_chunk = 1;
         r_io.read_pending_every = true;
         r_io.read_should_pending = true;
-        let mut reader = ZstdStream::new(r_io).expect("reader");
+        let mut reader = ZstdStream::new(r_io, SERVER_WINDOW_LOG).expect("reader");
         let mut got = Vec::new();
         reader.read_to_end(&mut got).await.expect("fragmented read");
         assert_eq!(got, payload);
@@ -727,7 +782,7 @@ mod tests {
         let rand_data = pseudo_random(256 * 1024);
         let mut wz_io = RecordStream::from_bytes(Vec::new());
         wz_io.write_zero = true;
-        let mut wz = ZstdStream::new(wz_io).expect("wz");
+        let mut wz = ZstdStream::new(wz_io, SERVER_WINDOW_LOG).expect("wz");
         let err = wz.write_all(&rand_data).await.expect_err("write zero");
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
 
@@ -735,14 +790,15 @@ mod tests {
         let mut wp_io = RecordStream::from_bytes(Vec::new());
         wp_io.write_max_chunk = 100;
         wp_io.pending_once = true;
-        let mut wp = ZstdStream::new(wp_io).expect("wp");
+        let mut wp = ZstdStream::new(wp_io, SERVER_WINDOW_LOG).expect("wp");
         wp.write_all(&rand_data).await.expect("write with pending");
         wp.flush().await.expect("flush after pending write");
         wp.shutdown().await.expect("shutdown after pending write");
         assert_eq!(decode_single_frame(&wp.inner.buf), rand_data);
 
         // Repeated flush before any write, then shutdown emits one valid empty frame.
-        let mut empty = ZstdStream::new(RecordStream::from_bytes(Vec::new())).expect("empty");
+        let mut empty = ZstdStream::new(RecordStream::from_bytes(Vec::new()), SERVER_WINDOW_LOG)
+            .expect("empty");
         empty.flush().await.expect("flush before write");
         empty.flush().await.expect("second flush before write");
         assert_eq!(empty.inner.buf, b"");
@@ -752,7 +808,7 @@ mod tests {
         // FinishState::Ending across Pending rejects writes and preserves flush draining.
         let mut end_io = RecordStream::from_bytes(Vec::new());
         end_io.write_max_chunk = 8 * 1024;
-        let mut ending = ZstdStream::new(end_io).expect("ending");
+        let mut ending = ZstdStream::new(end_io, SERVER_WINDOW_LOG).expect("ending");
         ending.write_all(&rand_data[..200 * 1024]).await.expect("w");
         ending.inner.pending_once = true;
         assert!(Pin::new(&mut ending).poll_shutdown(&mut cx).is_pending());
@@ -787,7 +843,7 @@ mod tests {
         const SENTINEL: u8 = 0xA5;
         let mut cx = Context::from_waker(Waker::noop());
         let small = b"hello uninit";
-        let small_wire = encode_with_window(small, STREAM_WINDOW_LOG);
+        let small_wire = encode_with_window(small, SERVER_WINDOW_LOG);
 
         // Partial fill: empty, prefixed, and with pre-initialized spare bytes below and above end.
         for (name, prefix, spare_init) in [
@@ -796,8 +852,11 @@ mod tests {
             ("spare below end", b"pre:".as_slice(), 4),
             ("spare above end", b"pre:".as_slice(), 20),
         ] {
-            let mut reader =
-                ZstdStream::new(RecordStream::from_bytes(small_wire.clone())).expect(name);
+            let mut reader = ZstdStream::new(
+                RecordStream::from_bytes(small_wire.clone()),
+                SERVER_WINDOW_LOG,
+            )
+            .expect(name);
             let mut backing = [MaybeUninit::new(SENTINEL); 128];
             let mut buf = ReadBuf::uninit(&mut backing);
             buf.put_slice(prefix);
@@ -819,10 +878,10 @@ mod tests {
 
         // Multi-chunk: full fills set `decoder_has_output`, final partial fill keeps tail.
         let large = b"uninit-chunk-0123\n".repeat(400);
-        let mut large_reader = ZstdStream::new(RecordStream::from_bytes(encode_with_window(
-            &large,
-            STREAM_WINDOW_LOG,
-        )))
+        let mut large_reader = ZstdStream::new(
+            RecordStream::from_bytes(encode_with_window(&large, SERVER_WINDOW_LOG)),
+            SERVER_WINDOW_LOG,
+        )
         .expect("large reader");
         let mut collected = Vec::with_capacity(large.len());
         let mut saw_decoder_has_output = false;
@@ -862,7 +921,8 @@ mod tests {
             ("invalid magic", b"not-zstd".to_vec()),
             ("bad checksum", bad_checksum),
         ] {
-            let mut err_reader = ZstdStream::new(RecordStream::from_bytes(wire)).expect(name);
+            let mut err_reader =
+                ZstdStream::new(RecordStream::from_bytes(wire), SERVER_WINDOW_LOG).expect(name);
             let mut err_backing = [MaybeUninit::new(SENTINEL); 128];
             let mut err_buf = ReadBuf::uninit(&mut err_backing);
             let poll = Pin::new(&mut err_reader).poll_read(&mut cx, &mut err_buf);
