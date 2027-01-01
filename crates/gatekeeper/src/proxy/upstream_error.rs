@@ -3,6 +3,7 @@
 
 use std::{
     borrow::{Borrow, Cow},
+    ops::ControlFlow,
     time::Duration,
 };
 
@@ -11,6 +12,7 @@ use http::{
     header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
 };
 use indexmap::{IndexMap, map::Entry};
+use memchr::memmem;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
@@ -18,7 +20,7 @@ use serde::{
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::timeout;
 
-use super::headers;
+use super::{headers, json};
 use crate::error::{ApiError, UPSTREAM_FAILED};
 
 /// How much of an answer is read to find what its error is called.
@@ -138,19 +140,25 @@ pub async fn read(mut answer: reqwest::Response, endpoint: Option<i64>) -> ApiEr
     }
 }
 
-/// Whether `json` can hold an `"error"` key or value, including a `\u`-escaped one.
-fn might_have_error(json: &str) -> bool {
-    json.contains(QUOTED_ERROR) || json.contains(r"\u")
+/// Whether `bytes` can hold an `"error"` key or value, including a `\u`-escaped one.
+fn might_have_error(bytes: &[u8]) -> bool {
+    memmem::find(bytes, QUOTED_ERROR.as_bytes()).is_some() || memmem::find(bytes, br"\u").is_some()
+}
+
+fn classify_quoted_error(bytes: &[u8]) -> Option<bool> {
+    if bytes == QUOTED_ERROR.as_bytes() {
+        Some(true)
+    } else if bytes.starts_with(b"\"") && memmem::find(bytes, br"\u").is_some() {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 fn is_quoted_error(raw: &RawValue) -> bool {
     let text = raw.get();
-    if text == QUOTED_ERROR {
-        return true;
-    }
-    text.starts_with('"')
-        && text.contains(r"\u")
-        && serde_json::from_str::<String>(text).is_ok_and(|value| value == ERROR)
+    classify_quoted_error(text.as_bytes())
+        .unwrap_or_else(|| serde_json::from_str::<String>(text).is_ok_and(|value| value == ERROR))
 }
 
 fn is_envelope_field(field: &str) -> bool {
@@ -174,8 +182,67 @@ fn is_envelope_field(field: &str) -> bool {
     )
 }
 
+fn is_error_bytes(bytes: &[u8]) -> bool {
+    !matches!(bytes, b"null" | b"false" | br#""""# | b"{}" | b"[]")
+}
+
 fn is_error_value(raw: &RawValue) -> bool {
-    !matches!(raw.get(), "null" | "false" | r#""""# | "{}" | "[]")
+    is_error_bytes(raw.get().as_bytes())
+}
+
+/// Zero-allocation single-pass verifier using [`super::json`]. Returns `true` only when `bytes` is
+/// a valid top-level JSON object that carries no error at the top level, under `response`, or
+/// inside `choices[]`. Any escaped key, error candidate, a value nested past [`json::MAX_SKIP_DEPTH`], or
+/// malformed syntax returns `false` so [`retell`] falls back to `serde_json`.
+fn has_no_error_fast(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    if scan_object_no_error(bytes, &mut pos, true).is_none() {
+        return false;
+    }
+    json::skip_ws(bytes, &mut pos);
+    pos == bytes.len()
+}
+
+fn scan_object_no_error(bytes: &[u8], pos: &mut usize, check_nested: bool) -> Option<()> {
+    json::scan_delimited(bytes, pos, b'{', b'}', |pos| {
+        let key = json::scan_plain_key(bytes, pos)?;
+        match key {
+            b"error" => {
+                let start = *pos;
+                json::skip_value(bytes, pos, json::MAX_SKIP_DEPTH)?;
+                if is_error_bytes(bytes.get(start..*pos)?) {
+                    return None;
+                }
+            }
+            b"type" | b"object" if check_nested => {
+                let start = *pos;
+                json::skip_value(bytes, pos, json::MAX_SKIP_DEPTH)?;
+                let value = bytes.get(start..*pos)?;
+                if classify_quoted_error(value) != Some(false) {
+                    return None;
+                }
+            }
+            b"response" if check_nested && bytes.get(*pos) == Some(&b'{') => {
+                scan_object_no_error(bytes, pos, false)?;
+            }
+            b"choices" if check_nested && bytes.get(*pos) == Some(&b'[') => {
+                scan_choices_no_error(bytes, pos)?;
+            }
+            _ => json::skip_value(bytes, pos, json::MAX_SKIP_DEPTH)?,
+        }
+        Some(ControlFlow::Continue(()))
+    })
+}
+
+fn scan_choices_no_error(bytes: &[u8], pos: &mut usize) -> Option<()> {
+    json::scan_delimited(bytes, pos, b'[', b']', |pos| {
+        if bytes.get(*pos) == Some(&b'{') {
+            scan_object_no_error(bytes, pos, false)?;
+        } else {
+            json::skip_value(bytes, pos, json::MAX_SKIP_DEPTH)?;
+        }
+        Some(ControlFlow::Continue(()))
+    })
 }
 
 fn error_field_bit(field: &str) -> u8 {
@@ -295,10 +362,14 @@ fn scrub_fields<'a>(
 /// When an object carries an `error`, only its safe protocol envelope fields stay (plus object
 /// `delta`/`message` inside `choices[]`).
 pub fn retell(event: &[u8]) -> Option<(Names<'_>, Vec<u8>)> {
-    let json = std::str::from_utf8(event).ok()?;
-    if !might_have_error(json) {
+    if !might_have_error(event) || has_no_error_fast(event) {
         return None;
     }
+    retell_serde(event)
+}
+
+fn retell_serde(event: &[u8]) -> Option<(Names<'_>, Vec<u8>)> {
+    let json = std::str::from_utf8(event).ok()?;
     let fields = parse_fields(json, true)?;
     let (top_names, own_error) = retell_error(&fields).unzip();
     let (resp_names, own_response) = fields
@@ -345,7 +416,7 @@ fn retell_error<'a>(fields: &Fields<'a>) -> Option<(Names<'a>, Box<RawValue>)> {
 }
 
 fn retell_object(raw: &RawValue, in_choice: bool) -> Option<(Names<'_>, Box<RawValue>)> {
-    if !might_have_error(raw.get()) {
+    if !might_have_error(raw.get().as_bytes()) {
         return None;
     }
     let fields = parse_fields(raw.get(), false)?;
@@ -355,7 +426,7 @@ fn retell_object(raw: &RawValue, in_choice: bool) -> Option<(Names<'_>, Box<RawV
 }
 
 fn retell_choices<'a>(raw: &'a RawValue) -> Option<(Names<'a>, Box<RawValue>)> {
-    if !might_have_error(raw.get()) {
+    if !might_have_error(raw.get().as_bytes()) {
         return None;
     }
     let choices: Vec<&'a RawValue> = serde_json::from_str(raw.get()).ok()?;
@@ -687,19 +758,91 @@ mod tests {
 
     #[test]
     fn other_events_are_left_alone() {
-        for event in [
-            r#"{"type":"response.completed","response":{"id":"r","error":null}}"#,
-            r#"{"choices":[{"delta":{"content":"{\"error\":\"x\"}"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"error"}],"error":null}"#,
-            r#"{"error":"","choices":[{"message":{"content":"fine"}}]}"#,
-            r#"{"error":{},"choices":[{"message":{"content":"fine"}}]}"#,
-            r#"{"error":[],"choices":[{"message":{"content":"fine"}}]}"#,
-            r#"{"error":false,"choices":[{"message":{"content":"fine"}}]}"#,
-            r#"{"choices":[{"error":"","message":{"content":"fine"}}]}"#,
-            "[DONE]",
-            r#""error""#,
+        for (event, expect_fast_clean) in [
+            (
+                r#"{"type":"response.completed","response":{"id":"r","error":null}}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"{\"error\":\"x\"}"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"error"}],"error":null}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"an error happened"},"error":null}],"error":null}"#,
+                true,
+            ),
+            (
+                r#"{"error":"","choices":[{"message":{"content":"fine"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"error":{},"choices":[{"message":{"content":"fine"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"error":[],"choices":[{"message":{"content":"fine"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"error":false,"choices":[{"message":{"content":"fine"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[{"error":"","message":{"content":"fine"}}]}"#,
+                true,
+            ),
+            (
+                r#"{"choices":[null,{"error":null,"message":{"content":"ok"}}],"response":null,"error":null}"#,
+                true,
+            ),
+            (
+                r#"{"type":"message","object":"chat.completion","choices":[{"message":{"content":"hello \u003cworld\u003e"}}],"error":null}"#,
+                true,
+            ),
+            ("[DONE]", false),
+            (r#""error""#, false),
         ] {
+            assert_eq!(
+                has_no_error_fast(event.as_bytes()),
+                expect_fast_clean,
+                "{event}"
+            );
             assert!(retell(event.as_bytes()).is_none(), "{event}");
+            assert!(retell_serde(event.as_bytes()).is_none(), "{event}");
+        }
+
+        // Fast path falls back conservatively on escaped keys/values, spaced empty containers,
+        // non-object-then-error choices, and nesting beyond MAX_SKIP_DEPTH; results match serde.
+        let (open, close) = ("[".repeat(65), "]".repeat(65));
+        let deep = format!(
+            r#"{{"choices":[{{"message":{{"x":{open}{close}}},"error":{{"code":429,"message":"{SECRET}"}}}}]}}"#,
+        );
+        let deep_clean =
+            format!(r#"{{"choices":[{{"message":{{"x":{open}{close}}},"error":null}}]}}"#);
+        for fallback_event in [
+            r#"{"error":{ }}"#,
+            r#"{"error":[ ]}"#,
+            r#"{"choices":[null,{"error":{"code":429,"message":"secret"}}]}"#,
+            r#"{"choices":[{"error":null}],"choices":[{"error":429}]}"#,
+            r#"{"response":{"error":null},"response":{"error":429}}"#,
+            r#"{"response":{"\u0065rror":429}}"#,
+            r#"{"object":"\u0065rror","message":"secret"}"#,
+            r#"{"type":"ok","type":"error","message":"secret"}"#,
+            r#"{"choices":[{"message":{"content":"ok"},"error":null}],"error":null} trailing"#,
+            deep.as_str(),
+            deep_clean.as_str(),
+        ] {
+            assert!(
+                !has_no_error_fast(fallback_event.as_bytes()),
+                "{fallback_event}"
+            );
+            let actual = retell(fallback_event.as_bytes()).map(|(_, b)| b);
+            let reference = retell_serde(fallback_event.as_bytes()).map(|(_, b)| b);
+            assert_eq!(actual, reference, "{fallback_event}");
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Shared RFC 8259 lexical scanning, container nesting, and value skipping for [`super::body`],
-//! [`super::session_key`], and [`super::usage`].
+//! [`super::session_key`], [`super::upstream_error`], and [`super::usage`].
 
 use std::ops::ControlFlow;
 
