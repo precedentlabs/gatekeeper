@@ -9,7 +9,7 @@ npm ci --ignore-scripts --prefix ui
 node scripts/third-party-licenses.mjs
 ```
 
-It covers 556 Rust crates, linked into the server or the desktop app on at least one of the
+It covers 563 Rust crates, linked into the server or the desktop app on at least one of the
 released platforms, 93 npm packages in the web UI and the desktop app, and 6 components that come in
 neither. A crate that offers a choice of licences is listed under the one taken; an npm package under
 the expression it states. The source of every crate and package, those under MPL-2.0 included, is the
@@ -18,7 +18,7 @@ published one of the named version on <https://crates.io> or <https://www.npmjs.
 | Licence | Components |
 |---|---|
 | 0BSD | 2 |
-| Apache-2.0 | 368 |
+| Apache-2.0 | 375 |
 | Apache-2.0 OR MIT | 1 |
 | BSD-2-Clause | 1 |
 | BSD-3-Clause | 13 |
@@ -6043,7 +6043,7 @@ Apache License
 
 ### Apache-2.0
 
-Used by: windows 0.62.2, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.61.2, windows-threading 0.2.1, windows-version 0.1.7
+Used by: windows 0.62.2, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.45.0, windows-sys 0.52.0, windows-sys 0.61.2, windows-targets 0.42.2, windows-targets 0.52.6, windows-threading 0.2.1, windows-version 0.1.7, windows_x86_64_gnu 0.52.6, windows_x86_64_msvc 0.42.2, windows_x86_64_msvc 0.52.6
 
 ````text
 Apache License
@@ -10697,7 +10697,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### MIT
 
-Used by: zbus 5.19.2, zbus 6.11.0, zbus_macros 5.19.2, zbus_macros 6.11.0, zbus_names 4.3.5, zbus_utils 6.2.1, zvariant 5.15.2, zvariant_derive 5.15.1
+Used by: zbus 5.19.3, zbus 6.12.0, zbus_macros 5.19.3, zbus_macros 6.12.0, zbus_names 4.3.5, zbus_utils 6.3.0, zvariant 5.15.2, zvariant_derive 5.15.1
 
 ````text
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
