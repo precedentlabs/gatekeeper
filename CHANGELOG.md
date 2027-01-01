@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Connections through the tunnel that carry no request for 2 minutes are now closed, and programs open a new one when they need it. Running answers and event streams are not affected, however long they take.
 - One key can have at most 512 compressed connections open at once, over all its tunnels. Further ones are refused and recorded in the audit log as refused tunnels.
 - A compressed connection through the tunnel takes about 40% less memory on the server (0.9 MB instead of 1.6 MB). This works with older clients too.
+- A block of a policy can have at most 100 time windows. A policy that has more stays in force, but asks to be trimmed the next time it is saved.
 
 ### Fixed
 

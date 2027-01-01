@@ -39,8 +39,8 @@ use crate::{
 
 pub use crate::snapshot::{Globals, Snapshot};
 
-/// Usage reports and lists of a user's monthly limits at once. One can take half a second, and any
-/// key may ask for as many as it likes.
+/// Usage reports, database reads of the access review and lists of a user's monthly limits at once.
+/// One can take half a second, and any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
 /// The same for all realms together.
 const MAX_ALL_REPORTS: usize = 8;

@@ -131,7 +131,12 @@ pub mod skill {
             response.headers()[CONTENT_TYPE],
             "text/markdown; charset=utf-8"
         );
-        response.text().await.expect("a complete text")
+        let text = response.text().await.expect("a complete text");
+        let names = text.split('{').filter_map(|rest| rest.split_once('}'));
+        let mut names = names.map(|(name, _)| name).filter(|name| !name.is_empty());
+        let left = names.find(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        assert_eq!(left, None, "a placeholder is left: {text}");
+        text
     }
 
     /// The cells of the model table, one row for each model.
@@ -247,11 +252,6 @@ async fn each_user_gets_their_own_models_and_the_sections_that_these_can_serve()
     // None of her models speaks what the OpenAI base URL is for.
     let base = format!("`http://{}/v1`", alice.tunnel.local_addr().expect("bound"));
     assert!(!text.contains(&base), "{text}");
-    // No placeholder is left.
-    assert!(
-        !text.contains("model}") && !text.contains("origin}"),
-        "{text}"
-    );
 
     let bobs = skill(&bob).await;
     let rows_of_bob = rows(&bobs);

@@ -5,7 +5,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
-    compile::{Compiled, Path},
+    compile::{Compiled, Link, Path},
     counters::{Assigned, Counted, Counters, Limits},
     document::Qos,
     month::{Month, MonthlyKind},
@@ -90,14 +90,33 @@ impl Compiled {
         user: i64,
         now: Timestamp,
     ) -> impl Iterator<Item = ModelAccess<'a>> + use<'a, 'b> {
-        self.models(user).map(move |model| {
-            let paths = self.paths(user, model);
-            let paths = paths.map(|path| path.describe(counters, user, now));
-            ModelAccess {
-                model,
-                paths: paths.collect(),
-            }
+        self.models(user).map(move |model| ModelAccess {
+            model,
+            paths: self.describe_model(counters, user, model, now).collect(),
         })
+    }
+
+    /// The paths of `user` to one model, in the order they are tried.
+    pub fn describe_model<'a, 'b>(
+        &'a self,
+        counters: &'b Counters,
+        user: i64,
+        model: i64,
+        now: Timestamp,
+    ) -> impl Iterator<Item = PathAccess<'a>> + use<'a, 'b> {
+        self.links(user, model)
+            .filter_map(move |link| self.describe_link(counters, (user, model, link), now))
+    }
+
+    /// The path of `user` to `model` that begins with one of its [`Self::links`].
+    pub fn describe_link(
+        &self,
+        counters: &Counters,
+        (user, model, link): (i64, i64, Link),
+        now: Timestamp,
+    ) -> Option<PathAccess<'_>> {
+        let path = self.path(link, model)?;
+        Some(path.describe(counters, user, now))
     }
 }
 

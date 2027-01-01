@@ -128,7 +128,7 @@ impl Source {
 /// A linked subject and provider block, as places in `Compiled::blocks`. Those to one provider are
 /// ordered as they are tried.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Link {
+pub struct Link {
     provider_id: i64,
     subject: usize,
     provider: usize,
@@ -229,8 +229,15 @@ impl Compiled {
             .map(|(&model, _)| model)
     }
 
-    /// In the order they are tried. Own paths replace those of groups, per model.
+    /// In the order they are tried.
     pub(crate) fn paths(&self, user: i64, model: i64) -> impl Iterator<Item = Path<'_>> {
+        self.links(user, model)
+            .filter_map(move |link| self.path(link, model))
+    }
+
+    /// The links that the paths of `user` to `model` begin with, in the order they are tried. Own
+    /// paths replace those of groups, per model.
+    pub fn links(&self, user: i64, model: i64) -> impl Iterator<Item = Link> + use<> {
         let mut links = SmallVec::<[Link; 16]>::new();
         if let Some(&provider) = self.published.get(&model) {
             let mut found = self.subjects(user).map(|subject| {
@@ -243,9 +250,7 @@ impl Compiled {
                 links.sort_unstable();
             }
         }
-        links
-            .into_iter()
-            .filter_map(move |link| self.path(link, model))
+        links.into_iter()
     }
 
     /// The user and then the groups of the user.
@@ -271,7 +276,7 @@ impl Compiled {
         (model_block.is_some() || provider.all_models).then_some((model_block, provider))
     }
 
-    fn path(&self, link: Link, model: i64) -> Option<Path<'_>> {
+    pub(crate) fn path(&self, link: Link, model: i64) -> Option<Path<'_>> {
         let (model_block, provider) = self.granted_by(link, model)?;
         let subject = self.blocks.get(link.subject)?;
         let policy = self.policies.get(subject.policy)?;

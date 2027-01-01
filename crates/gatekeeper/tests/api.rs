@@ -4,9 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    busy, change_and_leave, check_my_models, create_group_grant, create_policies, insert, leave,
-    publish_and_rename_a_model, request, requests, seed_accounts, seed_catalog, send,
-    send_and_leave, set_keys, shifted, sql, test_and_discover,
+    busy, change_and_leave, check_my_models, compact_fixture, create_group_grant, create_policies,
+    insert, leave, publish_and_rename_a_model, raw_json, request, requests, seed_accounts,
+    seed_catalog, send, send_and_leave, set_keys, shifted, sql, test_and_discover,
 };
 use futures_util::future::join_all;
 use gatekeeper::{
@@ -147,6 +147,33 @@ pub mod api {
             _ => {}
         }
         value
+    }
+
+    /// Reads raw JSON bytes of a GET route and checks its headers.
+    pub async fn raw_json(client: &Client, path: &str) -> String {
+        let url = format!("/gatekeeper/api/{path}");
+        let res = client.request(Method::GET, &url).send().await.expect("ok");
+        assert_eq!(res.status(), 200, "{path}");
+        assert_eq!(res.headers()["content-type"], "application/json");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        res.text().await.expect("text")
+    }
+
+    /// Compacts a golden fixture in its own field order, shifting its millisecond timestamps.
+    pub fn compact_fixture(raw: &str, by: i64) -> String {
+        let line = |l: &str| {
+            let Some((key, rest)) = l.trim().split_once(": ") else {
+                return l.trim().to_owned();
+            };
+            let (val, end) = rest.strip_suffix(',').map_or((rest, ""), |v| (v, ","));
+            let shifted = val.parse::<i64>().ok().filter(|_| val.len() == 13);
+            shifted.map_or_else(
+                || format!("{key}:{val}{end}"),
+                |ms| format!("{key}:{}{end}", ms + by),
+            )
+        };
+        raw.lines().map(line).collect()
     }
 
     fn column(value: Value) -> Sql {
@@ -387,9 +414,9 @@ pub mod api {
         for _ in 0..11 {
             drop(admit());
         }
-        let mut expected = fixture("my_models");
-        expected[1]["paths"][1]["opens_at"] = opens_at.into();
-        assert_eq!(get(admin, "me/models").await, expected);
+        let raw = include_str!("../../../ui/shared/fixtures/my_models.json")
+            .replace("1798491600000", &opens_at.to_string());
+        assert_eq!(raw_json(admin, "me/models").await, compact_fixture(&raw, 0));
     }
 
     /// Endpoint 1, which `upstream` stands for, is tested and asked for its models. Returns the
@@ -1349,7 +1376,7 @@ async fn policies_access_and_the_review_look_like_the_fixtures() {
     seed_catalog(&server).await;
     let state = server.state();
 
-    assert_eq!(get(&admin, "me/models").await, json!([]));
+    assert_eq!(raw_json(&admin, "me/models").await, "[]");
     let policies = create_policies(&admin).await;
     assert_eq!(get(&admin, "admin/policies").await, policies);
 
@@ -1374,12 +1401,14 @@ async fn policies_access_and_the_review_look_like_the_fixtures() {
     ]);
     insert(&server, "audit_event", logins).await;
     let before = api::now();
-    let mut answer = get(&admin, "admin/access-review").await;
-    let at = answer["generated_at"].as_i64().expect("a time");
+    let raw = raw_json(&admin, "admin/access-review").await;
+    let parsed: Value = serde_json::from_str(&raw).expect("JSON");
+    let at = parsed["generated_at"].as_i64().expect("a time");
     assert!((before..=api::now()).contains(&at), "{at}");
-    answer["generated_at"] = (generated + shift).into();
-    let times = ["generated_at", "created_at", "last_used_at", "last_login"];
-    assert_eq!(shifted(answer, &times, -shift), review);
+    let json = include_str!("../../../ui/shared/fixtures/access_review.json");
+    let expected = compact_fixture(json, shift);
+    let expected = expected.replacen(&(generated + shift).to_string(), &at.to_string(), 1);
+    assert_eq!(raw, expected);
 
     // It says who may use what `/v1/models` would list.
     let live = state.live.load_full();

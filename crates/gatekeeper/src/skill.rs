@@ -1,7 +1,9 @@
 //! `/gatekeeper/skill.md`: a skill file from which a coding agent sets itself up, written for the
 //! user who reads it (design step 13).
 
-use std::{collections::BTreeSet, fmt::Write as _, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet, convert::Infallible, fmt::Write as _, iter, sync::Arc, time::Duration,
+};
 
 use axum::{
     Extension, Router,
@@ -9,12 +11,14 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::get,
 };
+use bytes::Bytes;
 use gk_policy::{Denial, MonthlyKind, PathAccess};
 use gk_proto::display;
 use http::{
     HeaderMap,
     header::{CACHE_CONTROL, CONTENT_TYPE, HOST, X_CONTENT_TYPE_OPTIONS},
 };
+use indexmap::IndexSet;
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 
@@ -27,20 +31,13 @@ use crate::{
     state::AppState,
 };
 
-/// Its sections begin with `<!-- if CONDITION -->`.
+/// Its sections begin with `<!-- if CONDITION -->`. The rows of the models stand at `{models}`,
+/// between two sections, and are written out one by one.
 const TEMPLATE: &str = include_str!("skill.md");
 // The settings that the web UI's Connect page shows too.
 const CODEX: &str = include_str!("../../../ui/shared/snippets/codex.toml");
 const CLAUDE_CODE: &str = include_str!("../../../ui/shared/snippets/claude-code.json");
 const OPENAI: &str = include_str!("../../../ui/shared/snippets/openai.sh");
-
-/// A model that the user has a path to and is shown.
-struct Listed<'a> {
-    model: &'a catalog::Model,
-    /// Those of its enabled endpoints.
-    apis: ApiSet,
-    paths: Vec<PathAccess<'a>>,
-}
 
 pub const PATH: &str = "/gatekeeper/skill.md";
 
@@ -56,33 +53,52 @@ async fn show(
     // The guard has let this `Host` through: it names the user's end of the tunnel.
     let host = headers.get(HOST).and_then(|host| host.to_str().ok());
     let origin = format!("http://{}", host.ok_or(ApiError::HostNotAllowed)?);
-    let live = state.live.load_full();
-    let user = identity.user_id;
-    // Providers for which the user has to set a token first.
-    let models = live.models_of(user);
-    let without_token = models.filter(|model| live.user_token(user, model).is_err());
-    let missing = without_token.map(|model| &*model.provider).collect();
-    let models = api::shown_models(&state, &live, user).await;
+    let (live, user) = (state.live.load_full(), identity.user_id);
+    let mut models = api::shown_models(&state, &live, user).await;
+    models.sort_unstable_by(|a, b| a.public_name.cmp(&b.public_name));
     let now = Timestamp::now();
-    let mut models: Vec<_> = models
-        .into_iter()
-        .map(|(model, paths)| Listed {
-            model,
-            apis: model.apis(),
-            paths,
-        })
-        .collect();
-    models.sort_unstable_by_key(|listed| &*listed.model.public_name);
-    let head = [
+    // Providers for which the user has to set a token first.
+    let without = live
+        .models_of(user)
+        .filter(|m| live.user_token(user, m).is_err());
+    let missing: BTreeSet<&str> = without.map(|m| &*m.provider).collect();
+    let head = render_head(&origin, now, models.is_empty(), &missing);
+    let (mut tail, mut models) = (!models.is_empty(), models.into_iter());
+    // First model speaking each API that is open now, else the first speaking it.
+    let mut examples: [Option<(Arc<catalog::Model>, bool)>; 3] = [None, None, None];
+    let (mut opencode, counters) = (Vec::new(), state.counters.clone());
+    let rest = iter::from_fn(move || {
+        let Some(model) = models.next() else {
+            return std::mem::take(&mut tail)
+                .then(|| Ok(Bytes::from(render_tail(&origin, &opencode, &examples))));
+        };
+        let apis = model.apis();
+        let (limits, open) = limits(live.policy.describe_model(&counters, user, model.id, now));
+        let slots = examples
+            .iter_mut()
+            .zip([Api::Responses, Api::Messages, Api::Chat]);
+        for (slot, api) in slots {
+            if apis.contains(api) && !slot.as_ref().is_some_and(|(_, was)| *was || !open) {
+                *slot = Some((Arc::clone(&model), open));
+            }
+        }
+        if apis.contains(Api::Chat) {
+            opencode.push(format!("{}: {{}}", quoted(&model.public_name)));
+        }
+        Some(Ok(Bytes::from(model_row(&model, apis, &limits))))
+    });
+    let body = api::pieces(iter::once(Ok::<_, Infallible>(Bytes::from(head))).chain(rest));
+    let headers = [
         (CONTENT_TYPE, "text/markdown; charset=utf-8"),
         // Written for one user and one moment.
         (CACHE_CONTROL, "no-store"),
         (X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
-    Ok((head, render(&origin, now, &models, &missing)).into_response())
+    Ok((headers, body).into_response())
 }
 
-fn render(origin: &str, now: Timestamp, models: &[Listed<'_>], missing: &BTreeSet<&str>) -> String {
+fn render_head(origin: &str, now: Timestamp, no_models: bool, missing: &BTreeSet<&str>) -> String {
+    let template = TEMPLATE.split_once("{models}\n").map_or(TEMPLATE, |p| p.0);
     // A JSON string is a double-quoted YAML string.
     let description = Value::from(format!(
         "Set up or use the GateKeeper LLM gateway at {origin} in Codex, Claude Code, OpenCode or \
@@ -91,73 +107,76 @@ fn render(origin: &str, now: Timestamp, models: &[Listed<'_>], missing: &BTreeSe
     ))
     .to_string();
     let time = now.strftime("%Y-%m-%d %H:%M UTC").to_string();
-    let rows = model_rows(models);
     let mut providers = String::new();
     for provider in missing {
         providers.push_str("| ");
         push_cell(&mut providers, provider);
         providers.push_str(" |\n");
     }
-    let errors = error_rows();
-    let opencode_models = models
-        .iter()
-        .filter(|listed| listed.apis.contains(Api::Chat))
-        .map(|listed| format!("{}: {{}}", quoted(&listed.model.public_name)))
-        .collect::<Vec<_>>()
-        .join(",\n        ");
+    let values = [
+        ("origin", origin),
+        ("description", &description),
+        ("time", &time),
+        ("providers", &providers),
+    ];
+    let shows = |condition: &str| match condition {
+        "always" => true,
+        "none" => no_models && missing.is_empty(),
+        "tokens" => !missing.is_empty(),
+        "models" => !no_models,
+        _ => false,
+    };
+    render(template, &values, |condition| {
+        shows(condition).then_some("")
+    })
+}
+
+fn render_tail(
+    origin: &str,
+    opencode_models: &[String],
+    examples: &[Option<(Arc<catalog::Model>, bool)>; 3],
+) -> String {
+    let template = TEMPLATE.split_once("{models}\n").map_or("", |p| p.1);
+    let (errors, opencode_models) = (error_rows(), opencode_models.join(",\n        "));
     let [codex, claude_code, openai] = [CODEX, CLAUDE_CODE, OPENAI].map(|snippet| {
         let mut filled = String::new();
         fill(&mut filled, snippet.trim_end(), &[("origin", origin)]);
         filled
     });
-    // The section of a tool shows when a model speaks its API, with that model filled in: the
-    // first that is open now, else the first.
-    let examples = [
-        ("responses", Api::Responses),
-        ("messages", Api::Messages),
-        ("chat", Api::Chat),
-    ]
-    .map(|(condition, api)| {
-        let speaking = models.iter().filter(|listed| listed.apis.contains(api));
-        let example = speaking.min_by_key(|listed| !listed.paths.iter().any(|path| path.open_now));
-        (condition, example)
-    });
+    let values = [
+        ("origin", origin),
+        ("errors", &errors),
+        ("opencode_models", &opencode_models),
+        ("codex", &codex),
+        ("claude_code", &claude_code),
+        ("openai", &openai),
+    ];
+    render(template, &values, |condition| match (condition, examples) {
+        ("models", _) => Some(""),
+        ("responses", [Some((model, _)), ..])
+        | ("messages", [_, Some((model, _)), _])
+        | ("chat", [.., Some((model, _))]) => Some(&model.public_name),
+        _ => None,
+    })
+}
 
-    let mut text = String::with_capacity(TEMPLATE.len() + rows.len() + errors.len());
-    let sections = TEMPLATE.split("<!-- if ");
+/// The sections of `template` for whose condition `example` has a model name to fill in, which is
+/// empty for a section that names none.
+fn render<'a>(
+    template: &str,
+    values: &[(&str, &str)],
+    example: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let mut text = String::with_capacity(template.len());
+    let sections = template.split("<!-- if ");
     for (condition, section) in sections.filter_map(|part| part.split_once(" -->\n")) {
-        let example = match condition {
-            "always" => None,
-            "none" if models.is_empty() && missing.is_empty() => None,
-            "tokens" if !missing.is_empty() => None,
-            "models" if !models.is_empty() => None,
-            _ => match examples.iter().find(|(name, _)| *name == condition) {
-                Some(&(_, Some(example))) => Some(example),
-                _ => continue,
-            },
+        let Some(name) = example(condition) else {
+            continue;
         };
         // Model names go into code blocks only.
-        let name = example.map_or("", |listed| &listed.model.public_name);
-        let model = quoted(name);
-        let opencode_model = quoted(&format!("gatekeeper/{name}"));
-        fill(
-            &mut text,
-            section,
-            &[
-                ("origin", origin),
-                ("description", &description),
-                ("time", &time),
-                ("models", &rows),
-                ("providers", &providers),
-                ("errors", &errors),
-                ("model", &model),
-                ("opencode_model", &opencode_model),
-                ("opencode_models", &opencode_models),
-                ("codex", &codex),
-                ("claude_code", &claude_code),
-                ("openai", &openai),
-            ],
-        );
+        let (model, opencode_model) = (quoted(name), quoted(&format!("gatekeeper/{name}")));
+        let example = [("model", &*model), ("opencode_model", &opencode_model)];
+        fill(&mut text, section, &[values, &example].concat());
     }
     text
 }
@@ -184,35 +203,33 @@ fn fill(text: &mut String, mut template: &str, values: &[(&str, &str)]) {
     text.push_str(template);
 }
 
-/// One table row for each model.
-fn model_rows(models: &[Listed<'_>]) -> String {
-    let mut rows = String::new();
-    for listed in models {
-        let model = listed.model;
-        let apis: Vec<Value> = listed.apis.iter().map(|api| json!(api)).collect();
-        let apis: Vec<&str> = apis.iter().filter_map(Value::as_str).collect();
-        rows.push('|');
-        for value in [
-            &*model.public_name,
-            &model.display_name,
-            &model.provider,
-            &model.description,
-            &apis.join(", "),
-            &limits(&listed.paths),
-        ] {
-            rows.push(' ');
-            push_cell(&mut rows, value);
-            rows.push_str(" |");
-        }
-        rows.push('\n');
+/// One table row for a model.
+fn model_row(model: &catalog::Model, apis: ApiSet, limits: &str) -> String {
+    let apis: Vec<Value> = apis.iter().map(|api| json!(api)).collect();
+    let apis: Vec<&str> = apis.iter().filter_map(Value::as_str).collect();
+    let mut row = String::from("|");
+    for value in [
+        &*model.public_name,
+        &model.display_name,
+        &model.provider,
+        &model.description,
+        &apis.join(", "),
+        limits,
+    ] {
+        row.push(' ');
+        push_cell(&mut row, value);
+        row.push_str(" |");
     }
-    rows
+    row.push('\n');
+    row
 }
 
-/// The limits and opening hours of each path, without repeats.
-fn limits(paths: &[PathAccess<'_>]) -> String {
-    let mut all: Vec<String> = Vec::new();
+/// The limits and opening hours of each path, without repeats, and whether any path is open now.
+fn limits<'a>(paths: impl Iterator<Item = PathAccess<'a>>) -> (String, bool) {
+    let mut all = IndexSet::new();
+    let mut open = false;
     for path in paths {
+        open |= path.open_now;
         let monthly = path.monthly.iter().map(|limit| {
             let amount = limit.kind.in_api_units(limit.limit);
             Some(match limit.kind {
@@ -235,11 +252,9 @@ fn limits(paths: &[PathAccess<'_>]) -> String {
         if limits.is_empty() {
             "unlimited".clone_into(&mut limits);
         }
-        if !all.contains(&limits) {
-            all.push(limits);
-        }
+        all.insert(limits);
     }
-    all.join(" or ")
+    (Vec::from_iter(all).join(" or "), open)
 }
 
 /// Micro-USD as a decimal number of USD: exact, without trailing zeros.

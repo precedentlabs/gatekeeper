@@ -530,17 +530,15 @@ impl Counters {
             .map_or(0, |usage| usage.running)
     }
 
-    /// Requests in the minute before `now`.
+    /// Requests less than a minute away from `now`. It forgets none: `now` may be long past, and
+    /// showing a limit must not change it.
     pub(crate) fn recent(&self, of: Counted, now: Timestamp) -> usize {
-        self.0
-            .shard(of)
-            .lock()
-            .uses
-            .get_mut(&of)
-            .map_or(0, |usage| {
-                usage.forget_old(now);
-                usage.recent.len()
-            })
+        self.0.shard(of).lock().uses.get(&of).map_or(0, |usage| {
+            // In ascending order, as `Use::push` keeps them.
+            let times = &usage.recent;
+            let old = times.partition_point(|&time| now.duration_since(time) >= MINUTE);
+            times.partition_point(|&time| time.duration_since(now) < MINUTE) - old
+        })
     }
 }
 
@@ -955,6 +953,37 @@ pub mod tests {
             drop(unlimited.admit(&counters, 1, FIRST, None, time(now)));
             assert_eq!(entries(&counters), expected, "{now}");
         }
+    }
+
+    #[test]
+    fn a_look_at_the_rate_forgets_no_request() {
+        let mut policy = direct(ALICE, GPT);
+        policy.blocks[0].settings.rpm = Some(max(2));
+        let compiled = compile(vec![policy]);
+        let counters = Counters::default();
+        for second in [70, 80] {
+            drop(admit(&compiled, &counters, second).expect("admitted"));
+        }
+        // A listing that is read slowly looks with the time it began at.
+        for (second, used) in [
+            (0, 0),
+            (10, 0),
+            (11, 1),
+            (80, 2),
+            (130, 1),
+            (140, 0),
+            (0, 0),
+        ] {
+            let mut access = compiled.describe(&counters, 1, at(second));
+            let rpm = access.next().expect("a model").paths[0].rpm;
+            assert_eq!(rpm.map(|rpm| rpm.used), Some(used), "at {second}");
+        }
+        assert_eq!(
+            admit(&compiled, &counters, 90).map(drop),
+            Err(Denial::Rate {
+                retry_in: std::time::Duration::from_secs(40)
+            })
+        );
     }
 
     #[test]

@@ -260,6 +260,9 @@ impl Compiled {
     pub fn has_access(&self, user: i64, provider: i64) -> bool;              // to any model of it
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
     pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> impl Iterator<Item = ModelAccess<'_>>;   // one model at a time; borrows windows and names
+    pub fn describe_model(&self, c: &Counters, user: i64, model: i64, now: Timestamp) -> impl Iterator<Item = PathAccess<'_>>;   // paths of one model; used by streamed listings (`api::pieces`)
+    pub fn links(&self, user: i64, model: i64) -> impl Iterator<Item = Link> + use<>;   // one for each path, borrowing nothing: the access review describes one path at a time
+    pub fn describe_link(&self, c: &Counters, of: (i64, i64, Link), now: Timestamp) -> Option<PathAccess<'_>>;   // user, model and one of their links
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 

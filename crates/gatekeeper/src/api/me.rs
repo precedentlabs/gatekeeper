@@ -1,6 +1,6 @@
 //! `/me`: what a user may see and change of their own account, with any key.
 
-use std::{hash::BuildHasher as _, sync::Arc, time::Duration};
+use std::{hash::BuildHasher as _, iter, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse as _, Response, Sse, sse::Event},
     routing::get,
 };
+use bytes::Bytes;
 use foldhash::{HashSet, fast::FixedState};
 use futures_util::{Stream, stream};
 use gk_policy::{Counted, LimitUse, PathAccess, Qos};
@@ -19,7 +20,7 @@ use serde::Serialize;
 use tokio::{task::yield_now, time::Instant};
 
 use super::{
-    QueryString,
+    QueryString, json_pieces,
     limits::{all_monthly_limits, monthly_limit},
     shown_models, tokens, usage,
 };
@@ -173,17 +174,28 @@ async fn models(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
 ) -> Response {
-    let live = state.live.load_full();
-    let models = shown_models(&state, &live, identity.user_id).await;
-    let models = models.into_iter().map(|(model, paths)| MyModel {
-        id: model.id,
-        public_name: &model.public_name,
-        display_name: &model.display_name,
-        description: &model.description,
-        provider: &model.provider,
-        paths: paths.into_iter().map(PathLimits::from).collect(),
+    let (live, user) = (state.live.load_full(), identity.user_id);
+    let models = shown_models(&state, &live, user).await;
+    let (now, counters) = (Timestamp::now(), state.counters.clone());
+    let items = models.into_iter().enumerate().map(move |(at, model)| {
+        let paths = live.policy.describe_model(&counters, user, model.id, now);
+        let entry = MyModel {
+            id: model.id,
+            public_name: &model.public_name,
+            display_name: &model.display_name,
+            description: &model.description,
+            provider: &model.provider,
+            paths: paths.map(PathLimits::from).collect(),
+        };
+        let mut buf = if at == 0 { Vec::new() } else { vec![b','] };
+        serde_json::to_writer(&mut buf, &entry)?;
+        Ok(Bytes::from(buf))
     });
-    Json(models.collect::<Vec<_>>()).into_response()
+    json_pieces(
+        iter::once(Ok(Bytes::from_static(b"[")))
+            .chain(items)
+            .chain(iter::once(Ok(Bytes::from_static(b"]")))),
+    )
 }
 
 async fn my_usage(
