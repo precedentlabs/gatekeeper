@@ -39,7 +39,8 @@ use crate::{
 
 pub use crate::snapshot::{Globals, Snapshot};
 
-/// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
+/// Usage reports and lists of a user's monthly limits at once. One can take half a second, and any
+/// key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
 /// The same for all realms together.
 const MAX_ALL_REPORTS: usize = 8;
@@ -187,7 +188,7 @@ pub struct AppState {
     pub audit: Audit,
     pub conns: Arc<Conns>,
     /// A usage report holds a permit until it has left the blocking pool, which logins and
-    /// [`Self::reload`] need too.
+    /// [`Self::reload`] need too, and a list of a user's monthly limits until it is worked out.
     pub reports: Arc<Semaphore>,
     /// A list asked for with a user's token, Test, or Discover holds a permit until its answer is
     /// stored or discarded. The five-minute discovery round takes none.

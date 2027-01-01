@@ -8,6 +8,7 @@ use axum::{
     extract::State,
     routing::{get, post, put},
 };
+use foldhash::HashSet;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +17,7 @@ use crate::{
     discovery::user_lists::{self, Outcome},
     error::ApiError,
     ssh::Identity,
-    state::{AppState, Snapshot},
+    state::AppState,
     store::user_tokens::{self, NewToken, StoredToken},
 };
 
@@ -57,9 +58,9 @@ pub(super) fn own_routes() -> Router<Arc<AppState>> {
 }
 
 impl ProviderToken {
-    fn new(stored: StoredToken, live: &Snapshot, user_id: i64) -> Self {
+    fn new(stored: StoredToken, has_access: bool) -> Self {
         Self {
-            has_access: live.has_access(user_id, stored.provider_id),
+            has_access,
             provider_id: stored.provider_id,
             provider: stored.provider,
             set_at: stored.set_at,
@@ -91,9 +92,16 @@ async fn tokens_of(state: &AppState, user_id: i64) -> Result<Vec<ProviderToken>,
         .read(move |conn| user_tokens::list(conn, &cipher, user_id))
         .await?;
     let live = state.live.load();
+    let providers: HashSet<i64> = live
+        .models_of(user_id)
+        .map(|model| model.provider_id)
+        .collect();
     let tokens = stored.into_iter();
     Ok(tokens
-        .map(|token| ProviderToken::new(token, &live, user_id))
+        .map(|token| {
+            let has_access = providers.contains(&token.provider_id);
+            ProviderToken::new(token, has_access)
+        })
         .collect())
 }
 
@@ -138,7 +146,8 @@ async fn store<R: Right>(
             .ok_or(ApiError::NotFound)
     });
     let stored = stored.await?;
-    let token = ProviderToken::new(stored, &state.live.load(), user_id);
+    let has_access = state.live.load().has_access(user_id, provider_id);
+    let token = ProviderToken::new(stored, has_access);
     Ok(Json(token))
 }
 

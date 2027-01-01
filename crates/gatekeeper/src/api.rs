@@ -153,7 +153,7 @@ pub(crate) async fn shown_models<'a>(
     let access = live
         .policy
         .describe(&state.counters, user, Timestamp::now());
-    let models = access.into_iter().filter_map(|access| {
+    let models = access.filter_map(|access| {
         // A policy grants published models only.
         let model = *published.get(&access.model)?;
         shown.shows(model).then_some((model, access.paths))

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use foldhash::HashMap;
+use foldhash::{HashMap, HashSet};
 use gk_policy::{Compiled, Engine, PolicySet};
 use jiff::tz::TimeZone;
 use rusqlite::Connection;
@@ -83,8 +83,14 @@ impl Snapshot {
 
     /// Whether a policy lets the user reach a published model of the provider.
     pub fn has_access(&self, user: i64, provider_id: i64) -> bool {
-        let mut models = self.catalog.models();
-        models.any(|model| model.provider_id == provider_id && self.policy.can_use(user, model.id))
+        self.policy.has_access(user, provider_id)
+    }
+
+    /// The published models that a policy lets the user reach.
+    pub fn models_of(&self, user: i64) -> impl Iterator<Item = &Arc<Model>> {
+        let reached: HashSet<i64> = self.policy.models(user).collect();
+        let models = self.catalog.models();
+        models.filter(move |model| reached.contains(&model.id))
     }
 
     /// The user's token for the provider of `model`: `None` when it requires none, an error when it

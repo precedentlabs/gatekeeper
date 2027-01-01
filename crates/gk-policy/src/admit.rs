@@ -47,16 +47,16 @@ impl Compiled {
         user: i64,
         model: i64,
         now: Timestamp,
-        take: impl Fn(&Path) -> Result<Result<T, Denial>, Denial>,
+        take: impl Fn(&Path<'_>) -> Result<Result<T, Denial>, Denial>,
     ) -> Result<T, Denial> {
         let mut shortest = None;
         for path in self.paths(user, model) {
-            let open = path.schedule.as_ref().map_or(Ok(()), |schedule| {
+            let open = path.schedule.map_or(Ok(()), |schedule| {
                 schedule
                     .check_open(now)
                     .map_err(|opens| Denial::OutsideWindow { opens })
             });
-            let denial = match open.and_then(|()| take(path)) {
+            let denial = match open.and_then(|()| take(&path)) {
                 Ok(answer) => return answer,
                 Err(denial) => denial,
             };

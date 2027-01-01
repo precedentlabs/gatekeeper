@@ -59,9 +59,8 @@ async fn show(
     let live = state.live.load_full();
     let user = identity.user_id;
     // Providers for which the user has to set a token first.
-    let without_token = live.catalog.models().filter(|model| {
-        live.policy.can_use(user, model.id) && live.user_token(user, model).is_err()
-    });
+    let models = live.models_of(user);
+    let without_token = models.filter(|model| live.user_token(user, model).is_err());
     let missing = without_token.map(|model| &*model.provider).collect();
     let models = api::shown_models(&state, &live, user).await;
     let now = Timestamp::now();

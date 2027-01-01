@@ -59,7 +59,7 @@ None. The pinned seams below take its place.
 |---|---|
 | `document.rs` | Serde types, used as DB JSON, API JSON and engine input |
 | `graph.rs` | `validate` |
-| `compile.rs` | `Engine`, `Compiled`, path expansion |
+| `compile.rs` | `Engine`, `Compiled`: blocks and links, from which the paths of a user are worked out when asked for |
 | `window.rs` | Time-window open/next-open |
 | `counters.rs` | `Counters`, `Permit`: running slots, RPM log and monthly use of blocks and assignments |
 | `month.rs` | `Month`, `Monthly`, `MonthlyKind`: what is limited per calendar month |
@@ -257,8 +257,9 @@ impl Compiled {
     pub fn admit(&self, c: &Counters, user: i64, model: i64, now: Timestamp) -> Result<Permit, Denial>;
     pub fn check_open(&self, user: i64, model: i64, now: Timestamp) -> Result<(), Denial>; // count_tokens
     pub fn can_use(&self, user: i64, model: i64) -> bool;
+    pub fn has_access(&self, user: i64, provider: i64) -> bool;              // to any model of it
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
-    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess<'_>>;   // borrows windows and names
+    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> impl Iterator<Item = ModelAccess<'_>>;   // one model at a time; borrows windows and names
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
@@ -1176,6 +1177,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
-| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs. Measured with 1,000 streams, 50 models and 3 limits per user (release build, 12 cores): all have looked after 40 ms, and the request that crosses the level loses at most 0.4 ms. An event that says nothing new would tell a user that someone else crossed a limit |
+| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs; but it holds a place of `reports` while it works the list out, and lets other tasks run after each model, because there can be as many paths as groups times models. Measured with 1,000 streams, 50 models and 3 limits per user (release build, 12 cores): all have looked after 40 ms, and the request that crosses the level loses at most 0.4 ms. An event that says nothing new would tell a user that someone else crossed a limit |
 
 **Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed). Limit events (R9): a=no b=yes c=yes (3 crates) d=no → refactor first (the two stored facts of a limit's row go into `Snapshot`, the event stream parser into `gk-proto`; the user agreed), then the feature; no decomposition, two units in sequence.

@@ -53,9 +53,8 @@ pub(super) async fn list(
     let user = identity.user_id;
     let shown = user_lists::shown(&state, &live, user).await;
     let mut data: Vec<_> = live
-        .catalog
-        .models()
-        .filter(|model| live.policy.can_use(user, model.id) && shown.shows(model))
+        .models_of(user)
+        .filter(|model| shown.shows(model))
         .map(|model| Listed::new(model))
         .collect();
     data.sort_unstable_by_key(|model| model.id);

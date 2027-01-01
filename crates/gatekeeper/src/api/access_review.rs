@@ -148,7 +148,6 @@ impl AccessReview {
             let last_login = used.chain(logins.get(&user.id).copied()).max();
             let access = live.policy.describe(counters, user.id, now);
             let models = access
-                .into_iter()
                 // A model may have been withdrawn since the policies were read.
                 .filter_map(|access| Some((*published.get(&access.model)?, access.paths)))
                 .flat_map(|(model, paths)| {

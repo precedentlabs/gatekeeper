@@ -339,7 +339,7 @@ impl Charge {
     }
 }
 
-impl Path {
+impl Path<'_> {
     pub(crate) fn limits(&self, user: i64, now: Timestamp) -> Limits {
         let scope = self.scope(user);
         let counted = |block| Counted::Block { block, scope };
@@ -350,7 +350,7 @@ impl Path {
             monthly: self.monthly.map(|cap| {
                 cap.map(|cap| Charge {
                     of: counted(cap.block),
-                    month: *month.get_or_insert_with(|| Month::of(now, &self.zone)),
+                    month: *month.get_or_insert_with(|| Month::of(now, self.zone)),
                     max: Some(cap.max),
                 })
             }),
@@ -469,7 +469,7 @@ impl Counters {
     /// neither. The outer error is a refusal by the path, the inner one by the assignment.
     pub(crate) fn take(
         &self,
-        path: &Path,
+        path: &Path<'_>,
         user: i64,
         assigned: Option<&Assigned>,
         now: Timestamp,
@@ -482,7 +482,7 @@ impl Counters {
             let mut guards =
                 sharded.lock_limits(&own, assignment.as_ref().map(|(limits, _)| limits), true);
             if let Err(denial) =
-                take_with_guards(&mut guards, &mut own, assignment.as_mut(), &path.zone, now)?
+                take_with_guards(&mut guards, &mut own, assignment.as_mut(), path.zone, now)?
             {
                 return Ok(Err(denial));
             }
@@ -1001,8 +1001,11 @@ pub mod tests {
         let charge = *permit.charges().get(kind);
         permit.finish(one, 80);
 
-        let access = compiled.describe(&counters, 1, at(0));
-        let mut uses = access[0].paths[0].monthly.iter();
+        let access = compiled
+            .describe(&counters, 1, at(0))
+            .next()
+            .expect("a model");
+        let mut uses = access.paths[0].monthly.iter();
         let found = uses.find(|usage| usage.kind == kind);
         assert_eq!(charge, found.map(|usage| (usage.of, JANUARY)));
         assert!(found.is_none_or(|usage| usage.used == 1), "{found:?}");

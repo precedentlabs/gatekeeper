@@ -94,8 +94,12 @@ pub mod budgets {
     impl Wake for Looker {
         fn wake(self: Arc<Self>) {
             let (live, counters) = (self.state.live.load(), &self.state.counters);
-            let access = live.policy.describe(counters, self.user, Timestamp::now());
-            let limit = &access[0].paths[0].monthly[0];
+            let access = live
+                .policy
+                .describe(counters, self.user, Timestamp::now())
+                .next()
+                .expect("a model");
+            let limit = &access.paths[0].monthly[0];
             *self.seen.lock() = Some((limit.limit, limit.used));
         }
     }

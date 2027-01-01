@@ -196,7 +196,7 @@ fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<Witho
         return Vec::new();
     };
     let now = Timestamp::now();
-    // The token first: finding out about the access takes a look at every model.
+    // The token first: finding out about the access takes a look at every group of the user.
     let lacks_token = |user: &&User| {
         user.is_enabled_at(now)
             && live.user_token(user.id, model).is_err()

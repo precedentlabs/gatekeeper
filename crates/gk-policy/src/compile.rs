@@ -1,20 +1,20 @@
-//! Turns policy graphs into the paths of every user to every model.
+//! Indexes policy graphs in linear space and resolves paths on demand.
 
 use std::{
     collections::BTreeMap,
+    iter,
     num::{NonZeroU32, NonZeroU64},
-    slice,
-    sync::Arc,
 };
 
-use foldhash::{HashMap, HashMapExt as _};
+use foldhash::{HashMap, HashMapExt as _, HashSet};
 use jiff::tz::TimeZone;
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 use crate::{
     counters::Scope,
     describe::Via,
-    document::{Block, BlockSettings, Counting, Limit, Policy, PolicySet, Qos, Target, Windows},
+    document::{Block, Counting, Limit, Policy, PolicySet, Qos, Target, Windows},
     month::{Monthly, counted_budget},
     window::Schedule,
 };
@@ -24,86 +24,289 @@ pub struct Engine;
 impl Engine {
     /// The policies must follow the rules of [`validate`](crate::validate).
     pub fn compile(set: &PolicySet) -> Compiled {
-        let graphs: Vec<Graph<'_>> = set
-            .policies
-            .iter()
-            .filter(|policy| policy.enabled)
-            .map(Graph::new)
+        let enabled = || {
+            set.policies
+                .iter()
+                .filter(|policy| policy.enabled)
+                .enumerate()
+        };
+        let mut sorted: Vec<(usize, &Policy, &Block)> = enabled()
+            .flat_map(|(at, policy)| policy.blocks.iter().map(move |block| (at, policy, block)))
             .collect();
-        let mut links: Vec<Link<'_>> = graphs.iter().flat_map(Graph::links).collect();
-        links.sort_unstable_by_key(|link| (link.via, link.graph.policy.sort, link.subject.id));
+        sorted.sort_unstable_by_key(|(_, policy, block)| (policy.sort, block.id));
+        let places: HashMap<(usize, Uuid), (usize, Target)> = sorted
+            .iter()
+            .enumerate()
+            .map(|(place, &(at, _, block))| ((at, block.id), (place, block.target)))
+            .collect();
+        let mut blocks: Vec<Node> = sorted.into_iter().map(Node::new).collect();
 
-        let mut users = Users::new();
-        for link in &links {
-            grant(link, set, &mut users);
-        }
-        Compiled { users }
-    }
-}
-
-/// Adds the paths of `link`. Links from users come before those from groups.
-fn grant(link: &Link<'_>, set: &PolicySet, users: &mut Users) {
-    let members = match &link.subject.target {
-        Target::User { user_id } => slice::from_ref(user_id),
-        Target::Group { group_id } => set
-            .group_members
-            .get(group_id)
-            .map_or(&[][..], Vec::as_slice),
-        Target::Provider { .. } | Target::Model { .. } => &[],
-    };
-    let models = set
-        .published
-        .iter()
-        .filter(|&(_, &provider)| provider == link.provider_id)
-        .filter_map(|(&model, _)| Some((model, Arc::new(link.path(model)?))));
-    for (model, path) in models {
-        for &user in members {
-            let paths = users.entry(user).or_default().entry(model).or_default();
-            // Own paths replace those of groups.
-            if paths.first().is_none_or(|first| first.via == link.via) {
-                paths.push(Arc::clone(&path));
+        let mut links: HashMap<Target, Vec<Link>> = HashMap::new();
+        let edges =
+            enabled().flat_map(|(at, policy)| policy.edges.iter().map(move |edge| (at, edge)));
+        for (at, edge) in edges {
+            let (Some(&(from, source)), Some(&(to, target))) =
+                (places.get(&(at, edge.from)), places.get(&(at, edge.to)))
+            else {
+                continue;
+            };
+            if let Target::Provider { provider_id } = target {
+                links.entry(source).or_default().push(Link {
+                    provider_id,
+                    subject: from,
+                    provider: to,
+                });
+            } else if let (Target::Provider { provider_id }, Target::Model { model_id }) =
+                (source, target)
+                // It may have been withdrawn or moved since the policy was saved.
+                && set.published.get(&model_id) == Some(&provider_id)
+                && let Some(provider) = blocks.get_mut(from)
+            {
+                provider.models.push((model_id, to));
             }
         }
+        for block in &mut blocks {
+            block.models.sort_unstable();
+        }
+        let served: HashSet<i64> = set.published.values().copied().collect();
+        let reaches_a_model = |link: &Link| {
+            blocks.get(link.provider).is_some_and(|block| {
+                !block.models.is_empty() || (block.all_models && served.contains(&link.provider_id))
+            })
+        };
+        links.retain(|_, links| {
+            links.retain(reaches_a_model);
+            links.sort_unstable();
+            !links.is_empty()
+        });
+
+        let mut groups: HashMap<i64, Vec<Target>> = HashMap::new();
+        for (&group_id, members) in &set.group_members {
+            let group = Target::Group { group_id };
+            for &user in members.iter().filter(|_| links.contains_key(&group)) {
+                groups.entry(user).or_default().push(group);
+            }
+        }
+        Compiled {
+            policies: enabled().map(|(_, policy)| Source::new(policy)).collect(),
+            blocks,
+            links,
+            groups,
+            published: set.published.iter().map(|(&m, &p)| (m, p)).collect(),
+        }
     }
 }
-
-/// User id to model id to the paths in the order they are tried.
-type Users = HashMap<i64, BTreeMap<i64, Vec<Arc<Path>>>>;
 
 /// All enabled policies, ready to decide.
 pub struct Compiled {
-    users: Users,
+    policies: Vec<Source>,
+    /// By `sort` of the policy, then id: the order in which subjects are tried.
+    blocks: Vec<Node>,
+    /// The links of each subject that reach a published model, in order.
+    links: HashMap<Target, Vec<Link>>,
+    /// The groups of each user that have such a link.
+    groups: HashMap<i64, Vec<Target>>,
+    /// Published model to provider, ascending.
+    published: BTreeMap<i64, i64>,
+}
+
+struct Source {
+    name: Box<str>,
+    zone: TimeZone,
+}
+
+impl Source {
+    fn new(policy: &Policy) -> Self {
+        Self {
+            name: policy.name.as_str().into(),
+            // A saved policy has a known zone. Should it be gone, the limits still hold.
+            zone: TimeZone::get(&policy.timezone).unwrap_or(TimeZone::UTC),
+        }
+    }
+}
+
+/// A linked subject and provider block, as places in `Compiled::blocks`. Those to one provider are
+/// ordered as they are tried.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Link {
+    provider_id: i64,
+    subject: usize,
+    provider: usize,
+}
+
+/// A block with its settings resolved.
+struct Node {
+    id: Uuid,
+    policy: usize,
+    via: Via,
+    /// The group, if `counting` is shared.
+    shared_by: Option<i64>,
+    all_models: bool,
+    /// Of a provider block: the published models that are linked to it, ascending, each with the
+    /// place of its block.
+    models: Vec<(i64, usize)>,
+    rpm: Option<Limit>,
+    concurrency: Option<Limit>,
+    monthly: Monthly<Option<Limit<NonZeroU64>>>,
+    qos: Option<Qos>,
+    /// `None` inherits.
+    windows: Option<Opening>,
+}
+
+enum Opening {
+    Any,
+    Only(Schedule),
+}
+
+impl Node {
+    fn new((at, policy, block): (usize, &Policy, &Block)) -> Self {
+        let settings = &block.settings;
+        let (via, shared_by) = match block.target {
+            Target::Group { group_id } => {
+                let is_shared = settings.counting == Counting::Shared;
+                (Via::Group, is_shared.then_some(group_id))
+            }
+            _ => (Via::User, None),
+        };
+        Self {
+            id: block.id,
+            policy: at,
+            via,
+            shared_by,
+            all_models: settings.all_models,
+            models: Vec::new(),
+            rpm: settings.rpm,
+            concurrency: settings.concurrency,
+            monthly: Monthly {
+                budget: settings.budget,
+                tokens_in: settings.tokens_in,
+                tokens_out: settings.tokens_out,
+            },
+            qos: settings.qos,
+            windows: settings.windows.as_ref().map(|windows| match windows {
+                Windows::Any => Opening::Any,
+                Windows::Only(list) => Opening::Only(Schedule::new(list, &policy.timezone)),
+            }),
+        }
+    }
 }
 
 impl Compiled {
     pub fn can_use(&self, user: i64, model: i64) -> bool {
-        !self.paths(user, model).is_empty()
+        self.paths(user, model).next().is_some()
+    }
+
+    /// Whether the user has a path to any model of the provider.
+    pub fn has_access(&self, user: i64, provider: i64) -> bool {
+        self.subjects(user)
+            .any(|subject| self.links_of(subject, provider).next().is_some())
     }
 
     /// The models the user has a path to, in ascending order.
+    ///
+    /// Takes as long as there are links of the user, models under their provider blocks and
+    /// published models, in sum. To ask [`Self::can_use`] for each model would take their product.
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_ {
-        self.model_paths(user).map(|(model, _)| model)
-    }
-
-    pub(crate) fn paths(&self, user: i64, model: i64) -> &[Arc<Path>] {
-        self.users
-            .get(&user)
-            .and_then(|models| models.get(&model))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn model_paths(&self, user: i64) -> impl Iterator<Item = (i64, &[Arc<Path>])> {
-        self.users
-            .get(&user)
-            .into_iter()
+        // Many links may share a block.
+        let blocks: HashSet<(i64, usize)> = self
+            .subjects(user)
+            .filter_map(|subject| self.links.get(&subject))
             .flatten()
-            .map(|(&model, paths)| (model, paths.as_slice()))
+            .map(|link| (link.provider_id, link.provider))
+            .collect();
+        let (mut providers, mut models) = (HashSet::default(), HashSet::default());
+        for (provider_id, place) in blocks {
+            if let Some(block) = self.blocks.get(place) {
+                providers.extend(block.all_models.then_some(provider_id));
+                models.extend(block.models.iter().map(|&(model, _)| model));
+            }
+        }
+        let published = self.published.iter();
+        published
+            .filter(move |&(model, provider)| {
+                providers.contains(provider) || models.contains(model)
+            })
+            .map(|(&model, _)| model)
+    }
+
+    /// In the order they are tried. Own paths replace those of groups, per model.
+    pub(crate) fn paths(&self, user: i64, model: i64) -> impl Iterator<Item = Path<'_>> {
+        let mut links = SmallVec::<[Link; 16]>::new();
+        if let Some(&provider) = self.published.get(&model) {
+            let mut found = self.subjects(user).map(|subject| {
+                let links = self.links_of(subject, provider);
+                links.filter(|&link| self.granted_by(link, model).is_some())
+            });
+            links.extend(found.next().into_iter().flatten());
+            if links.is_empty() {
+                links.extend(found.flatten());
+                links.sort_unstable();
+            }
+        }
+        links
+            .into_iter()
+            .filter_map(move |link| self.path(link, model))
+    }
+
+    /// The user and then the groups of the user.
+    fn subjects(&self, user: i64) -> impl Iterator<Item = Target> + '_ {
+        let groups = self.groups.get(&user).into_iter().flatten();
+        iter::once(Target::User { user_id: user }).chain(groups.copied())
+    }
+
+    /// The links of `subject` to blocks of `provider`, in order.
+    fn links_of(&self, subject: Target, provider: i64) -> impl Iterator<Item = Link> + '_ {
+        let links = self.links.get(&subject).map_or(&[][..], Vec::as_slice);
+        let first = links.partition_point(|link| link.provider_id < provider);
+        let links = links.iter().skip(first).copied();
+        links.take_while(move |link| link.provider_id == provider)
+    }
+
+    /// The model block and the provider block of `link`, if it reaches `model`.
+    fn granted_by(&self, link: Link, model: i64) -> Option<(Option<&Node>, &Node)> {
+        let provider = self.blocks.get(link.provider)?;
+        let models = &provider.models;
+        let named = models.binary_search_by_key(&model, |&(model, _)| model);
+        let model_block = named.ok().and_then(|at| self.blocks.get(models.get(at)?.1));
+        (model_block.is_some() || provider.all_models).then_some((model_block, provider))
+    }
+
+    fn path(&self, link: Link, model: i64) -> Option<Path<'_>> {
+        let (model_block, provider) = self.granted_by(link, model)?;
+        let subject = self.blocks.get(link.subject)?;
+        let policy = self.policies.get(subject.policy)?;
+        // Nearest to the model first.
+        let nearest = [model_block, Some(provider), Some(subject)];
+        let blocks = || nearest.into_iter().flatten();
+        let budget = cap(blocks(), |node| node.monthly.budget);
+        Some(Path {
+            policy: &policy.name,
+            granted_by: model_block.unwrap_or(provider).id,
+            via: subject.via,
+            shared_by: subject.shared_by,
+            rpm: cap(blocks(), |node| node.rpm),
+            concurrency: cap(blocks(), |node| node.concurrency),
+            monthly: Monthly {
+                budget: budget.map(|cap| Cap {
+                    max: counted_budget(cap.max),
+                    ..cap
+                }),
+                tokens_in: cap(blocks(), |node| node.monthly.tokens_in),
+                tokens_out: cap(blocks(), |node| node.monthly.tokens_out),
+            },
+            zone: &policy.zone,
+            schedule: match blocks().find_map(|node| node.windows.as_ref()) {
+                Some(Opening::Only(schedule)) => Some(schedule),
+                Some(Opening::Any) | None => None,
+            },
+            qos: blocks().find_map(|node| node.qos).unwrap_or_default(),
+        })
     }
 }
 
 /// One way from a subject to a model, with the limits that apply on it.
-pub(crate) struct Path {
-    pub(crate) policy: Arc<str>,
+pub(crate) struct Path<'a> {
+    pub(crate) policy: &'a str,
     /// The linked model block, or the provider block that covers all models.
     pub(crate) granted_by: Uuid,
     pub(crate) via: Via,
@@ -114,13 +317,13 @@ pub(crate) struct Path {
     /// The budget in nano-USD.
     pub(crate) monthly: Monthly<Option<Cap<NonZeroU64>>>,
     /// In which the policy's months begin.
-    pub(crate) zone: TimeZone,
+    pub(crate) zone: &'a TimeZone,
     /// `None` is always open.
-    pub(crate) schedule: Option<Arc<Schedule>>,
+    pub(crate) schedule: Option<&'a Schedule>,
     pub(crate) qos: Qos,
 }
 
-impl Path {
+impl Path<'_> {
     /// Whose requests share the counters of this path with those of `user`.
     pub(crate) fn scope(&self, user: i64) -> Scope {
         self.shared_by.map_or(Scope::User(user), Scope::Group)
@@ -134,141 +337,12 @@ pub(crate) struct Cap<N = NonZeroU32> {
     pub(crate) max: N,
 }
 
-/// A policy with lookups.
-struct Graph<'a> {
-    policy: &'a Policy,
-    name: Arc<str>,
-    zone: TimeZone,
-    blocks: HashMap<Uuid, &'a Block>,
-    /// Model blocks by the provider block they are linked to and their model.
-    models: HashMap<(Uuid, i64), &'a Block>,
-    /// Of every block that sets windows; `None` is always open.
-    schedules: HashMap<Uuid, Option<Arc<Schedule>>>,
-}
-
-impl<'a> Graph<'a> {
-    fn new(policy: &'a Policy) -> Self {
-        let blocks: HashMap<_, _> = policy
-            .blocks
-            .iter()
-            .map(|block| (block.id, block))
-            .collect();
-        let models = policy
-            .edges
-            .iter()
-            .filter_map(|edge| {
-                let block = *blocks.get(&edge.to)?;
-                match block.target {
-                    Target::Model { model_id } => Some(((edge.from, model_id), block)),
-                    _ => None,
-                }
-            })
-            .collect();
-        let schedules = policy
-            .blocks
-            .iter()
-            .filter_map(|block| {
-                let schedule = match block.settings.windows.as_ref()? {
-                    Windows::Any => None,
-                    Windows::Only(windows) => {
-                        Some(Arc::new(Schedule::new(windows, &policy.timezone)))
-                    }
-                };
-                Some((block.id, schedule))
-            })
-            .collect();
-        Self {
-            policy,
-            name: Arc::from(policy.name.as_str()),
-            // A saved policy has a known zone. Should it be gone, the limits still hold.
-            zone: TimeZone::get(&policy.timezone).unwrap_or(TimeZone::UTC),
-            blocks,
-            models,
-            schedules,
-        }
-    }
-
-    fn links(&self) -> impl Iterator<Item = Link<'_>> {
-        self.policy.edges.iter().filter_map(|edge| {
-            let subject = *self.blocks.get(&edge.from)?;
-            let provider = *self.blocks.get(&edge.to)?;
-            let Target::Provider { provider_id } = provider.target else {
-                return None;
-            };
-            Some(Link {
-                graph: self,
-                subject,
-                via: match subject.target {
-                    Target::Group { .. } => Via::Group,
-                    _ => Via::User,
-                },
-                provider,
-                provider_id,
-            })
-        })
-    }
-}
-
-/// A subject linked to a provider block.
-struct Link<'a> {
-    graph: &'a Graph<'a>,
-    subject: &'a Block,
-    via: Via,
-    provider: &'a Block,
-    provider_id: i64,
-}
-
-impl Link<'_> {
-    /// `None` if the link does not reach `model`, a model of its provider.
-    fn path(&self, model: i64) -> Option<Path> {
-        let model_block = self.graph.models.get(&(self.provider.id, model)).copied();
-        if model_block.is_none() && !self.provider.settings.all_models {
-            return None;
-        }
-        // Nearest to the model first.
-        let nearest = [model_block, Some(self.provider), Some(self.subject)];
-        let blocks = || nearest.iter().copied().flatten();
-        let budget = cap(blocks(), |settings| settings.budget).map(|cap| Cap {
-            max: counted_budget(cap.max),
-            ..cap
-        });
-        Some(Path {
-            policy: Arc::clone(&self.graph.name),
-            granted_by: model_block.unwrap_or(self.provider).id,
-            via: self.via,
-            shared_by: match self.subject.target {
-                Target::Group { group_id }
-                    if self.subject.settings.counting == Counting::Shared =>
-                {
-                    Some(group_id)
-                }
-                _ => None,
-            },
-            rpm: cap(blocks(), |settings| settings.rpm),
-            concurrency: cap(blocks(), |settings| settings.concurrency),
-            monthly: Monthly {
-                budget,
-                tokens_in: cap(blocks(), |settings| settings.tokens_in),
-                tokens_out: cap(blocks(), |settings| settings.tokens_out),
-            },
-            zone: self.graph.zone.clone(),
-            schedule: blocks()
-                .find_map(|block| self.graph.schedules.get(&block.id))
-                .cloned()
-                .flatten(),
-            qos: blocks()
-                .find_map(|block| block.settings.qos)
-                .unwrap_or_default(),
-        })
-    }
-}
-
 /// The limit of the first of `blocks` that sets it.
 fn cap<'a, N>(
-    mut blocks: impl Iterator<Item = &'a Block>,
-    limit: impl Fn(&BlockSettings) -> Option<Limit<N>>,
+    mut blocks: impl Iterator<Item = &'a Node>,
+    limit: impl Fn(&Node) -> Option<Limit<N>>,
 ) -> Option<Cap<N>> {
-    let (block, limit) = blocks.find_map(|block| Some((block.id, limit(&block.settings)?)))?;
+    let (block, limit) = blocks.find_map(|node| Some((node.id, limit(node)?)))?;
     limit.max().map(|max| Cap { block, max })
 }
 
@@ -303,8 +377,13 @@ pub mod tests {
     }
 
     /// Moves the policy to `sort` and its block ids up by `first_id`, to use it next to another.
-    pub fn placed(mut policy: Policy, sort: i64, first_id: u128) -> Policy {
-        let moved = |id: Uuid| Uuid::from_u128(id.as_u128() + first_id);
+    pub fn placed(policy: Policy, sort: i64, first_id: u128) -> Policy {
+        renumbered(policy, sort, |id| id + first_id)
+    }
+
+    /// Moves the policy to `sort` and gives its blocks other ids.
+    pub fn renumbered(mut policy: Policy, sort: i64, new: impl Fn(u128) -> u128) -> Policy {
+        let moved = |id: Uuid| Uuid::from_u128(new(id.as_u128()));
         policy.sort = sort;
         for block in &mut policy.blocks {
             block.id = moved(block.id);
@@ -405,6 +484,10 @@ pub mod tests {
                     .filter(|&model| compiled.can_use(user, model))
                     .collect();
                 assert_eq!(usable, expected, "{case}, user {user}");
+                let providers = [10, 20].map(|provider| compiled.has_access(user, provider));
+                let of_models = [[100, 101], [200, 200]]
+                    .map(|models| models.iter().any(|model| expected.contains(model)));
+                assert_eq!(providers, of_models, "{case}, user {user}");
             }
         }
     }
@@ -415,13 +498,63 @@ pub mod tests {
         disabled.enabled = false;
         assert!(!compile(vec![disabled]).can_use(1, 100));
 
-        let mut set = PolicySet {
-            policies: vec![direct(ALICE, GPT)],
-            published: HashMap::from_iter([(100, 10)]),
-            ..PolicySet::default()
-        };
-        assert!(Engine::compile(&set).can_use(1, 100));
-        set.published.clear();
-        assert!(!Engine::compile(&set).can_use(1, 100));
+        for (case, published, expected) in [
+            ("published", &[(100, 10)][..], &[100][..]),
+            ("withdrawn", &[], &[]),
+            ("moved to another provider", &[(100, 20)], &[]),
+        ] {
+            let mut by_block = direct(ALICE, GPT);
+            for all_models in [false, true] {
+                by_block.blocks[1].settings.all_models = all_models;
+                let compiled = Engine::compile(&PolicySet {
+                    policies: vec![by_block.clone()],
+                    published: published.iter().copied().collect(),
+                    ..PolicySet::default()
+                });
+                let case = format!("{case}, all models: {all_models}");
+                assert_eq!(compiled.models(1).collect::<Vec<_>>(), expected, "{case}");
+                assert_eq!(compiled.can_use(1, 100), !expected.is_empty(), "{case}");
+                assert_eq!(compiled.has_access(1, 10), !expected.is_empty(), "{case}");
+                assert!(!compiled.has_access(1, 20), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_kept_grows_with_the_sum_of_what_is_stored_not_the_product() {
+        const MANY: i64 = 100;
+        let published: HashMap<i64, i64> = (1..=MANY).map(|model| (model, 10)).collect();
+        for all_models in [true, false] {
+            // In each of ten policies all groups and, one way or the other, all models.
+            let groups = (1..=MANY).map(|group_id| Target::Group { group_id });
+            let models = (1..=MANY).map(|model_id| Target::Model { model_id });
+            let models = models.filter(|_| !all_models);
+            let targets: Vec<_> = iter::once(OPENAI).chain(groups).chain(models).collect();
+            let edges: Vec<_> = (1..)
+                .zip(&targets[1..])
+                .map(|(at, target)| match target {
+                    Target::Group { .. } => (at, 0),
+                    _ => (0, at),
+                })
+                .collect();
+            let mut policy = policy(&targets, &edges);
+            policy.blocks[0].settings.all_models = all_models;
+            let policies = (0..10).map(|at| placed(policy.clone(), 0, at * 1000));
+            let compiled = Engine::compile(&PolicySet {
+                policies: policies.collect(),
+                group_members: (1..=MANY).map(|group| (group, vec![1, 2])).collect(),
+                published: published.clone(),
+            });
+
+            let stored = 10 * (1 + targets.len() + edges.len()) + 2 * 100 + published.len();
+            let of_blocks = |block: &Node| 1 + block.models.len();
+            let kept = compiled.policies.len()
+                + compiled.blocks.iter().map(of_blocks).sum::<usize>()
+                + compiled.links.values().map(Vec::len).sum::<usize>()
+                + compiled.groups.values().map(Vec::len).sum::<usize>()
+                + compiled.published.len();
+            assert_eq!(kept, stored, "all models: {all_models}");
+            assert_eq!(compiled.models(1).count(), published.len());
+        }
     }
 }

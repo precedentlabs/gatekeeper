@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - FreeBSD `deploy.sh`: code that runs in the build jail can no longer reach root's terminal or environment, or choose where a file of the host is written.
 - An error that the provider of a global model reports inside an answer with status 200, streamed or not, no longer shows the provider's text. Answers over 1 MiB pass unchanged.
 - Endpoints whose names take long to look up can no longer hold up logins and databases: at most 64 names of endpoints limited to public addresses are looked up at once.
+- Large policy sets with many groups and models no longer exhaust the server's memory or hold up its start.
 
 ## [0.3.5] - 2026-12-31
 

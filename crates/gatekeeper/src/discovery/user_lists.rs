@@ -179,8 +179,7 @@ impl Shown<'_> {
 /// Waits at most [`TIMEOUT`] for all that are not kept; a later one is unknown here. A request
 /// already sent goes on and is kept for the next answers, one still waiting is not sent.
 pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> Shown<'a> {
-    let models = live.catalog.models();
-    let models = models.filter(|model| live.policy.can_use(user, model.id));
+    let models = live.models_of(user);
     let models = models.filter_map(|model| Some((&**model, live.user_token(user, model).ok()??)));
     let mut lists = HashMap::default();
     let mut missing = Vec::new();

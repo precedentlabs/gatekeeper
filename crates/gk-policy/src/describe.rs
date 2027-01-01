@@ -40,9 +40,8 @@ pub struct PathAccess<'a> {
     pub opens: Option<ZonedDateTime>,
 }
 
-/// Whether the user is named by the policy or is in a group that is. Ordered: a user's own paths
-/// come first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// Whether the user is named by the policy or is in a group that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Via {
     User,
@@ -84,17 +83,21 @@ impl Assigned {
 }
 
 impl Compiled {
-    /// Every model the user has a path to, by ascending id.
-    pub fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess<'_>> {
-        self.model_paths(user)
-            .map(|(model, paths)| ModelAccess {
+    /// Every model the user has a path to, by ascending id. Each is worked out when it is asked for.
+    pub fn describe<'a, 'b>(
+        &'a self,
+        counters: &'b Counters,
+        user: i64,
+        now: Timestamp,
+    ) -> impl Iterator<Item = ModelAccess<'a>> + use<'a, 'b> {
+        self.models(user).map(move |model| {
+            let paths = self.paths(user, model);
+            let paths = paths.map(|path| path.describe(counters, user, now));
+            ModelAccess {
                 model,
-                paths: paths
-                    .iter()
-                    .map(|path| path.describe(counters, user, now))
-                    .collect(),
-            })
-            .collect()
+                paths: paths.collect(),
+            }
+        })
     }
 }
 
@@ -127,13 +130,13 @@ impl Limits {
     }
 }
 
-impl Path {
-    fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> PathAccess<'_> {
-        let schedule = self.schedule.as_deref();
+impl<'a> Path<'a> {
+    fn describe(&self, counters: &Counters, user: i64, now: Timestamp) -> PathAccess<'a> {
+        let schedule = self.schedule;
         let open = schedule.map_or(Ok(()), |schedule| schedule.check_open(now));
-        let used = self.limits(user, now).describe(counters, &self.zone, now);
+        let used = self.limits(user, now).describe(counters, self.zone, now);
         PathAccess {
-            policy: &self.policy,
+            policy: self.policy,
             block: self.granted_by,
             via: self.via,
             rpm: used.rpm,
@@ -151,11 +154,16 @@ impl Path {
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
+    use foldhash::HashMap;
+
     use super::*;
     use crate::{
-        compile::tests::{OPS, at, compile, direct, max, monthly_max, placed},
+        compile::{
+            Engine,
+            tests::{OPS, at, compile, direct, max, monthly_max, placed, renumbered},
+        },
         counters::tests::{assigned_without_limits, spent},
-        document::{Limit, Window, Windows},
+        document::{Limit, PolicySet, Target, Window, Windows},
         graph::tests::{ALICE, GPT, GPT_MINI, OPENAI, TEAM, policy},
         month::Monthly,
     };
@@ -268,7 +276,10 @@ mod tests {
                          Normal windows - open true opens -"
             .to_owned();
 
-        let alice = |second| lines(&compiled.describe(&counters, 1, at(second)));
+        let alice = |second| {
+            let access: Vec<_> = compiled.describe(&counters, 1, at(second)).collect();
+            lines(&access)
+        };
         let [team, ops] = gpt("2/10", "1/4", &month(1, 1200, 20));
         assert_eq!(alice(1), [team, ops, mini_own.as_str().to_owned()]);
         let [team, ops] = gpt("1/10", "1/4", &month(1, 1200, 20));
@@ -279,8 +290,11 @@ mod tests {
         );
 
         // The month has turned: nothing of it is used yet.
-        let february = compiled.describe(&counters, 1, at(28 * 86_400));
-        let shown = february[0].paths[0].monthly.iter();
+        let february = compiled
+            .describe(&counters, 1, at(28 * 86_400))
+            .next()
+            .expect("a model");
+        let shown = february.paths[0].monthly.iter();
         let shown: Vec<_> = shown
             .map(|usage| (usage.used, usage.resets.date().to_string()))
             .collect();
@@ -288,11 +302,9 @@ mod tests {
 
         // Counted per member.
         let [team, ops] = gpt("0/10", "0/4", &month(2, 0, 0));
-        assert_eq!(
-            lines(&compiled.describe(&counters, 2, at(1))),
-            [team, ops, mini_team]
-        );
-        assert!(compiled.describe(&counters, 3, at(1)).is_empty());
+        let bob: Vec<_> = compiled.describe(&counters, 2, at(1)).collect();
+        assert_eq!(lines(&bob), [team, ops, mini_team]);
+        assert!(compiled.describe(&counters, 3, at(1)).next().is_none());
     }
 
     #[test]
@@ -335,5 +347,60 @@ mod tests {
         assert_eq!(shown(&limited).0, [Some((2, 10)), Some((0, 4))]);
         // It is still counted.
         assert_eq!(shown(&assigned_without_limits()), ([None; 2], vec![]));
+    }
+
+    #[test]
+    fn paths_are_tried_by_sort_and_then_by_the_id_of_the_subject_block() {
+        // Twelve groups in each of three policies, each with a provider block of its own. Later
+        // groups have lower ids, and the ids of the policies with the same `sort` alternate.
+        let targets: Vec<_> = (1..=12)
+            .rev()
+            .flat_map(|group_id| [Target::Group { group_id }, OPENAI])
+            .collect();
+        let edges: Vec<_> = (0..12).map(|at| (2 * at, 2 * at + 1)).collect();
+        let (mut policies, mut order) = (Vec::new(), Vec::new());
+        for (at, sort) in (0..).zip([1, 0, 1]) {
+            let mut policy = renumbered(policy(&targets, &edges), sort, |id| 3 * id + at);
+            for pair in policy.blocks.as_chunks_mut::<2>().0 {
+                pair[1].settings.all_models = true;
+                order.push((sort, pair[0].id, pair[0].target, pair[1].id.as_u128()));
+            }
+            policies.push(policy);
+        }
+        order.sort_unstable_by_key(|&(sort, id, ..)| (sort, id));
+        // User 3 is also named itself, for one model.
+        let own = Target::User { user_id: 3 };
+        policies.extend([500, 400].map(|first_id| placed(direct(own, GPT), 5, first_id)));
+        let members = |group: i64| match group {
+            3 | 9 => vec![1, 2, 3],
+            _ => vec![2, 3],
+        };
+        let compiled = Engine::compile(&PolicySet {
+            policies,
+            group_members: (1..=12).map(|group| (group, members(group))).collect(),
+            published: HashMap::from_iter([(100, 10), (101, 10)]),
+        });
+
+        let of_groups = |groups: &[i64]| -> Vec<u128> {
+            let of =
+                |target| matches!(target, Target::Group { group_id } if groups.contains(&group_id));
+            let paths = order.iter().filter(|&&(_, _, target, _)| of(target));
+            paths.map(|&(.., block)| block).collect()
+        };
+        let counters = Counters::default();
+        let all: Vec<_> = (1..=12).collect();
+        for (case, user, expected) in [
+            ("2 groups", 1, [of_groups(&[3, 9]), of_groups(&[3, 9])]),
+            ("12 groups", 2, [of_groups(&all), of_groups(&all)]),
+            (
+                "own paths to one model",
+                3,
+                [vec![402, 502], of_groups(&all)],
+            ),
+        ] {
+            let access = compiled.describe(&counters, user, at(0));
+            let paths = access.map(|model| model.paths.iter().map(|p| p.block.as_u128()).collect());
+            assert_eq!(paths.collect::<Vec<Vec<_>>>(), expected, "{case}");
+        }
     }
 }
