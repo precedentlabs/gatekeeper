@@ -25,15 +25,13 @@ export function StartOnLogin() {
   }
 
   return (
-    <footer className="border-t bg-sidebar px-6 py-3 max-sm:px-4">
-      <label className="mx-auto flex max-w-168 cursor-pointer items-center gap-2.5">
-        <Switch
-          checked={enabled ?? false}
-          disabled={enabled === undefined}
-          onCheckedChange={(next) => void change(next)}
-        />
-        Start GateKeeper in the tray when you log in
-      </label>
-    </footer>
+    <label className="flex cursor-pointer items-center gap-2.5">
+      <Switch
+        checked={enabled ?? false}
+        disabled={enabled === undefined}
+        onCheckedChange={(next) => void change(next)}
+      />
+      Start GateKeeper in the tray when you log in
+    </label>
   );
 }

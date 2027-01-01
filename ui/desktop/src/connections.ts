@@ -2,6 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { backend, type Connection, type Status } from "./backend";
 
+export function isActive(status: Status): boolean {
+  return status.state !== "disconnected" && status.state !== "failed";
+}
+
 /** The saved connections with their live states, and which of them ask for a passphrase. */
 export function useConnections() {
   const [saved, setSaved] = useState<Connection[]>();
@@ -23,7 +27,7 @@ export function useConnections() {
   }, []);
 
   useEffect(() => {
-    let isActive = true;
+    let isMounted = true;
     let stop: (() => void) | undefined;
 
     function ask(status: Status) {
@@ -36,10 +40,10 @@ export function useConnections() {
         setEvents((events) => ({ ...events, [status.id]: status }));
         ask(status);
       });
-      if (!isActive) return unlisten();
+      if (!isMounted) return unlisten();
       stop = unlisten;
       // After listening, so that no change falls in between.
-      for (const { status } of await reload()) if (isActive) ask(status);
+      for (const { status } of await reload()) if (isMounted) ask(status);
     }
 
     void follow();
@@ -47,7 +51,7 @@ export function useConnections() {
     const onFocus = () => void reload();
     window.addEventListener("focus", onFocus);
     return () => {
-      isActive = false;
+      isMounted = false;
       stop?.();
       window.removeEventListener("focus", onFocus);
     };

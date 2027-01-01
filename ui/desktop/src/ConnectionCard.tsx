@@ -14,6 +14,7 @@ import { Bot, Ellipsis, ExternalLink } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { backend, type Connection, type Failure, sentence, type Status } from "./backend";
+import { isActive } from "./connections";
 import { Notice } from "./Notice";
 
 const LOOKS: Record<Status["state"], { label: string; dot: string }> = {
@@ -96,7 +97,7 @@ export function ConnectionCard({ connection, onEdit, onDelete }: ConnectionCardP
   const { label, dot } = LOOKS[status.state];
   const countdown = useCountdown(status);
   const server = `${profile.server_host}:${profile.server_port}`;
-  const isActive = status.state !== "disconnected" && status.state !== "failed";
+  const active = isActive(status);
   const isSuspicious = status.state === "failed" && status.cause === "host_key_changed";
 
   const run = (action: Promise<unknown>) => {
@@ -129,14 +130,14 @@ export function ConnectionCard({ connection, onEdit, onDelete }: ConnectionCardP
           </p>
         </div>
         <Button
-          variant={isActive || isSuspicious ? "default" : "primary"}
+          variant={active || isSuspicious ? "default" : "primary"}
           onClick={(event) => {
             // The label has changed by the second click of a double click, which would undo the first.
             if (event.detail > 1) return;
-            run(isActive ? backend.disconnect(id) : backend.connect(id, null, false));
+            run(active ? backend.disconnect(id) : backend.connect(id, null, false));
           }}
         >
-          {isActive ? "Disconnect" : "Connect"}
+          {active ? "Disconnect" : "Connect"}
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>

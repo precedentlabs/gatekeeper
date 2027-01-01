@@ -72,9 +72,32 @@ export type PassphraseChange =
 
 export type PassphraseStorage = "not_needed" | "asked" | "remembered";
 
+export type UpdateInfo = { version: string; notes: string | null; date: string | null; can_install: boolean };
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "uptodate"
+  | "error"
+  | "downloading"
+  | "restarting";
+export type UpdaterSnapshot = {
+  current_version: string;
+  phase: UpdaterPhase;
+  update: UpdateInfo | null;
+  error: string | null;
+  auto_check: boolean;
+  skipped_version: string | null;
+};
+export type UpdateProgress = { downloaded: number; total: number | null };
+export type OpenUpdateDialog = { check: boolean };
+
 export type Bridge = {
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
   onStatus: (listener: (status: Status) => void) => Promise<() => void>;
+  onUpdateState: (listener: (snapshot: UpdaterSnapshot) => void) => Promise<() => void>;
+  onUpdateProgress: (listener: (progress: UpdateProgress) => void) => Promise<() => void>;
+  onOpenUpdateDialog: (listener: (payload: OpenUpdateDialog) => void) => Promise<() => void>;
   autostart: Pick<typeof autostart, "isEnabled" | "enable" | "disable">;
 };
 
@@ -83,9 +106,14 @@ async function loadBridge(): Promise<Bridge> {
   if (import.meta.env.DEV && import.meta.env.VITE_FIXTURES === "1") {
     return (await import("./fixtures")).bridge;
   }
+  const on = <T>(name: string) => (listener: (payload: T) => void) =>
+    listen<T>(name, (event) => listener(event.payload));
   return {
     invoke,
-    onStatus: (listener) => listen<Status>("tunnel-status", (event) => listener(event.payload)),
+    onStatus: on<Status>("tunnel-status"),
+    onUpdateState: on<UpdaterSnapshot>("update-state"),
+    onUpdateProgress: on<UpdateProgress>("update-progress"),
+    onOpenUpdateDialog: on<OpenUpdateDialog>("open-update-dialog"),
     autostart,
   };
 }
@@ -136,6 +164,16 @@ export const backend = {
   copyUrl: (id: string, address: "api" | "skill") => call<void>("copy_url", { id, address }),
   openDashboard: (id: string) => call<void>("open_dashboard", { id }),
   onStatus: async (listener: (status: Status) => void) => (await bridge).onStatus(listener),
+  updaterState: () => call<UpdaterSnapshot>("updater_state"),
+  checkForUpdate: () => call<UpdaterSnapshot>("check_for_update"),
+  installUpdate: () => call<void>("install_update"),
+  openReleasePage: () => call<void>("open_release_page"),
+  setAutoCheck: (enabled: boolean) => call<UpdaterSnapshot>("set_auto_check", { enabled }),
+  skipUpdate: () => call<UpdaterSnapshot>("skip_update"),
+  clearSkippedVersion: () => call<UpdaterSnapshot>("clear_skipped_version"),
+  onUpdateState: async (fn: (s: UpdaterSnapshot) => void) => (await bridge).onUpdateState(fn),
+  onUpdateProgress: async (fn: (p: UpdateProgress) => void) => (await bridge).onUpdateProgress(fn),
+  onOpenUpdateDialog: async (fn: (p: OpenUpdateDialog) => void) => (await bridge).onOpenUpdateDialog(fn),
   startsOnLogin: async () => (await bridge).autostart.isEnabled(),
   setStartsOnLogin: async (enabled: boolean) => {
     const { autostart } = await bridge;

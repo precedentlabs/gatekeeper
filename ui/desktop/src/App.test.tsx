@@ -3,7 +3,7 @@ import "@gatekeeper/shared/jsdom-stubs";
 import { Toaster, toast } from "@gatekeeper/shared/components/toast";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -15,8 +15,17 @@ import type {
   PassphraseStorage,
   Profile,
   TunnelState,
+  UpdaterSnapshot,
 } from "./backend";
 import { bridge } from "./fixtures";
+import {
+  canStartInstall,
+  formatBytes,
+  isBusy,
+  isInstalling,
+  pillVersion,
+  progressPct,
+} from "./updater";
 
 const PROFILE: Profile = {
   id: "work",
@@ -39,6 +48,20 @@ const ADMIN: Profile = {
   is_admin: true,
 };
 const SERVICE: Profile = { ...ADMIN, id: "service", name: "Gate", username: "service/anna" };
+const SNAPSHOT: UpdaterSnapshot = {
+  current_version: "0.3.6",
+  phase: "idle",
+  update: null,
+  error: null,
+  auto_check: true,
+  skipped_version: null,
+};
+const UPDATE_040 = {
+  version: "0.4.0",
+  notes: "Notes with <img src=x onerror=alert(1)> literal",
+  date: "2026-06-01T12:00:00Z",
+  can_install: true,
+};
 const INVITE: InvitePreview = {
   name: "acme",
   server_host: "gate.example",
@@ -71,6 +94,7 @@ async function start(commands: Commands, profiles: Profile[] = [], passphrase_ne
         status: { id: profile.id, passphrase_needed, state: "disconnected" },
       })),
     "plugin:autostart|is_enabled": () => false,
+    updater_state: () => SNAPSHOT,
   };
   mockIPC(
     (command, args) => {
@@ -589,4 +613,243 @@ test("the switch at the bottom turns start on login on and off", async () => {
 test("a start-on-login setting that cannot be read is explained", async () => {
   await start({ "plugin:autostart|is_enabled": () => Promise.reject("denied") });
   await screen.findByText("The system did not say whether GateKeeper starts on login.");
+});
+
+test("updater helpers compute phases, pills, progress, and byte sizes", () => {
+  expect(isInstalling("downloading")).toBe(true);
+  expect(isInstalling("restarting")).toBe(true);
+  expect(isInstalling("checking")).toBe(false);
+  expect(isBusy("checking")).toBe(true);
+  expect(isBusy("downloading")).toBe(true);
+  expect(isBusy("available")).toBe(false);
+  expect(canStartInstall({ ...SNAPSHOT, phase: "available", update: UPDATE_040 })).toBe(true);
+  expect(
+    canStartInstall({
+      ...SNAPSHOT,
+      phase: "available",
+      update: { ...UPDATE_040, can_install: false },
+    }),
+  ).toBe(false);
+  expect(canStartInstall({ ...SNAPSHOT, phase: "error", update: UPDATE_040 })).toBe(false);
+
+  expect(pillVersion(undefined)).toBeNull();
+  expect(pillVersion(SNAPSHOT)).toBeNull();
+  expect(pillVersion({ ...SNAPSHOT, update: UPDATE_040 })).toBe("0.4.0");
+  expect(pillVersion({ ...SNAPSHOT, update: UPDATE_040, skipped_version: "0.4.0" })).toBeNull();
+  expect(pillVersion({ ...SNAPSHOT, update: UPDATE_040, skipped_version: "0.3.9" })).toBe("0.4.0");
+
+  expect(progressPct(null)).toBeNull();
+  expect(progressPct({ downloaded: 10, total: null })).toBeNull();
+  expect(progressPct({ downloaded: 10, total: 0 })).toBeNull();
+  expect(progressPct({ downloaded: 50, total: 200 })).toBe(25);
+  expect(progressPct({ downloaded: 300, total: 200 })).toBe(100);
+
+  expect(formatBytes(-1)).toBe("—");
+  expect(formatBytes(Number.NaN)).toBe("—");
+  expect(formatBytes(512)).toBe("512 B");
+  expect(formatBytes(2048)).toBe("2 KB");
+  expect(formatBytes(5 * 1024 * 1024)).toBe("5.0 MB");
+});
+
+test("footer shows version and clicking it checks for updates", async () => {
+  const calls = await start({
+    check_for_update: () => ({ ...SNAPSHOT, phase: "uptodate" }),
+  });
+  await click("v0.3.6");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  within(dialog).getByText("You are on the latest version.");
+  expect(calls).toEqual([["check_for_update", {}]]);
+});
+
+test("available update shows literal notes, tunnel warning, progress, and blocks closing while installing", async () => {
+  let state: UpdaterSnapshot = { ...SNAPSHOT, phase: "available", update: UPDATE_040 };
+  const install = Promise.withResolvers<void>();
+  const calls = await start(
+    {
+      updater_state: () => state,
+      install_update: () => {
+        state = { ...state, phase: "downloading" };
+        void emit("update-state", state);
+        return install.promise;
+      },
+    },
+    [PROFILE],
+  );
+  await status({ state: "reconnecting", attempt: 1, next_in_ms: 5000 });
+
+  await click("Update available: v0.4.0");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  const pre = within(dialog).getByText(/<img src=x onerror=alert\(1\)>/);
+  expect(pre.tagName).toBe("PRE");
+  expect(dialog.querySelector("img")).toBeNull();
+  within(dialog).getByText("1 active connection");
+  within(dialog).getByText("2026-06-01");
+
+  await userEvent.click(within(dialog).getByRole("button", { name: "Install and restart" }));
+  expect(calls).toContainEqual(["install_update", {}]);
+  expect(dialog.className).toContain("[&>button[aria-label=Close]]:hidden");
+  await emit("update-progress", { downloaded: 2048, total: 4096 });
+  const bar = await within(dialog).findByRole("progressbar", { name: "Download progress" });
+  expect(bar.getAttribute("aria-valuenow")).toBe("50");
+  within(dialog).getByText("2 KB / 4 KB");
+
+  await userEvent.keyboard("{Escape}");
+  fireEvent.pointerDown(document.body);
+  expect(screen.getByRole("dialog", { name: "Updates" })).toBeTruthy();
+
+  await emit("update-state", { ...state, phase: "restarting" });
+  await within(dialog).findByText("Restarting…");
+  expect(bar.getAttribute("aria-valuenow")).toBe("100");
+  expect(bar.firstElementChild?.className).not.toContain("animate-pulse");
+  await userEvent.keyboard("{Escape}");
+  expect(screen.getByRole("dialog", { name: "Updates" })).toBeTruthy();
+  install.resolve();
+});
+
+test("install failure restores available state with inline notice and clears stale progress", async () => {
+  let state: UpdaterSnapshot = { ...SNAPSHOT, phase: "available", update: UPDATE_040 };
+  let attempt = 0;
+  await start({
+    updater_state: () => state,
+    install_update: async () => {
+      state = { ...state, phase: "downloading", error: null };
+      await emit("update-state", state);
+      if (attempt++ === 0) {
+        await emit("update-progress", { downloaded: 2048, total: 4096 });
+        state = { ...state, phase: "available", error: "checksum mismatch" };
+        await emit("update-state", state);
+        return reject("other", "checksum mismatch")();
+      }
+      return new Promise(() => {});
+    },
+  });
+  await click("Update available: v0.4.0");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  await userEvent.click(within(dialog).getByRole("button", { name: "Install and restart" }));
+  await within(dialog).findByText("Update failed");
+  within(dialog).getByText("Checksum mismatch.");
+  expect(within(dialog).queryByRole("progressbar")).toBeNull();
+  expect(dialog.className).not.toContain("[&>button[aria-label=Close]]:hidden");
+
+  await userEvent.click(within(dialog).getByRole("button", { name: "Install and restart" }));
+  await within(dialog).findByText("Starting download…");
+});
+
+test("stale initial updater_state does not overwrite a newer update-state event", async () => {
+  const initial = Promise.withResolvers<UpdaterSnapshot>();
+  await start({ updater_state: () => initial.promise });
+  await emit("update-state", { ...SNAPSHOT, phase: "available", update: UPDATE_040 });
+  await screen.findByRole("button", { name: "Update available: v0.4.0" });
+  await act(async () => initial.resolve(SNAPSHOT));
+  screen.getByRole("button", { name: "Update available: v0.4.0" });
+});
+
+test("skip failure keeps UpdateDialog open and shows error toast", async () => {
+  await start({
+    updater_state: () => ({ ...SNAPSHOT, phase: "available", update: UPDATE_040 }),
+    skip_update: reject("other", "disk full"),
+  });
+  await click("Update available: v0.4.0");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  await userEvent.click(within(dialog).getByRole("button", { name: "Skip this version" }));
+  await screen.findByText("Disk full.");
+  expect(screen.getByRole("dialog", { name: "Updates" })).toBeTruthy();
+});
+
+test("UpdateDialog suppresses PassphrasePrompt while open, but missing snapshot does not", async () => {
+  await start({ updater_state: reject("other", "unavailable") }, [PROFILE], true);
+  await screen.findByRole("dialog", { name: "Unlock Work" });
+  await emit("open-update-dialog", { check: false });
+  expect(screen.getByRole("dialog", { name: "Unlock Work" })).toBeTruthy();
+
+  await emit("update-state", { ...SNAPSHOT, phase: "available", update: UPDATE_040 });
+  await screen.findByRole("dialog", { name: "Updates" });
+  expect(screen.queryByRole("dialog", { name: "Unlock Work" })).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  await screen.findByRole("dialog", { name: "Unlock Work" });
+});
+
+test("non-ISO release date is omitted and DialogDescription excludes Check again", async () => {
+  await start({
+    updater_state: () => ({
+      ...SNAPSHOT,
+      phase: "available",
+      update: { ...UPDATE_040, date: "<img src=x onerror=alert(1)>" },
+    }),
+  });
+  await click("Update available: v0.4.0");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  expect(dialog.querySelector("img")).toBeNull();
+  expect(
+    within(dialog).getByRole("heading", { name: "v0.4.0 available" }).parentElement?.textContent,
+  ).toBe("v0.4.0 available");
+  const desc = document.getElementById(dialog.getAttribute("aria-describedby")!);
+  expect(desc?.textContent).toBe("GateKeeper v0.3.6");
+});
+
+test("fixture updater rejects install_update when no update is pending", async () => {
+  await expect(bridge.invoke("install_update")).rejects.toMatchObject({
+    message: "no update is pending — check for updates again",
+  });
+});
+
+test("notify-only update offers release page instead of install", async () => {
+  const calls = await start({
+    updater_state: () => ({
+      ...SNAPSHOT,
+      phase: "available",
+      update: { ...UPDATE_040, can_install: false },
+    }),
+  });
+  await click("Update available: v0.4.0");
+  const dialog = await screen.findByRole("dialog", { name: "Updates" });
+  expect(within(dialog).queryByRole("button", { name: "Install and restart" })).toBeNull();
+  await userEvent.click(within(dialog).getByRole("button", { name: "Open release page" }));
+  expect(calls).toEqual([["open_release_page", {}]]);
+});
+
+test("skipping hides the pill, clearing restores it, and auto-check toggles", async () => {
+  let state: UpdaterSnapshot = { ...SNAPSHOT, phase: "available", update: UPDATE_040 };
+  const calls = await start({
+    updater_state: () => state,
+    skip_update: () => (state = { ...state, skipped_version: "0.4.0" }),
+    clear_skipped_version: () => (state = { ...state, skipped_version: null }),
+    set_auto_check: ({ enabled }) => (state = { ...state, auto_check: enabled }),
+  });
+
+  await click("Update available: v0.4.0");
+  let dialog = await screen.findByRole("dialog", { name: "Updates" });
+  await userEvent.click(within(dialog).getByRole("switch", { name: "Check for updates automatically" }));
+  await userEvent.click(within(dialog).getByRole("button", { name: "Skip this version" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("button", { name: "Update available: v0.4.0" })).toBeNull();
+
+  await emit("open-update-dialog", { check: false });
+  dialog = await screen.findByRole("dialog", { name: "Updates" });
+  within(dialog).getByText("Skipped v0.4.0");
+  await userEvent.click(within(dialog).getByRole("button", { name: "Clear skipped" }));
+  await waitFor(() => expect(within(dialog).queryByText("Skipped v0.4.0")).toBeNull());
+  await userEvent.click(within(dialog).getByRole("button", { name: "Later" }));
+  await screen.findByRole("button", { name: "Update available: v0.4.0" });
+  expect(calls).toEqual([
+    ["set_auto_check", { enabled: false }],
+    ["skip_update", {}],
+    ["clear_skipped_version", {}],
+  ]);
+});
+
+test("tray open-update-dialog checks only when requested, and errors render as notices", async () => {
+  const calls = await start({
+    check_for_update: () => ({ ...SNAPSHOT, phase: "error", error: "network down" }),
+  });
+  await emit("open-update-dialog", { check: false });
+  await screen.findByRole("dialog", { name: "Updates" });
+  expect(calls).toEqual([]);
+
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  await emit("open-update-dialog", { check: true });
+  await screen.findByText("Network down.");
+  expect(calls).toEqual([["check_for_update", {}]]);
 });

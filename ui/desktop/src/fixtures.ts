@@ -10,12 +10,16 @@ import type {
   Connection,
   InvitePreview,
   NewConnection,
+  OpenUpdateDialog,
   PassphraseChange,
   PassphraseStorage,
   Profile,
   ProfileEdit,
   Status,
   TunnelState,
+  UpdateInfo,
+  UpdateProgress,
+  UpdaterSnapshot,
 } from "./backend";
 
 const params = new URLSearchParams(globalThis.location?.search);
@@ -42,6 +46,51 @@ const SAMPLES: [string, TunnelState, Partial<Profile>?][] = [
 const connections = new Map<string, Connection>();
 const remembered = new Set<string>();
 const listeners = new Set<(status: Status) => void>();
+const stateListeners = new Set<(snapshot: UpdaterSnapshot) => void>();
+const progressListeners = new Set<(progress: UpdateProgress) => void>();
+const openDialogListeners = new Set<(payload: OpenUpdateDialog) => void>();
+
+const updateMode = params.get("update");
+const sampleUpdate = (can_install: boolean): UpdateInfo => ({
+  version: "0.4.0",
+  notes: "### Fixed\n\n- Reconnect backoff after network sleep.\n- Clearer host key warnings.",
+  date: "2026-06-01T12:00:00Z",
+  can_install,
+});
+const initialUpdate =
+  updateMode === "available" || updateMode === "notify" ? sampleUpdate(updateMode === "available") : null;
+let updater: UpdaterSnapshot = {
+  current_version: "0.3.6",
+  phase: initialUpdate ? "available" : "idle",
+  update: initialUpdate,
+  error: null,
+  auto_check: true,
+  skipped_version: null,
+};
+
+function setUpdater(patch: Partial<UpdaterSnapshot>): UpdaterSnapshot {
+  updater = { ...updater, ...patch };
+  for (const listener of stateListeners) listener(updater);
+  return updater;
+}
+
+async function simulateInstall() {
+  if (updater.phase === "downloading" || updater.phase === "restarting") {
+    return fail("an update is already being installed");
+  }
+  if (!updater.update) {
+    return fail("no update is pending — check for updates again");
+  }
+  if (!updater.update.can_install) {
+    return fail("this installation cannot update itself — download the new version from the release page");
+  }
+  setUpdater({ phase: "downloading", error: null });
+  for (const downloaded of [3_000_000, 6_000_000, 9_000_000, 12_000_000]) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    for (const listener of progressListeners) listener({ downloaded, total: 12_000_000 });
+  }
+  setUpdater({ phase: "restarting" });
+}
 
 const urlOf = ({ username, bind_addr, bind_port }: Pick<Profile, "username" | "bind_addr" | "bind_port">) =>
   username.startsWith("service/") ? null : `http://${bind_addr}:${bind_port}/v1`;
@@ -198,22 +247,43 @@ function answer(command: string, args: Args): unknown {
       const edit = args as unknown as { profile: ProfileEdit; passphrase: PassphraseChange };
       return save(edit.profile, edit.passphrase);
     }
+    case "updater_state":
+      return updater;
+    case "check_for_update":
+      if (updater.phase === "downloading" || updater.phase === "restarting") {
+        return fail("an update is already being installed");
+      }
+      return initialUpdate
+        ? setUpdater({ phase: "available", update: initialUpdate, error: null })
+        : setUpdater({ phase: "uptodate", update: null, error: null });
+    case "install_update":
+      return simulateInstall();
+    case "set_auto_check":
+      return setUpdater({ auto_check: Boolean((args as unknown as { enabled: boolean }).enabled) });
+    case "skip_update":
+      return updater.update ? setUpdater({ skipped_version: updater.update.version }) : updater;
+    case "clear_skipped_version":
+      return setUpdater({ skipped_version: null });
     default:
       return;
   }
 }
 
 let startsOnLogin = false;
+const subscribe = <T>(set: Set<(value: T) => void>) => async (listener: (value: T) => void) => {
+  set.add(listener);
+  return () => set.delete(listener);
+};
 
 export const bridge: Bridge = {
   invoke: async (command, args) => {
     await new Promise((resolve) => setTimeout(resolve, 300));
     return answer(command, (args ?? {}) as Args);
   },
-  onStatus: async (listener) => {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
-  },
+  onStatus: subscribe(listeners),
+  onUpdateState: subscribe(stateListeners),
+  onUpdateProgress: subscribe(progressListeners),
+  onOpenUpdateDialog: subscribe(openDialogListeners),
   autostart: {
     isEnabled: async () => startsOnLogin,
     enable: async () => {
