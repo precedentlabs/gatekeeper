@@ -29,7 +29,7 @@ use crate::{
     error::ApiError,
     realm::Realm,
     ssh::Identity,
-    state::AppState,
+    state::{AppState, both_permits},
     store::{
         keys::{self, UserKey},
         usage_report::{Bucket, Range},
@@ -43,6 +43,9 @@ const MAX_CHANGES: usize = 20;
 /// Monthly limits of a user's paths in one answer. Each group that shares a limit of a model counts
 /// for itself, so there can be as many as groups times models.
 const MAX_LIMITS: usize = 1_000;
+
+/// How many models [`own_limits`] inspects before yielding to other tasks.
+const YIELD_BATCH: usize = 16;
 
 #[derive(Serialize)]
 struct Me<'a> {
@@ -221,7 +224,7 @@ async fn budgets(
     State(state): State<Arc<AppState>>,
     Extension(identity): Extension<Identity>,
 ) -> Result<Json<Vec<MonthlyLimit>>, ApiError> {
-    let limits = own_limits(&state, &identity, Timestamp::now());
+    let limits = own_limits(&state, &identity, Timestamp::now);
     limits.await.map(Json)
 }
 
@@ -239,7 +242,7 @@ async fn budget_events(
         async |(state, identity, mut changed, sent)| loop {
             // The signal counts as seen from here on, so one that comes during the work is not lost.
             changed.changed().await.ok()?;
-            let limits = own_limits(&state, &identity, Timestamp::now()).await.ok()?;
+            let limits = own_limits(&state, &identity, Timestamp::now).await.ok()?;
             let states = Some(states(&limits));
             if sent != states {
                 let event = Event::default().json_data(&limits);
@@ -263,19 +266,24 @@ fn states(limits: &[MonthlyLimit]) -> u64 {
 /// The first [`MAX_LIMITS`] monthly limits of the paths of the user, one for each counter, and with
 /// an admin key those of everything that is assigned to the tenant.
 ///
-/// Every path to every model may have to be looked at, so it takes a place of a report and lets
-/// other tasks run after each model.
+/// Every path to every model may have to be looked at, so it takes a place of
+/// [`AppState::limit_checks`] and [`crate::state::Shared::limit_checks`] (separate from
+/// [`usage::place`]) before reading `now`, and lets other tasks run after every [`YIELD_BATCH`]
+/// models.
 async fn own_limits(
     state: &AppState,
     identity: &Identity,
-    now: Timestamp,
+    now: impl FnOnce() -> Timestamp,
 ) -> Result<Vec<MonthlyLimit>, ApiError> {
-    let _place = usage::place(state).await?;
+    let _place = both_permits(&state.limit_checks, &state.shared.limit_checks, 1)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let now = now();
     let live = state.live.load_full();
     let mut seen = HashSet::default();
     let mut limits = Vec::new();
     let models = live.policy.describe(&state.counters, identity.user_id, now);
-    'models: for model in models {
+    'models: for (at, model) in models.enumerate() {
         for limit in model.paths.into_iter().flat_map(|path| path.monthly) {
             // A path is limited by blocks only.
             let Counted::Block { block, .. } = limit.of else {
@@ -290,7 +298,9 @@ async fn own_limits(
                 break 'models;
             }
         }
-        yield_now().await;
+        if (at + 1).is_multiple_of(YIELD_BATCH) {
+            yield_now().await;
+        }
     }
     if identity.is_admin_key {
         limits.extend(all_monthly_limits(&live.mirrored, state, now));
@@ -300,7 +310,10 @@ async fn own_limits(
 
 #[cfg(test)]
 mod tests {
-    use std::pin::pin;
+    use std::{
+        pin::pin,
+        sync::atomic::{AtomicI64, Ordering},
+    };
 
     use axum::body::BodyDataStream;
     use futures_util::{FutureExt as _, StreamExt as _};
@@ -416,7 +429,7 @@ mod tests {
         .await
         .expect("another order");
         state.reload().await.expect("reloads");
-        let limits = own_limits(&state, &identity, Timestamp::now()).await;
+        let limits = own_limits(&state, &identity, Timestamp::now).await;
         let limits = limits.expect("the limits");
         assert_eq!(limits[1].state, LimitState::UsedUp, "the order is another");
         assert_eq!(
@@ -485,7 +498,7 @@ mod tests {
             };
             let month = "2026-12".parse().expect("a month");
             state.counters.restore(of, month, spent);
-            let limits = own_limits(&state, &identity(alice, 0), now).await;
+            let limits = own_limits(&state, &identity(alice, 0), || now).await;
             let limits = limits.expect("the limits");
             let mut row = golden[0].clone();
             row["used"] = shown.into();
@@ -530,27 +543,111 @@ mod tests {
         add_policy(db, policy).await.expect("valid");
         state.reload().await.expect("reloads");
 
-        let places = Arc::clone(&state.reports);
+        let places = Arc::clone(&state.limit_checks);
+        let shared_places = Arc::clone(&state.shared.limit_checks);
         let taken = places.acquire_many(4).await.expect("never closed");
+        let shared_taken = shared_places.acquire_many(8).await.expect("never closed");
+        assert!(
+            pin!(usage::place(&state)).now_or_never().is_some(),
+            "busy limit checks do not block reports"
+        );
         let asked = budgets(State(Arc::clone(&state)), Extension(identity(alice, 0)));
         let mut answer = pin!(asked);
         assert!(answer.as_mut().now_or_never().is_none(), "no place is free");
         drop(taken);
-        for model in 1..=17 {
-            let answer = answer.as_mut().now_or_never();
-            assert!(
-                answer.is_none(),
-                "goes on without a break after model {model}"
-            );
-            assert_eq!(state.reports.available_permits(), 3, "model {model}");
-        }
-        let Json(limits) = answer.await.expect("the limits");
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "waits for shared limit checks"
+        );
+        assert_eq!(state.limit_checks.available_permits(), 3);
+        assert_eq!(state.shared.limit_checks.available_permits(), 0);
+        drop(shared_taken);
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "yields after the first batch of {YIELD_BATCH} models"
+        );
+        assert_eq!(state.limit_checks.available_permits(), 3);
+        assert_eq!(state.shared.limit_checks.available_permits(), 7);
+        assert_eq!(state.reports.available_permits(), 4);
+        assert_eq!(state.shared.reports.available_permits(), 8);
+        let finished = answer.as_mut().now_or_never();
+        let Json(limits) = finished
+            .expect("finishes on the second poll")
+            .expect("the limits");
         let ids: HashSet<_> = limits.iter().map(|limit| &limit.id).collect();
         assert_eq!((limits.len(), ids.len()), (1000, 1000));
+        assert_eq!(state.limit_checks.available_permits(), 4, "tenant free");
         assert_eq!(
-            state.reports.available_permits(),
-            4,
-            "the place is free again"
+            state.shared.limit_checks.available_permits(),
+            8,
+            "shared free"
         );
+
+        let report_places = Arc::clone(&state.reports);
+        let shared_report_places = Arc::clone(&state.shared.reports);
+        let _reports = report_places.acquire_many(4).await.expect("never closed");
+        let _shared_reports = shared_report_places
+            .acquire_many(8)
+            .await
+            .expect("never closed");
+        let again = budgets(State(Arc::clone(&state)), Extension(identity(alice, 0))).await;
+        assert_eq!(again.expect("not blocked by reports").0.len(), 1000);
+        assert_eq!(state.reports.available_permits(), 0);
+        assert_eq!(state.shared.reports.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn own_limits_reads_now_after_waiting_for_a_permit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let alice = add_user(db, "alice").await;
+        let provider_id = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, provider_id, "gpu").await;
+        add_model(db, provider_id, "m", &[gpu]).await;
+        let targets = [
+            Target::User { user_id: alice },
+            Target::Provider { provider_id },
+        ];
+        let mut policy = policy("budget", &targets, &[(0, 1)]);
+        "UTC".clone_into(&mut policy.timezone);
+        let block = policy.blocks[0].id;
+        policy.blocks[0].settings.budget = Some(Limit::Max(100.try_into().expect("above 0")));
+        policy.blocks[1].settings.all_models = true;
+        add_policy(db, policy).await.expect("valid");
+        state.reload().await.expect("reloads");
+
+        let of = Counted::Block {
+            block,
+            scope: Scope::User(alice),
+        };
+        let spent = Monthly {
+            budget: 50_000,
+            ..Monthly::default()
+        };
+        state
+            .counters
+            .restore(of, "2026-12".parse().expect("a month"), spent);
+
+        let december: Timestamp = "2026-12-31T23:59:59Z".parse().expect("a time");
+        let january: Timestamp = "2027-01-01T00:00:01Z".parse().expect("a time");
+        let february: Timestamp = "2027-02-01T00:00:00Z".parse().expect("a time");
+        let now_ms = AtomicI64::new(december.as_millisecond());
+        let clock = || Timestamp::from_millisecond(now_ms.load(Ordering::Relaxed)).expect("valid");
+
+        let places = Arc::clone(&state.limit_checks);
+        let taken = places.acquire_many(4).await.expect("never closed");
+        let alice = identity(alice, 0);
+        let asked = own_limits(&state, &alice, clock);
+        let mut answer = pin!(asked);
+        assert!(answer.as_mut().now_or_never().is_none(), "waits for permit");
+
+        // The month turns while the caller waits for a permit.
+        now_ms.store(january.as_millisecond(), Ordering::Relaxed);
+        drop(taken);
+        let limits = answer.await.expect("the limits");
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].used, 0, "reads January after the permit");
+        assert_eq!(limits[0].resets_at, february.as_millisecond());
     }
 }

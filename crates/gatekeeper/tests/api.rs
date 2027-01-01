@@ -2216,14 +2216,17 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
     }
     let path = format!("{own}/check");
     let permits = &gateway.server.state().lists_at_once;
+    let wait_free = async |n, what| {
+        until(what, async || {
+            (permits.available_permits() == n).then_some(())
+        })
+        .await;
+    };
     let leaving = [
         send(&alice, "POST", &path, "").await,
         send(&alice, "POST", &path, "").await,
     ];
-    until("no permit left", async || {
-        (permits.available_permits() == 0).then_some(())
-    })
-    .await;
+    wait_free(0, "no permit left").await;
     running(&upstream, 16).await;
     // Their lists are still on the way, and parsed when they arrive.
     for socket in leaving {
@@ -2241,10 +2244,7 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
     gate.add_permits(32);
     let answer = stays.await.expect("the request ends");
     assert_eq!(answer, (200, r#"{"outcome":"unknown"}"#.to_owned()));
-    until("every permit back", async || {
-        (permits.available_permits() == 16).then_some(())
-    })
-    .await;
+    wait_free(16, "every permit back").await;
     assert_eq!(upstream.take_seen().len(), 24);
 
     // Discover and Test share the same sixteen permits.
@@ -2274,17 +2274,21 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
     };
     let test_stays = post_api(format!("admin/endpoints/{stayed_id}/test"));
     let leaving = join_all((0..15).map(|_| send(&admin, "POST", &left_path, ""))).await;
-    until("no permit left for discover and test", async || {
-        (permits.available_permits() == 0).then_some(())
-    })
-    .await;
+    wait_free(0, "no permit left for discover and test").await;
     running(&discover_upstream, 16).await;
 
     let stays = post_api(format!("admin/endpoints/{stayed_id}/discover"));
     let waits = send(&admin, "POST", &left_path, "").await;
-    // Another request on the same admin connection so the waiting ones have most likely reached their wait.
-    get(&admin, "admin/providers").await;
+    // 1 held by AppState, 16 held by test_stays + leaving, 2 waiting (stays + waits).
+    let refs = async |n, what| {
+        until(what, async || {
+            (Arc::strong_count(permits) == n).then_some(())
+        })
+        .await;
+    };
+    refs(1 + 16 + 2, "both discover requests wait for a permit").await;
     assert_eq!(leave(waits).await, "");
+    refs(1 + 16 + 1, "waiting discover dropped").await;
 
     // Leaving while a discovery runs keeps its permit until the models are stored.
     for socket in leaving {
@@ -2294,10 +2298,7 @@ async fn all_checks_together_ask_sixteen_endpoints_at_once() {
     gate.add_permits(20);
     assert_eq!(stays.await.expect("discover ends").0, 200);
     assert_eq!(test_stays.await.expect("test ends").0, 200);
-    until("every permit back after discover", async || {
-        (permits.available_permits() == 16).then_some(())
-    })
-    .await;
+    wait_free(16, "every permit back after discover").await;
     assert_eq!(discover_upstream.take_seen().len(), 17);
     // The models of the discoveries whose clients left were stored all the same.
     let providers = get(&admin, "admin/providers").await;

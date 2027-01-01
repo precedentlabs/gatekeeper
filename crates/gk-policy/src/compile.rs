@@ -83,7 +83,10 @@ impl Engine {
         let mut groups: HashMap<i64, Vec<Target>> = HashMap::new();
         for (&group_id, members) in &set.group_members {
             let group = Target::Group { group_id };
-            for &user in members.iter().filter(|_| links.contains_key(&group)) {
+            if !links.contains_key(&group) {
+                continue;
+            }
+            for &user in members {
                 groups.entry(user).or_default().push(group);
             }
         }
@@ -132,6 +135,12 @@ pub struct Link {
     provider_id: i64,
     subject: usize,
     provider: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Grant {
+    Named(usize),
+    AllModels,
 }
 
 /// A block with its settings resolved.
@@ -193,7 +202,12 @@ impl Node {
 
 impl Compiled {
     pub fn can_use(&self, user: i64, model: i64) -> bool {
-        self.paths(user, model).next().is_some()
+        self.published.get(&model).is_some_and(|&provider| {
+            self.subjects(user).any(|subject| {
+                self.links_of(subject, provider)
+                    .any(|link| self.granted_by(link, model).is_some())
+            })
+        })
     }
 
     /// Whether the user has a path to any model of the provider.
@@ -231,23 +245,29 @@ impl Compiled {
 
     /// In the order they are tried.
     pub(crate) fn paths(&self, user: i64, model: i64) -> impl Iterator<Item = Path<'_>> {
-        self.links(user, model)
-            .filter_map(move |link| self.path(link, model))
+        self.links_with(user, model)
+            .filter_map(move |(link, grant)| self.path_with(link, grant))
     }
 
     /// The links that the paths of `user` to `model` begin with, in the order they are tried. Own
     /// paths replace those of groups, per model.
     pub fn links(&self, user: i64, model: i64) -> impl Iterator<Item = Link> + use<> {
-        let mut links = SmallVec::<[Link; 16]>::new();
+        self.links_with(user, model).map(|(link, _)| link)
+    }
+
+    /// Like [`Self::links`], paired with how each link reaches `model` so [`Self::path_with`]
+    /// avoids searching `provider.models` a second time.
+    fn links_with(&self, user: i64, model: i64) -> impl Iterator<Item = (Link, Grant)> + use<> {
+        let mut links = SmallVec::<[(Link, Grant); 16]>::new();
         if let Some(&provider) = self.published.get(&model) {
             let mut found = self.subjects(user).map(|subject| {
-                let links = self.links_of(subject, provider);
-                links.filter(|&link| self.granted_by(link, model).is_some())
+                self.links_of(subject, provider)
+                    .filter_map(|link| Some((link, self.granted_by(link, model)?)))
             });
             links.extend(found.next().into_iter().flatten());
             if links.is_empty() {
                 links.extend(found.flatten());
-                links.sort_unstable();
+                links.sort_unstable_by_key(|&(link, _)| link);
             }
         }
         links.into_iter()
@@ -267,17 +287,29 @@ impl Compiled {
         links.take_while(move |link| link.provider_id == provider)
     }
 
-    /// The model block and the provider block of `link`, if it reaches `model`.
-    fn granted_by(&self, link: Link, model: i64) -> Option<(Option<&Node>, &Node)> {
+    /// How `link` reaches `model`, if it does.
+    fn granted_by(&self, link: Link, model: i64) -> Option<Grant> {
         let provider = self.blocks.get(link.provider)?;
-        let models = &provider.models;
-        let named = models.binary_search_by_key(&model, |&(model, _)| model);
-        let model_block = named.ok().and_then(|at| self.blocks.get(models.get(at)?.1));
-        (model_block.is_some() || provider.all_models).then_some((model_block, provider))
+        let model_block = provider
+            .models
+            .binary_search_by_key(&model, |&(m, _)| m)
+            .ok()
+            .and_then(|at| provider.models.get(at))
+            .map(|&(_, block)| Grant::Named(block));
+        model_block.or_else(|| provider.all_models.then_some(Grant::AllModels))
     }
 
     pub(crate) fn path(&self, link: Link, model: i64) -> Option<Path<'_>> {
-        let (model_block, provider) = self.granted_by(link, model)?;
+        let grant = self.granted_by(link, model)?;
+        self.path_with(link, grant)
+    }
+
+    fn path_with(&self, link: Link, grant: Grant) -> Option<Path<'_>> {
+        let provider = self.blocks.get(link.provider)?;
+        let model_block = match grant {
+            Grant::Named(at) => Some(self.blocks.get(at)?),
+            Grant::AllModels => None,
+        };
         let subject = self.blocks.get(link.subject)?;
         let policy = self.policies.get(subject.policy)?;
         // Nearest to the model first.
@@ -489,6 +521,11 @@ pub mod tests {
                     .filter(|&model| compiled.can_use(user, model))
                     .collect();
                 assert_eq!(usable, expected, "{case}, user {user}");
+                let has_path: Vec<i64> = [100, 101, 200]
+                    .into_iter()
+                    .filter(|&model| compiled.paths(user, model).next().is_some())
+                    .collect();
+                assert_eq!(has_path, expected, "{case}, user {user}");
                 let providers = [10, 20].map(|provider| compiled.has_access(user, provider));
                 let of_models = [[100, 101], [200, 200]]
                     .map(|models| models.iter().any(|model| expected.contains(model)));
@@ -519,6 +556,11 @@ pub mod tests {
                 let case = format!("{case}, all models: {all_models}");
                 assert_eq!(compiled.models(1).collect::<Vec<_>>(), expected, "{case}");
                 assert_eq!(compiled.can_use(1, 100), !expected.is_empty(), "{case}");
+                assert_eq!(
+                    compiled.can_use(1, 100),
+                    compiled.paths(1, 100).next().is_some(),
+                    "{case}"
+                );
                 assert_eq!(compiled.has_access(1, 10), !expected.is_empty(), "{case}");
                 assert!(!compiled.has_access(1, 20), "{case}");
             }
@@ -561,5 +603,80 @@ pub mod tests {
             assert_eq!(kept, stored, "all models: {all_models}");
             assert_eq!(compiled.models(1).count(), published.len());
         }
+    }
+
+    #[test]
+    fn can_use_matches_paths_with_many_group_links_and_overrides() {
+        let mut targets = Vec::new();
+        let mut edges = Vec::new();
+        let mut all_model_providers = Vec::new();
+        let mut named_model_blocks = Vec::new();
+        for group_id in 1..=20 {
+            let subject = u128::try_from(targets.len()).expect("small test graph");
+            targets.push(Target::Group { group_id });
+            let provider = targets.len();
+            let provider_id = u128::try_from(provider).expect("small test graph");
+            targets.push(OPENAI);
+            edges.push((subject, provider_id));
+            if group_id <= 10 {
+                all_model_providers.push(provider);
+            } else {
+                let model = targets.len();
+                let model_id = u128::try_from(model).expect("small test graph");
+                targets.push(GPT);
+                edges.push((provider_id, model_id));
+                named_model_blocks.push(model);
+            }
+        }
+        let mut groups_policy = policy(&targets, &edges);
+        for provider in all_model_providers {
+            groups_policy.blocks[provider].settings.all_models = true;
+        }
+        let expected_named: Vec<Uuid> = named_model_blocks
+            .iter()
+            .map(|&at| groups_policy.blocks[at].id)
+            .collect();
+        let own = placed(direct(ALICE, GPT), 1, 1000);
+        let own_model = own.blocks[2].id;
+        let compiled = Engine::compile(&PolicySet {
+            policies: vec![groups_policy, own],
+            group_members: (1..=20)
+                .map(|group| {
+                    let members = if group <= 10 {
+                        vec![1, 2]
+                    } else {
+                        vec![1, 2, 4]
+                    };
+                    (group, members)
+                })
+                .collect(),
+            published: HashMap::from_iter([(100, 10), (101, 10), (200, 20)]),
+        });
+
+        for (user, expected) in [
+            (1, [1, 10, 0, 0]),
+            (2, [20, 10, 0, 0]),
+            (3, [0, 0, 0, 0]),
+            (4, [10, 0, 0, 0]),
+        ] {
+            for (model, count) in [100, 101, 200, 999].into_iter().zip(expected) {
+                let paths: Vec<_> = compiled.paths(user, model).collect();
+                assert_eq!(
+                    compiled.can_use(user, model),
+                    !paths.is_empty(),
+                    "user {user}, model {model}"
+                );
+                assert_eq!(paths.len(), count, "user {user}, model {model}");
+                assert_eq!(
+                    compiled.links(user, model).count(),
+                    count,
+                    "user {user}, model {model}"
+                );
+            }
+        }
+        let own_paths: Vec<_> = compiled.paths(1, 100).map(|path| path.granted_by).collect();
+        assert_eq!(own_paths, [own_model]);
+        let named_paths: Vec<_> = compiled.paths(4, 100).map(|path| path.granted_by).collect();
+        assert_eq!(named_paths, expected_named);
     }
 }

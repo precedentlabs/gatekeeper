@@ -39,11 +39,16 @@ use crate::{
 
 pub use crate::snapshot::{Globals, Snapshot};
 
-/// Usage reports, database reads of the access review and lists of a user's monthly limits at once.
-/// One can take half a second, and any key may ask for as many as it likes.
+/// Usage reports and database reads of the access review at once. One can take half a second, and
+/// any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
 /// The same for all realms together.
 const MAX_ALL_REPORTS: usize = 8;
+/// Lists of a user's monthly limits worked out at once. Kept separate from [`MAX_REPORTS`] so
+/// limit checks and `/me/budgets/events` streams cannot stall usage reports or access reviews.
+const MAX_LIMIT_CHECKS: usize = 4;
+/// The same for all realms together.
+const MAX_ALL_LIMIT_CHECKS: usize = 8;
 /// Lists of models asked for at once (with a user's token, or by Test and Discover): one user or
 /// admin may start many at the same moment, and each answer holds up to 8 MiB and more once it is
 /// parsed.
@@ -132,6 +137,8 @@ pub struct Shared {
     pub upstream: Upstreams,
     /// Beside [`AppState::reports`].
     pub reports: Arc<Semaphore>,
+    /// Beside [`AppState::limit_checks`].
+    pub limit_checks: Arc<Semaphore>,
     /// Beside [`AppState::lists_at_once`].
     pub lists_at_once: Arc<Semaphore>,
     /// Which tenants there are.
@@ -172,6 +179,7 @@ impl Shared {
             host_fingerprint,
             upstream: Upstreams::new()?,
             reports: Arc::new(Semaphore::new(MAX_ALL_REPORTS)),
+            limit_checks: Arc::new(Semaphore::new(MAX_ALL_LIMIT_CHECKS)),
             lists_at_once: Arc::new(Semaphore::new(MAX_ALL_LISTS)),
             service_db,
             conn_ids: conns::ids(Timestamp::now()),
@@ -192,9 +200,12 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub audit: Audit,
     pub conns: Arc<Conns>,
-    /// A usage report holds a permit until it has left the blocking pool, which logins and
-    /// [`Self::reload`] need too, and a list of a user's monthly limits until it is worked out.
+    /// A usage report or access-review database read holds a permit until it has left the blocking
+    /// pool, which logins and [`Self::reload`] need too.
     pub reports: Arc<Semaphore>,
+    /// A list of a user's monthly limits holds a permit until it is worked out. Separate from
+    /// [`Self::reports`] so limit-event fanout cannot stall database reports or access reviews.
+    pub limit_checks: Arc<Semaphore>,
     /// A list asked for with a user's token, Test, or Discover holds a permit until its answer is
     /// stored or discarded. The five-minute discovery round takes none.
     pub lists_at_once: Arc<Semaphore>,
@@ -241,6 +252,7 @@ impl AppState {
             db,
             conns: Arc::new(Conns::new(Arc::clone(&shared.conn_ids))),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
+            limit_checks: Arc::new(Semaphore::new(MAX_LIMIT_CHECKS)),
             lists_at_once: Arc::new(Semaphore::new(MAX_LISTS)),
             user_lists: UserLists::default(),
             joins: Arc::new(Semaphore::new(MAX_JOINS)),
@@ -475,6 +487,9 @@ impl Upstreams {
 }
 
 /// Serialises reloads of one realm and merges callers that arrive while one is running.
+///
+/// [`AppState::put_in_force`] only produces [`ApiError::Internal`] (via `rusqlite::Error`), and
+/// callers sharing a failed reload receive its error wrapped in [`ApiError::Internal`].
 #[derive(Default)]
 struct Reloads {
     asked: AtomicU64,
