@@ -95,6 +95,11 @@ Every night at 03:30, and before each update, to `/var/db/gatekeeper-backups` in
 They hold the database of the service and of every organization, the config and the server's keys, but
 not the audit export `data/audit.jsonl`. Copy them to another machine: these are on the same disks.
 
+If a tenant database is damaged, the backup copies its `tenant.db` (and `-wal` if present) as is into
+the archive, names the tenant on stderr, writes the archive, keeps older archives, and exits with
+status 3; `deploy.sh` warns and continues on status 3, and stops on any other failure (such as a
+disk-full error or a damaged `service.db`, which writes no archive and exits 1).
+
 To restore one, as root in the jail:
 
 ```sh

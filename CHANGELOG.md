@@ -15,10 +15,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Policy editor: Save is refused while a limit field holds invalid text, and leads to that field. Before, the earlier limit was saved without a word. The text and its error stay until they are corrected.
 - After `service.db` alone was restored from an older backup, creating a tenant no longer deletes the folder of an existing one: it is refused with 409 `tenant_folder_in_use`, and the log names the folder and what to do.
 - Servers that were set up with 0.3.0 get the faster loading of policies that 0.3.5 gave to new ones only.
+- FreeBSD backup: one damaged tenant database no longer stops the backup of all others and the next update. Its files are copied as they are, the script names it and ends with status 3, and older archives are kept.
 
 ### Security
 
 - A request can no longer hide a model or a tool from the policy inside `serde_json`'s private raw value key, which some servers written in Rust unpack: it is refused with 400.
+- FreeBSD `deploy.sh`: code that runs in the build jail can no longer reach root's terminal or environment, or choose where a file of the host is written.
 
 ## [0.3.5] - 2026-12-31
 
