@@ -97,10 +97,6 @@ test("a money limit shows the stored amount again once the field is left", () =>
   expect(field.input().value).toBe("2.50");
   fireEvent.blur(field.input());
   expect(field.input().value).toBe("2.5");
-  // A refused text goes too: outside a form nothing would stop the stored amount from being saved.
-  fireEvent.change(field.input(), { target: { value: "1,000" } });
-  fireEvent.blur(field.input());
-  expect(field.input().value).toBe("2.5");
 });
 
 test("Inherit is offered only where the limit may inherit; Unlimited and Value store", async () => {

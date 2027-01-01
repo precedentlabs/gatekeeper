@@ -266,20 +266,48 @@ test("a budget that limits nothing names the model and opens the token limits", 
   expect(block(GROUP).textContent).not.toContain("does not limit");
 });
 
-test.each(["2.5", "5000000000"])("the refused limit %s leaves the one before it", async (text) => {
+const COUNT_ERROR = "Enter a whole number from 1 to 4,294,967,295.";
+
+test.each([
+  ["Requests per minute", "2.5", "spinbutton", "rpm", COUNT_ERROR, "25", 25],
+  ["Requests per minute", "5000000000", "spinbutton", "rpm", COUNT_ERROR, "5000", 5000],
+  ["Budget per month (USD)", "50,00", "textbox", "budget", "Enter an amount such as 2.50", "50.00", 50_000_000],
+] as const)("%s: Save sends nothing for the refused text %s, which stays until it is corrected", async (
+  name,
+  refused,
+  role,
+  setting,
+  error,
+  corrected,
+  stored,
+) => {
   const { user } = open();
   await rename(user, "Mine");
   await openBlock(user, GROUP);
   const settings = panel("engineering");
-  const value = settings.getByRole("spinbutton", { name: "Requests per minute, value" });
-  await user.clear(value);
-  await user.type(value, text);
-  expect(settings.getByRole("alert").textContent).toBe(
-    "Enter a whole number from 1 to 4,294,967,295.",
-  );
+  await choose(user, settings.getByRole("combobox", { name }), "Value");
+  const field = () => settings.getByRole<HTMLInputElement>(role, { name: `${name}, value` });
+  await user.clear(field());
+  await user.type(field(), refused);
+  await user.click(button("Save"));
+  expect(puts).toEqual([]);
+
+  field().focus();
+  await user.tab();
+  expect(document.activeElement).not.toBe(field());
+  expect(field().value).toBe(refused);
+  expect(settings.getByText(error)).toBeTruthy();
+
+  await user.clear(field());
+  await user.type(field(), corrected);
+  expect(settings.queryByText(error)).toBeNull();
   await user.click(button("Save"));
   await waitFor(() => expect(puts).toHaveLength(1));
-  expect(puts[0]!.blocks).toEqual(engineering.blocks);
+  const [group, ...others] = engineering.blocks as [Block, ...Block[]];
+  expect(puts[0]!.blocks).toEqual([
+    { ...group, settings: { ...group.settings, [setting]: stored } },
+    ...others,
+  ]);
 });
 
 test("Delete removes the selected block, but not from its settings, a list or a dialog", async () => {
