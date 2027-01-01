@@ -121,6 +121,7 @@ jobs:
       - run: npm ci --ignore-scripts --prefix ui
       - run: npm run typecheck --prefix ui
       - run: npm test --prefix ui
+      - run: node --test scripts/updater-json.test.mjs
       - run: npm run build --prefix ui
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: npm exec --prefix ui -- playwright install --with-deps chromium
