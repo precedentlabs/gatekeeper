@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Policy editor: Save is refused while a limit field holds invalid text, and leads to that field. Before, the earlier limit was saved without a word. The text and its error stay until they are corrected.
+- After `service.db` alone was restored from an older backup, creating a tenant no longer deletes the folder of an existing one: it is refused with 409 `tenant_folder_in_use`, and the log names the folder and what to do.
 
 ## [0.3.5] - 2026-12-31
 

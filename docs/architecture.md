@@ -1052,7 +1052,7 @@ type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: s
 - **An admin invite for a tenant** needs no new route: `/service/tenants/{slug}/admin/users`, then `/users/{id}/invites`.
 - **New errors:**
   - 403 `monthly_limit_reached`, 403 `service_admin_required`
-  - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `prices_missing` (publishing a global model without all four)
+  - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `tenant_folder_in_use`, `prices_missing` (publishing a global model without all four)
 - **Ledger not writable:** existing 503 `no_endpoint_available`; the reason is only logged.
 - **New audit kinds:** `admin.opened`, `limit.warning`, `limit.used_up`.
 - Detail of `limit.*`: `limit` (kind), `source`, `shared`, `amount` (the limit) and `used` in the units of `MonthlyLimit`, `month`; the target is the policy block's or provider's name, the actor the user whose request crossed it. `admin.opened` has no detail.
@@ -1123,7 +1123,7 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 
 | Step | Order | After a crash |
 |---|---|---|
-| Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
+| Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. An existing folder for the newly assigned id is replaced only when it holds no database or an empty or schema-only one (no `user` or `audit_event` row); otherwise creation is refused (409 `tenant_folder_in_use`) and logged with the folder path |
 | Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
 | End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
 | Delete | Set `deleted_at` and delete its assignments, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A ledger that cannot be written or a failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |

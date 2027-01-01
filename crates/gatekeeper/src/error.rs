@@ -87,6 +87,8 @@ pub enum ApiError {
     TenantActive,
     #[error("The last organization that works cannot be deleted.")]
     LastTenant,
+    #[error("The folder for the new organization already holds data. Check the server log.")]
+    TenantFolderInUse,
     #[error("A global model can be published only with all four prices.")]
     PricesMissing,
     #[error("Only ssh-mldsa87-p384 keys are supported.")]
@@ -237,6 +239,7 @@ impl ApiError {
             Self::QuotaReached(_) => (StatusCode::CONFLICT, "quota_reached"),
             Self::TenantActive => (StatusCode::CONFLICT, "tenant_active"),
             Self::LastTenant => (StatusCode::CONFLICT, "last_tenant"),
+            Self::TenantFolderInUse => (StatusCode::CONFLICT, "tenant_folder_in_use"),
             Self::PricesMissing => (StatusCode::CONFLICT, "prices_missing"),
             Self::UnsupportedKeyType => (StatusCode::BAD_REQUEST, "unsupported_key_type"),
             Self::InvalidPrice { .. } => (StatusCode::BAD_REQUEST, "invalid_price"),
@@ -593,6 +596,10 @@ mod tests {
             (
                 E::LastTenant,
                 "409 last_tenant invalid_request_error invalid_request_error -",
+            ),
+            (
+                E::TenantFolderInUse,
+                "409 tenant_folder_in_use invalid_request_error invalid_request_error -",
             ),
             (
                 E::PricesMissing,

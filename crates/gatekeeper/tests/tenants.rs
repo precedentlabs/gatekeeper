@@ -127,14 +127,22 @@ pub mod life {
     }
 
     /// A server with the folder of tenant 2, which its service does not know, so the next tenant gets
-    /// the same id. `fill` adds to the tenant's database; with `is_cut` only an empty file is left.
-    pub async fn with_forgotten(fill: Option<&'static str>, is_cut: bool) -> Server {
+    /// the same id. `fill` adds to the tenant's database; `overwrite` replaces `tenant.db` with the
+    /// given bytes.
+    pub async fn with_forgotten(
+        fill: Option<&'static str>,
+        overwrite: Option<&'static [u8]>,
+    ) -> Server {
         let server = Server::start().await;
         let config = server.state().shared.config.clone();
         let [service, tenant] =
             [Realm::Service, Realm::Tenant(2)].map(|realm| database_path(&config, realm));
-        let [backup, empty] = ["bak", "empty"].map(|name| service.with_extension(name));
-        tokio::fs::write(&empty, "").await.expect("writable");
+        let [backup, replacement] = ["bak", "replace"].map(|name| service.with_extension(name));
+        if let Some(bytes) = overwrite {
+            tokio::fs::write(&replacement, bytes)
+                .await
+                .expect("writable");
+        }
         let copy = |from: &Path, to: &Path| std::fs::copy(from, to).map(drop).expect("copies");
         let server = server.restart(|_| copy(&service, &backup)).await;
         let forgotten = server.tenant("b").await;
@@ -144,8 +152,8 @@ pub mod life {
         drop(forgotten);
         let forget = |_: &Config| {
             copy(&backup, &service);
-            if is_cut {
-                copy(&empty, &tenant);
+            if overwrite.is_some() {
+                copy(&replacement, &tenant);
             }
         };
         server.restart(forget).await
@@ -496,24 +504,49 @@ async fn a_new_tenant_replaces_what_is_left_of_an_unfinished_one_but_no_data() {
                 VALUES ('bob', '', 1, 0)";
     let entry = "INSERT INTO audit_event (id, ts, severity, kind, detail, count, hash) \
                  VALUES (1, 1800000000000, 'info', 'admin.changed', '{}', 1, '')";
-    for (case, fill, is_cut, expected) in [
-        ("users", Some(user), false, Some((1, 0))),
-        ("audit entries", Some(entry), false, Some((0, 1))),
-        ("no rows", None, false, None),
-        ("an empty file", None, true, None),
+    let damaged: &[u8] = b"not a sqlite database";
+    for (case, fill, overwrite, expected) in [
+        ("users", Some(user), None, Some(Some((1, 0)))),
+        ("audit entries", Some(entry), None, Some(Some((0, 1)))),
+        ("unreadable database", None, Some(damaged), Some(None)),
+        ("no rows", None, None, None),
+        (
+            "a schema of another version",
+            Some("PRAGMA user_version = 2"),
+            None,
+            None,
+        ),
+        ("an empty file", None, Some(b"".as_slice()), None),
     ] {
-        let server = with_forgotten(fill, is_cut).await;
+        let server = with_forgotten(fill, overwrite).await;
         let config = server.state().shared.config.clone();
         let anna = server.connect("service/anna", true).await;
         let new = new_tenant("b").to_string();
         let (status, answer) = call(&anna, Method::POST, TENANTS, Some(&new)).await;
-        if let Some(expected) = expected {
-            assert!(status >= 400, "{case}: {status} {answer}");
-            assert_eq!(rows(&server).await, ["a Tenant a  0"], "{case}");
-            assert_eq!(users_and_entries(&config, 2).await, expected, "{case}");
-        } else {
+        let Some(expected) = expected else {
             assert_eq!((status, &answer["id"]), (200, &json!(2)), "{case}");
             server.connect("b/bob", false).await;
+            server.stop().await;
+            continue;
+        };
+        assert_eq!(
+            (status, answer["error"]["code"].as_str()),
+            (409, Some("tenant_folder_in_use")),
+            "{case}: {answer}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !message.contains(&folder(&config, 2).display().to_string()),
+            "{case}: path leaked into response: {message}"
+        );
+        assert_eq!(rows(&server).await, ["a Tenant a  0"], "{case}");
+        if let Some(counts) = expected {
+            assert_eq!(users_and_entries(&config, 2).await, counts, "{case}");
+        } else {
+            let bytes = tokio::fs::read(database_path(&config, Realm::Tenant(2)))
+                .await
+                .expect("still there");
+            assert_eq!(bytes, damaged, "{case}");
         }
         server.stop().await;
     }
