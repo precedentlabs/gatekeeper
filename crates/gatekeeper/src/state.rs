@@ -56,7 +56,7 @@ const MAX_JOINS: usize = 32;
     clippy::disallowed_types,
     reason = "held while the database is read or a tenant changed"
 )]
-pub(crate) type AsyncLock = tokio::sync::Mutex<()>;
+pub(crate) type AsyncLock<T = ()> = tokio::sync::Mutex<T>;
 
 #[expect(clippy::disallowed_types, reason = "held while a change is written")]
 pub type Rights = tokio::sync::RwLock<()>;
@@ -166,8 +166,9 @@ pub struct AppState {
     /// every [`Self::reload`]: always after that is in force. Each open stream of
     /// `/me/budgets/events` waits for it, then works out its user's limits.
     pub limits_changed: watch::Sender<()>,
-    /// Keeps an older read of the database from replacing a newer one.
-    reload: AsyncLock,
+    /// Keeps an older read of the database from replacing a newer one, and merges waiting callers
+    /// into one follow-up read.
+    reload: Reloads,
     /// Set only for the service, once they are served.
     pub tenants: OnceLock<Weak<Tenants>>,
 }
@@ -207,7 +208,7 @@ impl AppState {
                 mirrored: Vec::new(),
             }),
             limits_changed: watch::Sender::default(),
-            reload: AsyncLock::default(),
+            reload: Reloads::default(),
             tenants: OnceLock::new(),
             shared,
         }
@@ -293,7 +294,10 @@ impl AppState {
 
     /// [`Self::reload`] of this realm only.
     pub(crate) async fn reload_alone(&self) -> Result<(), ApiError> {
-        let _turn = self.reload.lock().await;
+        self.reload.run(self.put_in_force()).await
+    }
+
+    async fn put_in_force(&self) -> Result<(), ApiError> {
         if let Realm::Tenant(id) = self.realm {
             self.mirror(id).await?;
         }
@@ -391,15 +395,49 @@ impl Upstreams {
     }
 }
 
+/// Serialises reloads of one realm and merges callers that arrive while one is running.
+#[derive(Default)]
+struct Reloads {
+    asked: AtomicU64,
+    last: AsyncLock<LastReload>,
+}
+
+/// Outcome of the most recent completed reload. `answers` is how many had asked when it began.
+#[derive(Default)]
+struct LastReload {
+    answers: u64,
+    failed: Option<Arc<ApiError>>,
+}
+
+impl Reloads {
+    async fn run(
+        &self,
+        reload: impl Future<Output = Result<(), ApiError>>,
+    ) -> Result<(), ApiError> {
+        let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut last = self.last.lock().await;
+        if last.answers < ticket {
+            // Taken before the mirror and the read, so anyone who asks later gets a fresh one.
+            let answers = self.asked.load(Ordering::Acquire);
+            let failed = reload.await.err().map(Arc::new);
+            *last = LastReload { answers, failed };
+        }
+        last.failed.as_ref().map_or(Ok(()), |error| {
+            Err(anyhow::Error::from(Arc::clone(error)).into())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{future::pending, net::Ipv4Addr, pin::pin};
 
-    use futures_util::FutureExt as _;
+    use futures_util::{FutureExt as _, future::join_all};
     use gk_policy::Qos;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream},
+        sync::Notify,
         task::yield_now,
         time::{Instant, advance, pause, resume},
     };
@@ -525,6 +563,145 @@ mod tests {
         );
         // A request that started before keeps what it was admitted with.
         assert_eq!(published.prices.output, None);
+    }
+
+    async fn assert_shared_follow_up(case: &str, failure: Option<&'static str>) {
+        const WAITERS: usize = 5;
+
+        let reloads = Reloads::default();
+        let runs = AtomicUsize::new(0);
+        let committed = AtomicUsize::new(1);
+        let observed = AtomicUsize::new(0);
+        let gate = Notify::new();
+
+        let mut first = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let seen = committed.load(Ordering::Acquire);
+            gate.notified().await;
+            observed.store(seen, Ordering::Release);
+            Ok(())
+        }));
+        assert!(first.as_mut().now_or_never().is_none(), "{case}");
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{case}");
+
+        let mut waiters = Vec::with_capacity(WAITERS);
+        for step in 2..=(WAITERS + 1) {
+            committed.store(step, Ordering::Release);
+            let mut waiter = Box::pin(reloads.run(async {
+                runs.fetch_add(1, Ordering::Relaxed);
+                observed.store(committed.load(Ordering::Acquire), Ordering::Release);
+                failure.map_or(Ok(()), |msg| Err(anyhow::anyhow!(msg).into()))
+            }));
+            assert!(waiter.as_mut().now_or_never().is_none(), "{case}");
+            waiters.push(waiter);
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{case}");
+
+        gate.notify_one();
+        first.await.expect("first reload succeeds");
+        assert_eq!(observed.load(Ordering::Acquire), 1, "{case}");
+
+        let results = join_all(waiters).await;
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "{case}");
+        assert_eq!(observed.load(Ordering::Acquire), WAITERS + 1, "{case}");
+        for result in results {
+            match failure {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(msg) => assert!(
+                    matches!(
+                        &result,
+                        Err(ApiError::Internal(source)) if format!("{source:#}").contains(msg)
+                    ),
+                    "{case}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_reloads_share_one_follow_up_and_its_outcome() {
+        for (case, failure) in [("ok", None), ("error", Some("disk full"))] {
+            assert_shared_follow_up(case, failure).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_running_reload_does_not_strand_waiting_callers() {
+        let reloads = Reloads::default();
+        let runs = AtomicUsize::new(0);
+        let gate = Notify::new();
+
+        let mut first = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            gate.notified().await;
+            Err(anyhow::anyhow!("stale").into())
+        }));
+        assert!(first.as_mut().now_or_never().is_none());
+
+        let mut second = Box::pin(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            pending::<()>().await;
+            Ok(())
+        }));
+        let mut third = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+
+        gate.notify_one();
+        first.await.expect_err("first reload fails");
+
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        drop(second);
+
+        third.await.expect("waiting caller runs its own reload");
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn app_state_reload_merges_waiting_callers_and_puts_their_commits_in_force() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let alice = add_user(db, "alice").await;
+        let local = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, local, "gpu").await;
+        add_model(db, local, "qwen", &[gpu]).await;
+        add_policy(db, grant(alice, local)).await.expect("valid");
+        state.reload().await.expect("initial reload");
+
+        let held = state.db.hold_reads();
+        let mut first = pin!(state.reload());
+        assert!(first.as_mut().now_or_never().is_none());
+
+        let mut second = pin!(state.reload());
+        let mut third = pin!(state.reload());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+
+        drop(held);
+        first.await.expect("first reload succeeds");
+        let after_first = state.live.load_full();
+        assert_eq!(found(&state, alice, "m1"), None);
+
+        add_model(db, local, "m1", &[gpu]).await;
+        second.await.expect("second reload succeeds");
+        let after_second = state.live.load_full();
+        assert!(
+            !Arc::ptr_eq(&after_first, &after_second),
+            "waiting callers trigger a follow-up reload"
+        );
+        assert_eq!(found(&state, alice, "m1"), Some(("m1".to_owned(), None)));
+
+        third.await.expect("third reload succeeds");
+        let after_third = state.live.load_full();
+        assert!(
+            Arc::ptr_eq(&after_second, &after_third),
+            "waiting callers share that one follow-up reload"
+        );
     }
 
     /// Whether the endpoint is in use and takes user tokens, and what each user would send.

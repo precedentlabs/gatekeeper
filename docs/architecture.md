@@ -210,7 +210,7 @@ impl Db {
 // gatekeeper: state
 pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
     pub host_fingerprint: Fingerprint,        // goes into every invite
-    pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
+    pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: Reloads,
     pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
     pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
@@ -225,7 +225,7 @@ impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call af
 pub fn routes() -> axum::Router<Arc<AppState>>;   // exposed by proxy, api and web; api takes the state for its admin layer
 ```
 
-The spec's `ArcSwap<Compiled>` becomes one swap holding policy, catalog and user tokens. A model or token change then cannot be half visible. The `reload` lock keeps an older read from overwriting a newer one.
+The spec's `ArcSwap<Compiled>` becomes one swap holding policy, catalog and user tokens. A model or token change then cannot be half visible. `reload` serialises reads so an older one never overwrites a newer one, and merges callers that arrive while a reload is running into a single follow-up read that starts after their calls.
 
 ```rust
 // gk-policy: document (serde; DB, API and engine)
@@ -795,7 +795,7 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 3. Build a **new** request (method, headers, body, `Identity`) for `/gatekeeper/api/admin/{path}` and `oneshot` the tenant's router.
 4. A new request is required. axum appends outer path parameters to inner ones, which would break `Ids<i64>`. An outer `nest` would also change the audited path.
 
-**A change.** Gate, check the key, change, commit, cut, `reload`, answer. A change in the service realm then reloads the service snapshot, refreshes the global balancer, swaps, and reloads the tenants (8 at once).
+**A change.** Gate, check the key, change, commit, cut, `reload`, answer; callers waiting while a reload runs share one follow-up read of that realm. A change in the service realm then reloads the service snapshot, refreshes the global balancer, swaps, and reloads the tenants (8 at once).
 
 **A request to a global model.**
 1. `find_model` on the tenant's snapshot.

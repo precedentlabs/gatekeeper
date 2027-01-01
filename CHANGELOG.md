@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - After `service.db` alone was restored from an older backup, creating a tenant no longer deletes the folder of an existing one: it is refused with 409 `tenant_folder_in_use`, and the log names the folder and what to do.
 - Servers that were set up with 0.3.0 get the faster loading of policies that 0.3.5 gave to new ones only.
 - FreeBSD backup: one damaged tenant database no longer stops the backup of all others and the next update. Its files are copied as they are, the script names it and ends with status 3, and older archives are kept.
+- Many people who join with a seat code at the same moment, and admin changes made meanwhile, no longer wait for one full reload each: in a large organization joins could take longer than 20 seconds and fail.
 
 ### Security
 
