@@ -935,8 +935,9 @@ pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
-pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 sharded clients each, round-robin
-impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<&reqwest::Client, NotPublic>; }
+pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 clients each: first below 32 running (32 idle/host; HTTP/2 512 KiB stream / 16 MiB conn), else fewest
+impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic>; }
+// `Client::answered` moves `Running` into the response's extensions; splitting a response (as `Meter::relay` does) must keep `Running` until the body drops.
 ```
 
 Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.

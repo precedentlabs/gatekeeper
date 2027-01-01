@@ -171,7 +171,7 @@ async fn reach(
                     let up = !is_down(status);
                     balancer.report_answer(endpoint.id, sharer, up, Instant::now());
                     if up {
-                        return Ok(Some(answer));
+                        return Ok(Some(client.answered(answer)));
                     }
                     (Some(status.as_u16()), false, false, None)
                 }

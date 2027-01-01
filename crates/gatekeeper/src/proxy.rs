@@ -490,6 +490,11 @@ mod tests {
             sockets = until_silence => sockets,
         };
         assert!(!state.proxy.uploads.is_unused(), "a retry may need it");
+        assert_eq!(
+            state.shared.upstream.running(),
+            1 + usize::from(is_refused_before),
+            "kept 429 and in-flight request both count"
+        );
         pause();
         advance(Duration::from_mins(15)).await;
         resume();
@@ -503,7 +508,12 @@ mod tests {
         let load = state.balancer.load(silent);
         assert_eq!((load.running, load.healthy), (0, true));
         assert!(state.proxy.uploads.is_unused(), "nothing needs the body");
+        assert_eq!(
+            state.shared.upstream.running(),
+            usize::from(is_refused_before)
+        );
         let status = answer.map_or_else(|error| error.status_and_code().0, |a| a.status());
+        assert_eq!(state.shared.upstream.running(), 0);
         status.as_u16()
     }
 
@@ -515,6 +525,79 @@ mod tests {
             429,
             "of the other endpoint"
         );
+    }
+
+    #[tokio::test]
+    async fn open_stream_counts_on_client_until_body_ends() {
+        use http_body_util::BodyExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let endpoint = listener().await;
+        let (state, identity) = with_endpoints(&dir, BlockSettings::default(), &[&endpoint]).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\na\r\ndata: hi\n\n\r\n";
+
+        // 1. Open stream counts through relay until drained and dropped.
+        let open = relay(
+            &state,
+            identity.clone(),
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, mut socket) = tokio::join!(open, async {
+            let mut socket = asked(&endpoint).await;
+            socket.write_all(head).await.expect("writes head");
+            socket
+        });
+        let mut body = answer.expect("an answer").into_body();
+        assert_eq!(state.shared.upstream.running(), 1);
+        let first = body.frame().await.expect("a frame").expect("ok");
+        assert_eq!(
+            first.data_ref().map(AsRef::as_ref),
+            Some(b"data: hi\n\n".as_slice())
+        );
+        assert_eq!(state.shared.upstream.running(), 1);
+        socket.write_all(b"0\r\n\r\n").await.expect("ends stream");
+        drop(socket);
+        while let Some(frame) = body.frame().await {
+            frame.expect("ok");
+        }
+        drop(body);
+        assert_eq!(state.shared.upstream.running(), 0);
+
+        // 2. Client leaving mid-stream releases the count.
+        let open = relay(
+            &state,
+            identity.clone(),
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, _socket) = tokio::join!(open, async {
+            let mut socket = asked(&endpoint).await;
+            socket.write_all(head).await.expect("writes head");
+            socket
+        });
+        let mut body = answer.expect("an answer").into_body();
+        let _ = body.frame().await.expect("a frame").expect("ok");
+        assert_eq!(state.shared.upstream.running(), 1);
+        drop(body);
+        assert_eq!(state.shared.upstream.running(), 0);
+
+        // 3. No answer releases the count.
+        let failed = relay(
+            &state,
+            identity,
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, ()) = tokio::join!(failed, async {
+            drop(endpoint.accept().await.expect("first try"));
+            drop(endpoint.accept().await.expect("retry"));
+        });
+        assert!(answer.is_err());
+        assert_eq!(state.shared.upstream.running(), 0);
     }
 
     #[tokio::test]

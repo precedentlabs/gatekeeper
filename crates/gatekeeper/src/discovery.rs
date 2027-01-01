@@ -225,13 +225,14 @@ async fn ask(
         // It lists 20 models unless told otherwise.
         url.set_query(Some("limit=1000"));
     }
-    let answer = state
-        .client(endpoint, false)?
+    let client = state.client(endpoint, false)?;
+    let answer = client
         .get(url)
         .headers(headers::to_upstream(&HeaderMap::new(), endpoint, token))
         .timeout(timeout)
-        .send();
-    Ok(answer.await?)
+        .send()
+        .await?;
+    Ok(client.answered(answer))
 }
 
 async fn list(
@@ -436,9 +437,21 @@ mod tests {
         assert!(log.contains("status=500"), "{log}");
         assert!(!log.contains("SECRET") && !log.contains("sk-1"), "{log}");
         assert_eq!(found(&state, gpu).await, ["a", "b", "c"]);
-        let requests = &upstream.0.lock().requests;
-        assert_eq!(requests.len(), 7, "no redirect is followed");
-        assert!(requests.iter().all(|r| r == "GET /v1/models Bearer sk-1"));
+        {
+            let requests = &upstream.0.lock().requests;
+            assert_eq!(requests.len(), 7, "no redirect is followed");
+            assert!(requests.iter().all(|r| r == "GET /v1/models Bearer sk-1"));
+        }
+
+        // An open answer from `ask` counts on its client until dropped.
+        upstream.says(200, r#"{"data":[]}"#);
+        let loaded = load(&state, gpu).await.expect("endpoint");
+        let Ok(answer) = ask(&state, &loaded, None, TIMEOUT).await else {
+            panic!("an answer");
+        };
+        assert_eq!(state.shared.upstream.running(), 1);
+        drop(answer);
+        assert_eq!(state.shared.upstream.running(), 0);
     }
 
     #[tokio::test]

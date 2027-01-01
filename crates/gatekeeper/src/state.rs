@@ -1,9 +1,10 @@
 //! What every connection and request shares: with all of the server, and with those of its realm.
 
 use std::{
+    ops::Deref,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -61,14 +62,55 @@ pub(crate) type AsyncLock<T = ()> = tokio::sync::Mutex<T>;
 #[expect(clippy::disallowed_types, reason = "held while a change is written")]
 pub type Rights = tokio::sync::RwLock<()>;
 
-/// Must be a power of two so [`ClientPool::pick`] can mask with `SHARDS - 1`.
 const SHARDS: usize = 8;
-const MAX_IDLE_PER_HOST: usize = 8;
-const _: () = assert!(SHARDS.is_power_of_two());
+/// Requests at once on a client before the next one is used, and the idle connections it keeps per
+/// host.
+const MAX_RUNNING: usize = 32;
+/// HTTP/2 receive window per stream; the connection gets [`MAX_RUNNING`] times this, so unread
+/// answers on one client cannot stall the other requests it takes before spilling over.
+const H2_STREAM_WINDOW: u32 = 512 << 10;
+#[expect(clippy::cast_possible_truncation, reason = "MAX_RUNNING is 32")]
+const H2_CONNECTION_WINDOW: u32 = H2_STREAM_WINDOW * MAX_RUNNING as u32;
+
+struct Shard {
+    client: reqwest::Client,
+    running: Running,
+}
+
+/// Every request holds a clone; the shard counts them.
+#[derive(Clone)]
+pub struct Running(Arc<()>);
+
+impl Running {
+    fn count(&self) -> usize {
+        Arc::strong_count(&self.0) - 1
+    }
+}
+
+/// A client for one request, which counts there until this or the body of its answer is dropped.
+pub struct Client<'a> {
+    client: &'a reqwest::Client,
+    running: Running,
+}
+
+impl Client<'_> {
+    /// Moves the request's count onto `answer`, so it stays until the body is dropped.
+    pub fn answered(self, mut answer: reqwest::Response) -> reqwest::Response {
+        answer.extensions_mut().insert(self.running);
+        answer
+    }
+}
+
+impl Deref for Client<'_> {
+    type Target = reqwest::Client;
+
+    fn deref(&self) -> &Self::Target {
+        self.client
+    }
+}
 
 struct ClientPool {
-    shards: Box<[reqwest::Client]>,
-    next: AtomicUsize,
+    shards: Box<[Shard]>,
 }
 
 /// The clients for all requests to endpoints. [`AppState::client`] picks one.
@@ -251,11 +293,7 @@ impl AppState {
     }
 
     /// The client for a request to the endpoint, which belongs to the service if it `is_global`.
-    pub fn client(
-        &self,
-        endpoint: &Endpoint,
-        is_global: bool,
-    ) -> Result<&reqwest::Client, NotPublic> {
+    pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic> {
         let Upstreams { any, public } = &self.shared.upstream;
         if is_global || !self.standing.load().public_only {
             return Ok(any.pick());
@@ -365,33 +403,56 @@ pub async fn both_permits(
 impl ClientPool {
     fn new(mut build: impl FnMut() -> reqwest::Result<reqwest::Client>) -> anyhow::Result<Self> {
         let shards = (0..SHARDS)
-            .map(|_| build().context("creating the HTTP clients for endpoints"))
+            .map(|_| {
+                Ok(Shard {
+                    client: build().context("creating the HTTP clients for endpoints")?,
+                    running: Running(Arc::new(())),
+                })
+            })
             .collect::<anyhow::Result<Box<[_]>>>()?;
-        Ok(Self {
-            shards,
-            next: AtomicUsize::new(0),
-        })
+        Ok(Self { shards })
     }
 
-    fn pick(&self) -> &reqwest::Client {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) & (SHARDS - 1);
-        &self.shards[index]
+    fn pick(&self) -> Client<'_> {
+        let shard = self
+            .shards
+            .iter()
+            .min_by_key(|shard| shard.running.count().max(MAX_RUNNING - 1))
+            .unwrap_or(&self.shards[0]);
+        Client {
+            client: &shard.client,
+            running: shard.running.clone(),
+        }
     }
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(MAX_RUNNING)
+        .http2_initial_stream_window_size(H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
 }
 
 impl Upstreams {
     fn new() -> anyhow::Result<Self> {
-        let builder = || {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-        };
         Ok(Self {
-            any: ClientPool::new(|| builder().build())?,
-            public: ClientPool::new(|| builder().dns_resolver(PublicOnly).build())?,
+            any: ClientPool::new(|| client_builder().build())?,
+            public: ClientPool::new(|| client_builder().dns_resolver(PublicOnly).build())?,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        let count = |pool: &ClientPool| {
+            pool.shards
+                .iter()
+                .map(|shard| shard.running.count())
+                .sum::<usize>()
+        };
+        count(&self.any) + count(&self.public)
     }
 }
 
@@ -430,7 +491,7 @@ impl Reloads {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::pending, net::Ipv4Addr, pin::pin};
+    use std::{future::pending, net::Ipv4Addr, pin::pin, sync::atomic::AtomicUsize};
 
     use futures_util::{FutureExt as _, future::join_all};
     use gk_policy::Qos;
@@ -805,7 +866,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstreams_round_robin_across_shards_and_isolate_public_pool() {
+    async fn upstreams_reuse_first_shard_spill_over_and_isolate_public_pool() {
         use foldhash::HashSet;
 
         use crate::catalog::testing::endpoint;
@@ -814,25 +875,52 @@ mod tests {
         let state = state(&dir);
         let private = endpoint("http://127.0.0.1:8080");
         let public = endpoint("https://api.example.com");
+        let ptr = |client: &Client<'_>| std::ptr::from_ref::<reqwest::Client>(client);
 
-        let cycle = |ep: &Endpoint| {
-            let first: Vec<_> = (0..SHARDS)
-                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
-                .collect();
-            let set: HashSet<_> = first.iter().copied().collect();
-            assert_eq!(set.len(), SHARDS);
-            let second: Vec<_> = (0..SHARDS)
-                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
-                .collect();
-            assert_eq!(second, first);
-            set
-        };
+        // Sequential requests reuse the first shard.
+        let first = ptr(&state.client(&private, false).expect("client"));
+        for _ in 0..SHARDS {
+            assert_eq!(ptr(&state.client(&private, false).expect("client")), first);
+        }
+        assert_eq!(state.shared.upstream.running(), 0);
 
-        // `any` cycles deterministically through `SHARDS` distinct clients.
-        let any_set = cycle(&private);
+        // Fill every shard to MAX_RUNNING; the first stays in use until MAX_RUNNING are held,
+        // then requests spill to the next shard in order.
+        let mut held = Vec::with_capacity(SHARDS);
+        let mut any_set = HashSet::default();
+        for _ in 0..SHARDS {
+            let group: Vec<_> = (0..MAX_RUNNING)
+                .map(|_| state.client(&private, false).expect("client"))
+                .collect();
+            let shard_ptr = ptr(&group[0]);
+            assert!(group.iter().all(|c| ptr(c) == shard_ptr));
+            assert!(
+                any_set.insert(shard_ptr),
+                "each full shard spills to a new one"
+            );
+            held.push(group);
+        }
+        assert_eq!(any_set.len(), SHARDS);
+
+        // With all shards full, picks go to the shard with the fewest running requests.
+        let overflow: Vec<_> = (0..SHARDS)
+            .map(|_| state.client(&private, false).expect("client"))
+            .collect();
+        let overflow_set: HashSet<_> = overflow.iter().map(ptr).collect();
+        assert_eq!(overflow_set, any_set);
+        let freed_ptr = ptr(&held[3][0]);
+        held[3].pop();
+        assert_eq!(
+            ptr(&state.client(&private, false).expect("client")),
+            freed_ptr,
+            "picks the shard with the fewest running requests"
+        );
+        drop(overflow);
+        drop(held);
+        assert_eq!(state.shared.upstream.running(), 0);
 
         // Under `public_only`, literal private endpoints are rejected, global ones use `any`,
-        // and public ones cycle through a disjoint `public` shard set.
+        // and public ones use a disjoint `public` shard set.
         let standing = Standing {
             public_only: true,
             ..Standing::service()
@@ -841,23 +929,27 @@ mod tests {
 
         state
             .client(&private, false)
-            .expect_err("private endpoint blocked for public_only tenant");
-        let global_ptr = std::ptr::from_ref(state.client(&private, true).expect("global uses any"));
+            .err()
+            .expect("private endpoint blocked for public_only tenant");
+        let global_ptr = ptr(&state.client(&private, true).expect("global uses any"));
         assert!(any_set.contains(&global_ptr));
 
-        let public_set = cycle(&public);
-        assert!(any_set.is_disjoint(&public_set));
-
-        // Verify check_url allows names and every public shard rejects resolving a private name.
+        // Every public shard is disjoint from `any` and rejects resolving a private name.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("a free port");
         let address = listener.local_addr().expect("bound");
         let localhost = endpoint(&format!("http://localhost:{}/", address.port()));
+        let mut filler = Vec::with_capacity(SHARDS * MAX_RUNNING);
+        let mut public_set = HashSet::default();
         for shard in 0..SHARDS {
             let client = state
                 .client(&localhost, false)
                 .expect("check_url allows host names");
+            assert!(
+                public_set.insert(ptr(&client)),
+                "shard {shard} already tested"
+            );
             let error = client
                 .get(localhost.base_url().clone())
                 .timeout(Duration::from_secs(10))
@@ -868,7 +960,71 @@ mod tests {
                 anyhow::Chain::new(&error).any(<dyn std::error::Error>::is::<NotPublic>),
                 "shard {shard}: {error:?}"
             );
+            drop(client);
+            filler.extend((0..MAX_RUNNING).map(|_| state.client(&public, false).expect("client")));
         }
+        assert_eq!(public_set.len(), SHARDS);
+        assert!(any_set.is_disjoint(&public_set));
+        drop(filler);
+        assert_eq!(state.shared.upstream.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn unread_http2_answers_on_one_client_do_not_stall_other_requests() {
+        use std::convert::Infallible;
+
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let big = Bytes::from(vec![b'x'; 4 << 20]);
+        let small = Bytes::from(vec![b'y'; 8 << 10]);
+        let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+            let body = [&small, &big][usize::from(request.uri().path() == "/big")].clone();
+            std::future::ready(Ok::<_, Infallible>(hyper::Response::new(Full::new(body))))
+        });
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let client = client_builder()
+            .http2_prior_knowledge()
+            .build()
+            .expect("h2 client");
+        let mut held = Vec::with_capacity(MAX_RUNNING - 1);
+        for _ in 0..MAX_RUNNING - 1 {
+            let answer = client
+                .get(format!("http://{address}/big"))
+                .send()
+                .await
+                .expect("head arrives");
+            assert_eq!(answer.status(), 200);
+            held.push(answer);
+        }
+        settle().await;
+
+        let answer = client
+            .get(format!("http://{address}/small"))
+            .send()
+            .await
+            .expect("small head arrives");
+        assert_eq!(answer.status(), 200);
+        let body = timeout(Duration::from_secs(5), answer.bytes())
+            .await
+            .expect("small body does not stall")
+            .expect("readable");
+        assert_eq!(body.len(), 8 << 10);
+        drop(held);
+        server.abort();
     }
 
     /// Answers every request with "ok" and counts the connections in `opened`.
