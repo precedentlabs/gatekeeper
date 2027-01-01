@@ -123,8 +123,9 @@ pub async fn read(mut answer: reqwest::Response, endpoint: Option<i64>) -> ApiEr
 }
 
 /// The data for the client if that of an `event`, or a whole answer, tells of an error, and what the
-/// error is called. The rest stays, without the `message`, `detail` and `user_id` beside an error at
-/// the top level.
+/// error is called.
+///
+/// The rest stays, without the `message`, `detail` and `user_id` beside an error at the top level.
 pub fn retell(event: &[u8]) -> Option<(Names<'_>, Vec<u8>)> {
     let json = std::str::from_utf8(event).ok()?;
     if !json.contains(QUOTED_ERROR) {

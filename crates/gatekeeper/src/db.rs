@@ -833,6 +833,7 @@ mod tests {
 
     const DOWNGRADE_030: &str = "DROP INDEX policy_block_policy; DROP INDEX policy_edge_policy; \
                                  DROP INDEX policy_edge_to; PRAGMA user_version = 3;";
+    const DOWNGRADE_035: &str = "PRAGMA user_version = 3;";
 
     async fn indexes(db: &Db) -> Vec<(String, String)> {
         db.read(|conn| {
@@ -850,40 +851,39 @@ mod tests {
     #[tokio::test]
     async fn a_database_of_version_3_gets_the_policy_indexes_and_keeps_its_rows() {
         let dir = tempfile::tempdir().expect("temp dir");
-        for (schema, name) in [(Schema::Tenant, "tenant"), (Schema::Service, "service")] {
-            for (release, downgrade) in [
-                ("0.3.0", DOWNGRADE_030),
-                ("0.3.5", "PRAGMA user_version = 3;"),
-            ] {
-                let case = format!("{name}-{release}");
-                let path = dir.path().join(&case);
-                Db::create(&path, schema, |_| Ok(())).expect("a new file");
-                let new = Db::open(&path).expect("opens what it created");
-                let expected = indexes(&new).await;
-                new.write(add_group(1)).await.expect("a valid statement");
-                drop(new);
-                let old = Connection::open(&path).expect("opens beside no other");
-                old.execute_batch(downgrade).expect("valid statements");
-                drop(old);
+        for (case, schema, downgrade) in [
+            ("tenant of 0.3.0", Schema::Tenant, DOWNGRADE_030),
+            ("tenant of 0.3.5", Schema::Tenant, DOWNGRADE_035),
+            ("service of 0.3.0", Schema::Service, DOWNGRADE_030),
+            ("service of 0.3.5", Schema::Service, DOWNGRADE_035),
+        ] {
+            let path = dir.path().join(case);
+            Db::create(&path, schema, |_| Ok(())).expect("a new file");
+            let new = Db::open(&path).expect("opens what it created");
+            let expected = indexes(&new).await;
+            new.write(add_group(1)).await.expect("a valid statement");
+            drop(new);
+            let old = Connection::open(&path).expect("opens beside no other");
+            old.execute_batch(downgrade).expect("valid statements");
+            drop(old);
 
-                let (logged, _logging) = Log::capture();
-                drop(Db::open(&path).expect("opens version 3"));
-                let upgrade_lines: Vec<_> = logged
-                    .text()
-                    .lines()
-                    .filter(|line| line.contains("migrated database schema"))
-                    .map(ToOwned::to_owned)
-                    .collect();
-                assert_eq!(upgrade_lines.len(), 1, "{case}: {upgrade_lines:?}");
-                let db = Db::open(&path).expect("opens it again");
-                assert_eq!(
-                    db.read(user_version).await.expect("version"),
-                    SCHEMA_VERSION,
-                    "{case}"
-                );
-                assert_eq!(indexes(&db).await, expected, "{case}");
-                assert_eq!(groups(&db).await, ["1"], "{case}");
-            }
+            let (logged, _logging) = Log::capture();
+            drop(Db::open(&path).expect("opens version 3"));
+            let upgrade_lines: Vec<_> = logged
+                .text()
+                .lines()
+                .filter(|line| line.contains("migrated database schema"))
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(upgrade_lines.len(), 1, "{case}: {upgrade_lines:?}");
+            let db = Db::open(&path).expect("opens it again");
+            assert_eq!(
+                db.read(user_version).await.expect("version"),
+                SCHEMA_VERSION,
+                "{case}"
+            );
+            assert_eq!(indexes(&db).await, expected, "{case}");
+            assert_eq!(groups(&db).await, ["1"], "{case}");
         }
     }
 
