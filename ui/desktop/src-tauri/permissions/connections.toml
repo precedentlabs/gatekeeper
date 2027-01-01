@@ -12,4 +12,11 @@ commands.allow = [
     "disconnect",
     "copy_url",
     "open_dashboard",
+    "updater_state",
+    "check_for_update",
+    "install_update",
+    "open_release_page",
+    "set_auto_check",
+    "skip_update",
+    "clear_skipped_version",
 ]

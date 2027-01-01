@@ -7,9 +7,11 @@
 pub mod commands;
 pub mod connections;
 pub mod error;
+pub mod json_file;
 pub mod notices;
 pub mod secrets;
 pub mod tray;
+pub mod updater;
 pub mod window;
 
 use std::{
@@ -31,6 +33,7 @@ use crate::{
     error::AppError,
     notices::Notices,
     tray::Tray,
+    updater::{UpdateWatches, Updater},
 };
 
 /// How long quitting waits for the tunnels; ending the process closes them as well.
@@ -74,6 +77,7 @@ fn main() -> anyhow::Result<()> {
         .context("finding the configuration folder: this user has no home folder")?;
     let (changes, changed) = mpsc::channel(CHANGES);
     let notices = Notices::open(&dir);
+    let (updater, update_watches) = Updater::new(&dir);
 
     let app = tauri::Builder::default()
         // First, so that a second start ends before it does anything.
@@ -93,7 +97,9 @@ fn main() -> anyhow::Result<()> {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Connections::new(dir, changes))
+        .manage(updater)
         .invoke_handler(tauri::generate_handler![
             commands::list_profiles,
             commands::preview_invite,
@@ -105,13 +111,27 @@ fn main() -> anyhow::Result<()> {
             commands::disconnect,
             commands::copy_url,
             commands::open_dashboard,
+            commands::updater_state,
+            commands::check_for_update,
+            commands::install_update,
+            commands::open_release_page,
+            commands::set_auto_check,
+            commands::skip_update,
+            commands::clear_skipped_version,
         ])
         .on_window_event(window::on_event)
         .setup(move |app| {
             let tray = Tray::new(app.handle())?;
-            // Detached: both run until the app exits.
-            tauri::async_runtime::spawn(follow(app.handle().clone(), tray, notices, changed));
+            // Detached: all run until the app exits.
+            tauri::async_runtime::spawn(follow(
+                app.handle().clone(),
+                tray,
+                notices,
+                changed,
+                update_watches,
+            ));
             tauri::async_runtime::spawn(start(app.handle().clone()));
+            tauri::async_runtime::spawn(updater::background_loop(app.handle().clone()));
             if args.background {
                 window::put_away(app.handle());
             } else {
@@ -123,19 +143,21 @@ fn main() -> anyhow::Result<()> {
         .context("starting the app")?;
 
     app.run(|app, event| match event {
-        RunEvent::Exit => {
-            let connections = app.state::<Connections>();
-            let stopped = async { timeout(STOP_TIMEOUT, connections.stop_all()).await };
-            if tauri::async_runtime::block_on(stopped).is_err() {
-                tracing::warn!("a tunnel did not stop in time");
-            }
-        }
+        RunEvent::Exit => tauri::async_runtime::block_on(shutdown(app)),
         // A click on the dock icon.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => window::show(app),
         _ => {}
     });
     Ok(())
+}
+
+/// Stops all running tunnels before the process exits or restarts.
+pub async fn shutdown(app: &AppHandle) {
+    let connections = app.state::<Connections>();
+    if timeout(STOP_TIMEOUT, connections.stop_all()).await.is_err() {
+        tracing::warn!("a tunnel did not stop in time");
+    }
 }
 
 #[expect(clippy::disallowed_types, reason = "the macro writes the maps")]
@@ -159,33 +181,60 @@ async fn follow(
     mut tray: Tray,
     mut notices: Notices,
     mut changed: mpsc::Receiver<Change>,
+    mut updates: UpdateWatches,
 ) {
     let connections = app.state::<Connections>();
+    let mut watching_tray = true;
+    let mut watching_state = true;
     loop {
         match connections.list().await {
             Ok(list) => {
-                if let Err(error) = tray.show(&list) {
+                let shown = tray.show(&list, updates.tray.borrow_and_update().as_deref());
+                if let Err(error) = shown {
                     tracing::warn!(%error, "the tray could not be updated");
                 }
             }
             Err(error) => tracing::warn!(%error, "the connections could not be read"),
         }
-        match changed.recv().await {
-            Some(Change::Status(status)) => {
-                if let Err(error) = app.emit("tunnel-status", &status) {
-                    tracing::warn!(%error, "the window was not told about a change");
-                }
-                if status.passphrase_needed {
-                    window::show(&app);
-                }
-            }
-            Some(Change::Profiles) => {}
-            Some(Change::Limits { id, limits }) => {
-                if let Err(error) = notify(&app, &mut notices, &id, &limits).await {
-                    tracing::warn!(%error, "the monthly limits of a connection were not checked");
+        tokio::select! {
+            change = changed.recv() => match change {
+                Some(change) => handle_change(&app, &mut notices, change).await,
+                None => break,
+            },
+            res = updates.tray.changed(), if watching_tray => {
+                if res.is_err() {
+                    watching_tray = false;
                 }
             }
-            None => break,
+            res = updates.state.changed(), if watching_state => {
+                if res.is_ok() {
+                    let snapshot = updates.state.borrow_and_update().clone();
+                    if let Err(error) = app.emit(updater::STATE_EVENT, &snapshot) {
+                        tracing::warn!(%error, "the window was not told about an update state change");
+                    }
+                } else {
+                    watching_state = false;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_change(app: &AppHandle, notices: &mut Notices, change: Change) {
+    match change {
+        Change::Status(status) => {
+            if let Err(error) = app.emit("tunnel-status", &status) {
+                tracing::warn!(%error, "the window was not told about a change");
+            }
+            if status.passphrase_needed {
+                window::show(app);
+            }
+        }
+        Change::Profiles => {}
+        Change::Limits { id, limits } => {
+            if let Err(error) = notify(app, notices, &id, &limits).await {
+                tracing::warn!(%error, "the monthly limits of a connection were not checked");
+            }
         }
     }
 }
