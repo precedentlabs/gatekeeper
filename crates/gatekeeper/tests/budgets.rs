@@ -9,7 +9,7 @@ use gatekeeper::{audit::Kind, prices::Prices};
 use gk_policy::{BlockSettings, Counting, Spent, Target};
 use harness::{
     detail,
-    gateway::{MESSAGE, STREAM, chat, running, settings, spawn, status, text},
+    gateway::{MESSAGE, STREAM, chat, max, running, settings, spawn, status, text},
     management::{call, get, next_limits, put},
     pass, refusal,
     upstream::{Reply, gate},
@@ -212,11 +212,19 @@ async fn a_stream_that_the_client_leaves_counts_its_estimate() {
 #[tokio::test]
 async fn a_client_that_leaves_after_the_whole_text_pays_what_the_endpoint_reports() {
     let (gateway, upstream, _) = gateway_with_model().await;
-    // What the two requests cost together.
-    let alice = gateway
-        .user("alice", settings(|s| s.budget = Some(monthly(500_000))))
-        .await;
+    let limited = settings(|s| {
+        s.budget = Some(monthly(500_000)); // what the two requests cost together
+        s.concurrency = Some(max(1));
+    });
+    let alice = gateway.user("alice", limited).await;
     gateway.set_spent("alice", Spent::default()).await;
+    let user = gateway.server.user("alice").await;
+    let endpoint = {
+        let live = gateway.state.live.load();
+        live.catalog.by_name("m").expect("a model").routes[0]
+            .endpoint
+            .id
+    };
     let cases = [
         (
             "/v1/responses",
@@ -248,8 +256,10 @@ async fn a_client_that_leaves_after_the_whole_text_pays_what_the_endpoint_report
         drop(answer);
         // Another request in between lets the gateway hear that the client left this one.
         assert_eq!(text(alice.request(Method::GET, "/v1/models")).await.0, 200);
+        assert_eq!(gateway.running(endpoint, user), (1, 1), "{path}");
         has_left.add_permits(1);
         let rows = gateway.usage(n + 1).await;
+        assert_eq!(gateway.running(endpoint, user), (0, 0), "{path}");
         let counted = ["tok_in", "tok_out"].map(|tokens| rows[n][tokens].as_u64());
         assert_eq!(counted, [Some(200_000), Some(5000)], "{path}");
     }
@@ -265,25 +275,26 @@ async fn a_continuation_that_is_cut_off_counts_at_least_the_stored_response_as_i
         let request = alice.request(Method::POST, "/v1/responses");
         request.body(format!(r#"{{"model":"m"{fields}}}"#))
     };
-    let stored =
-        r#"{"id":"r1","usage":{"input_tokens":200000,"output_tokens":5000,"total_tokens":205000}}"#;
-    upstream.script(Reply::default().head(200, &[]).send(stored));
-    assert_eq!(text(ask("")).await.0, 200);
+    let stored = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":\
+                  {\"input_tokens\":200000,\"output_tokens\":5000}}}\n\n";
+    upstream.script(Reply::default().head(200, STREAM).send(stored));
+    assert_eq!(text(ask(r#","stream":true"#)).await.0, 200);
 
-    let event = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n";
     let never = gate();
-    upstream.script(Reply::default().head(200, STREAM).send(event).wait(&never));
-    let request = ask(r#","previous_response_id":"r1","stream":true"#);
-    let mut answer = request.send().await.expect("an answer");
-    assert!(answer.chunk().await.expect("no error").is_some());
-    drop(answer);
-    let rows = gateway.usage(2).await;
-    let input = ["tok_in", "tok_cache_read", "tok_cache_write"];
-    let input: u64 = input
-        .iter()
-        .filter_map(|&kind| rows[1][kind].as_u64())
-        .sum();
-    assert!(input >= 205_000, "{input} input tokens");
+    // The second one continues a response whose tokens are an estimate too.
+    for (n, (previous, id)) in [("r1", "r2"), ("r2", "r3")].into_iter().enumerate() {
+        let event = format!("data: {{\"response\":{{\"id\":\"{id}\"}}}}\n\n");
+        upstream.script(Reply::default().head(200, STREAM).send(event).wait(&never));
+        let request = ask(&format!(
+            r#","previous_response_id":"{previous}","stream":true"#
+        ));
+        let mut answer = request.send().await.expect("an answer");
+        assert!(answer.chunk().await.expect("no error").is_some());
+        drop(answer);
+        let rows = gateway.usage(n + 2).await;
+        assert_eq!(rows[n + 1]["tok_in"], 205_000, "{id}");
+    }
     gateway.stop().await;
 }
 

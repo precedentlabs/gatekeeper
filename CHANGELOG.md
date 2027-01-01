@@ -23,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - FreeBSD backup: one damaged tenant database no longer stops the backup of all others and the next update. Its files are copied as they are, the script names it and ends with status 3, and older archives are kept.
 - Many people who join with a seat code at the same moment, and admin changes made meanwhile, no longer wait for one full reload each: in a large organization joins could take longer than 20 seconds and fail.
 - Requests to an endpoint that come a few seconds apart use its open connection again instead of connecting anew.
+- A streamed answer that the client leaves after its last word, but before the endpoint has reported the usage, is charged what the endpoint reports instead of an estimate. For this GateKeeper reads on for up to 5 seconds, in which the request still counts as running.
+- Estimated usage no longer counts images, files and recordings in base64 as text: each counts 2,000 input tokens plus 1 per 400 bytes. This applies to cancelled requests and to servers that report no usage.
+- A cancelled request that continues a stored response counts at least that response's tokens as input, and one cancelled before an endpoint was connected costs nothing.
 
 ### Security
 

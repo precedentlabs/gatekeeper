@@ -25,6 +25,8 @@ struct Owner {
     user: i64,
     /// The only one that has the response.
     endpoint: EndpointKey,
+    /// Input and output, reported or else estimated.
+    tokens: u64,
 }
 
 /// An endpoint of the tenant or of the service, whose ids may be the same. An own endpoint can give
@@ -58,18 +60,22 @@ impl Default for Responses {
 
 impl Responses {
     /// An id that already belongs to another user stays with that one.
-    pub(super) fn insert(&self, id: &str, user: i64, endpoint: EndpointKey) {
+    pub(super) fn insert(&self, id: &str, user: i64, endpoint: EndpointKey, tokens: u64) {
         if id.len() <= MAX_ID {
-            let own = || Owner { user, endpoint };
+            let own = || Owner {
+                user,
+                endpoint,
+                tokens,
+            };
             let entry = self.0.entry(id.into());
             entry.or_insert_with_if(own, |owner| owner.user == user);
         }
     }
 
-    /// The endpoint that has the response, if it belongs to the user.
-    pub(super) fn endpoint(&self, id: &str, user: i64) -> Option<EndpointKey> {
+    /// The endpoint that has the response, and its tokens, if it belongs to the user.
+    pub(super) fn get(&self, id: &str, user: i64) -> Option<(EndpointKey, u64)> {
         let owner = self.0.get(id)?;
-        (owner.user == user).then_some(owner.endpoint)
+        (owner.user == user).then_some((owner.endpoint, owner.tokens))
     }
 }
 
@@ -119,18 +125,18 @@ mod tests {
     fn only_own_responses_can_be_continued() {
         let responses = Responses::default();
         let [seven, eight] = [7, 8].map(|id| EndpointKey { global: false, id });
-        responses.insert("resp_1", 1, seven);
-        assert_eq!(responses.endpoint("resp_1", 1), Some(seven));
-        assert_eq!(responses.endpoint("resp_1", 2), None);
-        assert_eq!(responses.endpoint("resp_2", 1), None);
-        responses.insert("resp_1", 2, eight);
-        assert_eq!(responses.endpoint("resp_1", 2), None, "it is taken");
-        assert_eq!(responses.endpoint("resp_1", 1), Some(seven));
-        responses.insert("resp_1", 1, eight);
-        assert_eq!(responses.endpoint("resp_1", 1), Some(eight));
+        responses.insert("resp_1", 1, seven, 5);
+        assert_eq!(responses.get("resp_1", 1), Some((seven, 5)));
+        assert_eq!(responses.get("resp_1", 2), None);
+        assert_eq!(responses.get("resp_2", 1), None);
+        responses.insert("resp_1", 2, eight, 6);
+        assert_eq!(responses.get("resp_1", 2), None, "it is taken");
+        assert_eq!(responses.get("resp_1", 1), Some((seven, 5)));
+        responses.insert("resp_1", 1, eight, 7);
+        assert_eq!(responses.get("resp_1", 1), Some((eight, 7)));
         let long = "x".repeat(MAX_ID + 1);
-        responses.insert(&long, 1, seven);
-        assert_eq!(responses.endpoint(&long, 1), None, "too long to keep");
+        responses.insert(&long, 1, seven, 5);
+        assert_eq!(responses.get(&long, 1), None, "too long to keep");
     }
 
     #[test]

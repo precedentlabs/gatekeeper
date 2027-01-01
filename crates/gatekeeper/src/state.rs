@@ -29,7 +29,7 @@ use crate::{
     end_date,
     error::ApiError,
     ledger::Ledger,
-    proxy::{ProxyState, balance::Balancer},
+    proxy::{ProxyState, balance::Balancer, meter::ReadOns},
     public_ip::{self, NotPublic, PublicOnly},
     realm::{Realm, Refusal, Standing},
     seal::Cipher,
@@ -151,6 +151,8 @@ pub struct Shared {
     pub balancer: Arc<Balancer>,
     /// What the tenants use of the service's models.
     pub ledger: Ledger,
+    /// Answers whose client left that are read on for their usage.
+    pub read_ons: ReadOns,
 }
 
 impl Shared {
@@ -175,6 +177,7 @@ impl Shared {
             rights: Arc::default(),
             globals: ArcSwap::default(),
             balancer: Arc::new(balancer),
+            read_ons: ReadOns::default(),
         })
     }
 }

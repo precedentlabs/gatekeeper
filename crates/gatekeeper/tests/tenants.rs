@@ -518,7 +518,7 @@ async fn a_new_tenant_replaces_what_is_left_of_an_unfinished_one_but_no_data() {
         ),
         ("an empty file", None, Some(b"".as_slice()), None),
     ] {
-        let server = with_forgotten(fill, overwrite).await;
+        let server = Box::pin(with_forgotten(fill, overwrite)).await;
         let config = server.state().shared.config.clone();
         let anna = server.connect("service/anna", true).await;
         let new = new_tenant("b").to_string();

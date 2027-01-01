@@ -57,6 +57,11 @@ const FREE_FORM: [&str; 13] = [
     "client_metadata",
     "svg_usage",
 ];
+/// Estimated input tokens of an image, a file or a recording, beside [`MEDIA_BYTES_PER_TOKEN`].
+const MEDIA_TOKENS: u64 = 2_000;
+const MEDIA_BYTES_PER_TOKEN: u64 = 400;
+/// The longest beginning of a `data:` URL. Behind a longer one, text could pass for media.
+const MAX_MEDIA_LABEL: usize = 128;
 /// The `type` of an item that records which model made an image. Clients send it back.
 const PAST_CALL: &str = r#""image_generation_call""#;
 /// The parameter to blame when a nested object chooses a model.
@@ -162,6 +167,7 @@ pub struct Body<'a> {
     model: Cow<'a, str>,
     stream: bool,
     hides_usage: bool,
+    input_tokens: u64,
 }
 
 enum Repr<'a> {
@@ -191,7 +197,7 @@ impl<'a> Body<'a> {
         }
         let check_options = matches!(api, Api::Chat | Api::Completions);
         if parser.needs_dedup {
-            return parse_deduplicated(json, check_options, &parser.options);
+            return parse_deduplicated(&parser, check_options);
         }
 
         let (m_start, m_end, model_escaped) = parser.model.ok_or(INVALID_MODEL)?;
@@ -200,15 +206,14 @@ impl<'a> Body<'a> {
         let stream = is_true(parser.stream).ok_or(INVALID_STREAM)?;
         let stream_patch = if stream && check_options {
             match parser.options.resolve(json, parser.root_close)? {
-                OptionsOutcome::Deduplicate => {
-                    return parse_deduplicated(json, check_options, &parser.options);
-                }
+                OptionsOutcome::Deduplicate => return parse_deduplicated(&parser, check_options),
                 OptionsOutcome::Patch(patch) => patch,
             }
         } else {
             None
         };
         let hides_usage = stream_patch.is_some();
+        let input_tokens = parser.input_tokens();
         Ok(Self {
             repr: Repr::Raw {
                 raw: body,
@@ -219,6 +224,7 @@ impl<'a> Body<'a> {
             model,
             stream,
             hides_usage,
+            input_tokens,
         })
     }
 
@@ -234,6 +240,12 @@ impl<'a> Body<'a> {
     /// Whether the stream will carry a usage event the client did not ask for.
     pub const fn hides_usage(&self) -> bool {
         self.hides_usage
+    }
+
+    /// An estimate, for when the endpoint reports none: 4 bytes of text per token, and
+    /// [`MEDIA_TOKENS`] and more for each string that is media.
+    pub const fn input_tokens(&self) -> u64 {
+        self.input_tokens
     }
 
     /// The client's raw JSON value of a top-level field.
@@ -285,12 +297,9 @@ impl<'a> Body<'a> {
 }
 
 /// Cold fallback for bodies with duplicate keys or escaped decided keys.
-fn parse_deduplicated<'a>(
-    json: &'a str,
-    check_options: bool,
-    options_state: &OptionsState<'_>,
-) -> Result<Body<'a>, ApiError> {
-    let mut fields: Fields<'a> = serde_json::from_str(json).map_err(|_| NOT_AN_OBJECT)?;
+fn parse_deduplicated<'a>(parser: &Parser<'a>, check_options: bool) -> Result<Body<'a>, ApiError> {
+    let options_state = &parser.options;
+    let mut fields: Fields<'a> = serde_json::from_str(parser.json).map_err(|_| NOT_AN_OBJECT)?;
     let model = fields
         .get(MODEL)
         .and_then(|model| serde_json::from_str::<String>(model.get()).ok())
@@ -314,6 +323,7 @@ fn parse_deduplicated<'a>(
         model: Cow::Owned(model),
         stream,
         hides_usage,
+        input_tokens: parser.input_tokens(),
     })
 }
 
@@ -596,6 +606,9 @@ struct Parser<'a> {
     first_refused: Option<&'static str>,
     needs_dedup: bool,
     root_close: usize,
+    /// The strings that are media, and their bytes.
+    media: u64,
+    media_bytes: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -629,7 +642,16 @@ impl<'a> Parser<'a> {
             first_refused: None,
             needs_dedup: false,
             root_close: 0,
+            media: 0,
+            media_bytes: 0,
         }
+    }
+
+    const fn input_tokens(&self) -> u64 {
+        let text = (self.bytes.len() as u64).saturating_sub(self.media_bytes);
+        let media = self.media.saturating_mul(MEDIA_TOKENS)
+            + self.media_bytes.div_ceil(MEDIA_BYTES_PER_TOKEN);
+        text.div_ceil(4) + media
     }
 
     const fn in_stream_options_object(&self) -> bool {
@@ -790,9 +812,14 @@ impl<'a> Parser<'a> {
                 let ((from, to), has_escape) =
                     parse_string(self.bytes, &mut self.pos).ok_or(NOT_AN_OBJECT)?;
                 let pending = std::mem::replace(&mut self.pending_value, Value::Searched);
-                if let Value::Type { unique } = pending {
-                    let raw = self.json.get(from..to).ok_or(NOT_AN_OBJECT)?;
-                    self.objects.add_type(raw, has_escape, unique)?;
+                let raw = self.json.get(from..to).ok_or(NOT_AN_OBJECT)?;
+                match pending {
+                    Value::Type { unique } => self.objects.add_type(raw, has_escape, unique)?,
+                    Value::Media { is_plain } if is_media(raw, is_plain) => {
+                        self.media += 1;
+                        self.media_bytes += raw.len() as u64;
+                    }
+                    _ => {}
                 }
                 self.record_primitive_value(from, to, has_escape);
                 Ok(Expect::CommaOrEnd)
@@ -948,6 +975,10 @@ enum Value {
     Type {
         unique: u128,
     },
+    /// Media if it [`is_media`]; with `is_plain` also without a label.
+    Media {
+        is_plain: bool,
+    },
 }
 
 /// What [`Parser`] knows about the objects it is in: one bit for each level.
@@ -980,6 +1011,10 @@ impl OpenObjects {
             self.is_past_call &= !level;
             return Value::Type { unique };
         }
+        if matches!(key, "data" | "file_data" | "url" | "image_url") {
+            let is_plain = matches!(key, "data" | "file_data");
+            return Value::Media { is_plain };
+        }
         if depth > 1 && key == "input" {
             return Value::Input;
         }
@@ -1003,6 +1038,44 @@ impl OpenObjects {
     }
 }
 
+/// Whether a string, still in quotes, is a base64 `data:` URL or, with `is_plain`, base64 alone.
+/// Looks at every byte: a prompt must not pass for media.
+fn is_media(string: &str, is_plain: bool) -> bool {
+    let text = string.trim_matches('"');
+    let data = match text.split_once(',') {
+        Some((label, data)) if is_base64_label(label) => data,
+        _ if is_plain => text,
+        _ => return false,
+    };
+    !data.is_empty() && is_base64(data)
+}
+
+fn is_base64_label(label: &str) -> bool {
+    let label = (label.len() <= MAX_MEDIA_LABEL).then(|| label.to_ascii_lowercase());
+    label.is_some_and(|label| label.starts_with("data:") && label.ends_with(";base64"))
+}
+
+/// `text` is the inside of a JSON string, in which some encoders escape `/`, `+` and `=`.
+fn is_base64(text: &str) -> bool {
+    let has_only_letters = |part: &str| {
+        let mut chunks = part.as_bytes().chunks(64);
+        chunks.all(|chunk| chunk.iter().fold(true, |all, &byte| all & is_letter(byte)))
+    };
+    let is_sign = |part: &str| {
+        let code = part.get(..5).unwrap_or_default();
+        let mut codes = ["u002f", "u002b", "u003d"].iter();
+        part.starts_with('/') || codes.any(|sign| code.eq_ignore_ascii_case(sign))
+    };
+    let mut parts = text.split('\\');
+    parts.next().is_some_and(has_only_letters)
+        && parts.all(|escaped| is_sign(escaped) && has_only_letters(escaped))
+}
+
+/// Of both base64 alphabets.
+const fn is_letter(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() | matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
 /// Decodes a quoted JSON string strictly, rejecting lone surrogates when `has_escape` is true.
 fn decode_strict_key(raw: &str, has_escape: bool, err: ApiError) -> Result<Cow<'_, str>, ApiError> {
     if has_escape {
@@ -1017,7 +1090,7 @@ fn decode_strict_key(raw: &str, has_escape: bool, err: ApiError) -> Result<Cow<'
 
 /// Strictly greater than every ASCII name matched by [`Parser::parse_key`] and [`OpenObjects`]:
 /// [`RAW_VALUE_MARKER`] (30 bytes), `FREE_FORM` (max 20 bytes, `"chat_template_kwargs"`),
-/// `"openrouter:"` (11 bytes), `"model"`, `"type"`, and `"input"`.
+/// `"openrouter:"` (11 bytes), `"model"`, `"type"`, `"input"`, and the media fields.
 const MAX_SCANNED_NAME: usize = 31;
 const _: () = {
     assert!(RAW_VALUE_MARKER.len() < MAX_SCANNED_NAME);
@@ -1926,5 +1999,73 @@ mod tests {
             Body::parse(&escaped_refused, Api::Chat),
             Err(ApiError::UnsupportedParameter("models"))
         ));
+    }
+
+    #[test]
+    fn the_input_estimate_takes_only_base64_in_media_fields_for_media() {
+        let base64 = format!("{}QQ==", "QUJDREVG+/-_".repeat(1000));
+        let png = format!("data:image/png;base64,{base64}");
+        let php = png.replace('/', r"\/");
+        let gson = png.replace('+', r"\u002B").replace('=', r"\u003d");
+        let words = "These are plain words. ".repeat(1000);
+        let hidden = format!("data:;base64,{words}");
+        let escaped = words.replace(['.', ' '], r"\u0020");
+        let long_label = format!("data:{words};base64,QUJD");
+        let plain = format!("data:text/plain,{base64}");
+        let content = |part: &str| format!(r#"{{"model":"m","input":[{{"content":[{part}]}}]}}"#);
+        let only = |key: &str, value: &str| content(&format!(r#"{{"{key}":"{value}"}}"#));
+        for (case, json, media) in [
+            ("an image", only("image_url", &png), &*png),
+            ("/ escaped", only("url", &php), &php),
+            ("+ and = escaped", only("url", &gson), &gson),
+            (
+                "capitals",
+                only("url", "DATA:A/B;BASE64,QQ=="),
+                "DATA:A/B;BASE64,QQ==",
+            ),
+            ("a file", only("file_data", &base64), &base64),
+            ("a file with a label", only("file_data", &png), &png),
+            (
+                "before its type",
+                content(&format!(
+                    r#"{{"source":{{"data":"{base64}","type":"base64"}}}}"#
+                )),
+                &base64,
+            ),
+            (
+                "a repeated field",
+                format!(r#"{{"model":"a","model":"m","x":{{"url":"{png}"}}}}"#),
+                &png,
+            ),
+            ("a text", only("text", &png), ""),
+            ("a content", only("content", &png), ""),
+            ("words in a file", only("data", &words), ""),
+            ("words in a URL", only("url", &hidden), ""),
+            ("escaped spaces", only("data", &escaped), ""),
+            ("words in the label", only("url", &long_label), ""),
+            ("a URL without a label", only("url", &base64), ""),
+            ("a URL with text", only("url", &plain), ""),
+            ("an empty file", only("data", ""), ""),
+            (
+                "metadata",
+                format!(r#"{{"model":"m","metadata":{{"data":"{base64}"}}}}"#),
+                "",
+            ),
+            (
+                "arguments",
+                content(&format!(r#"{{"input":{{"url":"{png}"}}}}"#)),
+                "",
+            ),
+        ] {
+            let raw = Bytes::from(json);
+            let tokens = parse_bytes(&raw, Api::Responses).input_tokens();
+            let (bytes, parts) = if media.is_empty() {
+                (0, 0)
+            } else {
+                (media.len() + 2, 1) // with the quotes
+            };
+            let expected = (raw.len() - bytes).div_ceil(4) + 2000 * parts + bytes.div_ceil(400);
+            assert_eq!(tokens, expected as u64, "{case}");
+        }
     }
 }

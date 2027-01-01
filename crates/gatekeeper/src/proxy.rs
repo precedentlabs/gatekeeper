@@ -168,16 +168,16 @@ async fn relay(
     if !model.routes.iter().any(speaks) {
         return Err(ApiError::UnsupportedApi);
     }
-    let forced = previous
+    let stored = previous
         .map(|id| {
-            let key = state.proxy.responses.endpoint(&id, identity.user_id);
+            let (key, tokens) = state.proxy.responses.get(&id, identity.user_id)?;
             let mut routes = model.routes.iter();
-            routes
-                .find(|route| key == Some(EndpointKey::new(&model, route)))
-                .map(|route| route.endpoint.id)
-                .ok_or(ApiError::PreviousResponseNotFound)
+            let route = routes.find(|route| key == EndpointKey::new(&model, route))?;
+            Some((route.endpoint.id, tokens))
         })
+        .map(|stored| stored.ok_or(ApiError::PreviousResponseNotFound))
         .transpose()?;
+    let (forced, stored_tokens) = stored.unzip();
 
     let (now, arrived) = (clock(), Instant::now());
     let (user, id) = (identity.user_id, model.id);
@@ -204,6 +204,7 @@ async fn relay(
             now,
             arrived,
             request_bytes: bytes.len() as u64,
+            estimated_input: body.input_tokens().max(stored_tokens.unwrap_or(0)),
             user_agent: head.headers.get(USER_AGENT).cloned(),
         },
     );

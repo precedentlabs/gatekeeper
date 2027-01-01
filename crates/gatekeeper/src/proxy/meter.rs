@@ -4,22 +4,29 @@ use std::{
     collections::VecDeque,
     io, mem,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
 use axum::response::Response;
 use bytes::Bytes;
+use foldhash::HashMap;
 use gk_policy::{Permit, Qos};
 use gk_proto::sse::{Edit, Framer};
 use http::{
     HeaderValue, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_TYPE},
 };
+use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame};
 use jiff::Timestamp;
-use tokio::time::{Instant, Sleep};
+use parking_lot::Mutex;
+use tokio::time::{Instant, Sleep, timeout};
+use tracing::Instrument as _;
 
 use super::{
     Operation,
@@ -34,6 +41,7 @@ use crate::{
     catalog::{Api, Model},
     error::ApiError,
     prices::Usage,
+    realm::Realm,
     ssh::Identity,
     state::{AppState, Running},
     store::{monthly_use::Charged, usage::Completion},
@@ -46,6 +54,13 @@ const MAX_VALUE: usize = MAX_KEPT / 4;
 const EVENT_STREAM: &[u8] = b"text/event-stream";
 /// What a client that left would have got. Known from nginx.
 const CLIENT_CLOSED: u16 = 499;
+/// How long, and for how many bytes, [`read_on`] waits for the usage.
+const READ_ON_TIME: Duration = Duration::from_secs(5);
+const READ_ON_BYTES: usize = 1 << 20;
+/// Answers read on at once for one user.
+const MAX_READ_ONS: usize = 16;
+/// The same for all users of all realms.
+const MAX_ALL_READ_ONS: usize = 1024;
 
 /// A request that the policy let through.
 pub(super) struct Admitted {
@@ -58,6 +73,8 @@ pub(super) struct Admitted {
     pub(super) now: Timestamp,
     pub(super) arrived: Instant,
     pub(super) request_bytes: u64,
+    /// Tokens, for when the endpoint reports none.
+    pub(super) estimated_input: u64,
     pub(super) user_agent: Option<HeaderValue>,
 }
 
@@ -73,9 +90,8 @@ pub(super) struct Meter {
     route: Option<usize>,
     queued: Duration,
     waiting_since: Option<Instant>,
-    /// It is being sent, or an endpoint has it and may be working on it. Connecting counts too:
-    /// nothing tells when that is over.
-    is_sent: bool,
+    /// The endpoint that was asked last is connected and has got the request, or a part of it.
+    is_sent: Arc<AtomicBool>,
     /// Of the answer to the client, once there is one.
     status: Option<StatusCode>,
     error_code: Option<&'static str>,
@@ -101,7 +117,7 @@ impl Meter {
             route: None,
             queued: Duration::ZERO,
             waiting_since: None,
-            is_sent: false,
+            is_sent: Arc::default(),
             status: None,
             error_code: None,
             ttfb: None,
@@ -152,13 +168,19 @@ impl Meter {
         self.route = Some(route);
     }
 
-    pub(super) const fn set_sent(&mut self, is_sent: bool) {
-        self.is_sent = is_sent;
+    /// The body of an earlier try cannot change it any more.
+    pub(super) fn set_sent(&mut self, is_sent: bool) {
+        self.is_sent = Arc::new(AtomicBool::new(is_sent));
     }
 
-    #[cfg(test)]
-    pub(super) const fn is_sent(&self) -> bool {
-        self.is_sent
+    /// A new try begins. Its body sets the flag as soon as there is a connection to write it to.
+    pub(super) fn sending(&mut self) -> Arc<AtomicBool> {
+        self.set_sent(false);
+        Arc::clone(&self.is_sent)
+    }
+
+    pub(super) fn is_sent(&self) -> bool {
+        self.is_sent.load(Ordering::Acquire)
     }
 
     /// The client gets `error` instead of an answer.
@@ -206,13 +228,14 @@ impl Meter {
         };
         self.status = Some(head.status);
         self.is_ended = upstream.is_end_stream();
-        let mut response = Response::new(axum::body::Body::new(MeteredBody {
+        let body = MeteredBody {
             upstream,
             format,
             ready: VecDeque::new(),
             idle: IdleTimer::new(upstream::READ_TIMEOUT),
             meter: self,
-        }));
+        };
+        let mut response = Response::new(axum::body::Body::new(Forwarded(Some(body))));
         *response.status_mut() = head.status;
         *response.headers_mut() = headers;
         response
@@ -220,16 +243,25 @@ impl Meter {
 
     /// Reads an event or a whole answer. Returns whether it only carries usage.
     fn read(&mut self, data: &[u8]) -> bool {
-        if self.is_unnamed
+        let was_complete = self.usage.is_complete();
+        let is_extra = self.usage.read(data);
+        let has_usage = self.request.operation.api == Api::Responses
+            && !was_complete
+            && self.usage.is_complete();
+        if (self.is_unnamed || has_usage)
             && let Some(id) = responses::id(data)
             && let Some(endpoint) = self.endpoint()
         {
             // Before the client sees the id, so that it can go on at once.
             let user = self.request.identity.user_id;
-            self.state.proxy.responses.insert(&id, user, endpoint);
+            let (usage, _) = self.usage.finish(self.request.estimated_input);
+            let spent = usage.spent(0);
+            let tokens = spent.tokens_in.saturating_add(spent.tokens_out);
+            let responses = &self.state.proxy.responses;
+            responses.insert(&id, user, endpoint, tokens);
             self.is_unnamed = false;
         }
-        self.usage.read(data)
+        is_extra
     }
 
     /// Reads an event or a whole answer that may not be passed on as it is.
@@ -257,11 +289,11 @@ impl Meter {
         self.stop_waiting();
         let request = &self.request;
         // An error costs nothing. A request that was cut off has probably used what it was sent.
-        let is_used = self.is_sent
+        let is_used = self.is_sent()
             && request.operation.is_limited
             && self.status.is_none_or(|status| status.is_success());
         let (usage, estimated) = if is_used {
-            self.usage.finish(request.request_bytes)
+            self.usage.finish(request.estimated_input)
         } else {
             (Usage::default(), false)
         };
@@ -386,6 +418,11 @@ enum Format {
 }
 
 impl MeteredBody {
+    /// Whether the answer is there but for its usage.
+    const fn is_awaited(&self) -> bool {
+        !self.meter.is_ended && self.meter.usage.is_awaited()
+    }
+
     fn read(&mut self, chunk: Bytes) {
         let meter = &mut self.meter;
         match &mut self.format {
@@ -516,6 +553,91 @@ impl Body for MeteredBody {
 
     fn is_end_stream(&self) -> bool {
         self.ready.is_empty() && self.meter.is_ended
+    }
+}
+
+/// What the client gets. If it leaves while only the usage is still to come, the body goes to
+/// [`read_on`]; it is there until then.
+struct Forwarded(Option<MeteredBody>);
+
+impl Body for Forwarded {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let body = self.get_mut().0.as_mut();
+        body.map_or(Poll::Ready(None), |body| Pin::new(body).poll_frame(cx))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Body::is_end_stream)
+    }
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        let Some(body) = self.0.take().filter(MeteredBody::is_awaited) else {
+            return;
+        };
+        let state = &body.meter.state;
+        let user = (state.realm, body.meter.request.identity.user_id);
+        let Some(turn) = state.shared.read_ons.start(user) else {
+            return;
+        };
+        let span = state.span();
+        // Detached: `records::run` waits for it, because the meter holds a place in its queue.
+        tokio::spawn(read_on(turn, body).instrument(span));
+    }
+}
+
+/// Reads the usage of an answer whose client has left. What the request occupies stays taken until
+/// then, or until the time, the bytes or the records come to their end or the text goes on.
+async fn read_on(_turn: Arc<()>, mut body: MeteredBody) {
+    let state = Arc::clone(&body.meter.state);
+    let usage = async {
+        let mut left = READ_ON_BYTES;
+        while body.is_awaited() {
+            let next = body.upstream.frame().await;
+            let length = match &next {
+                Some(Ok(frame)) => frame.data_ref().map_or(0, Bytes::len),
+                _ => 0,
+            };
+            let Some(rest) = left.checked_sub(length) else {
+                return;
+            };
+            left = rest;
+            // An error ends the body, which is all there is to do about it.
+            _ = body.receive(next);
+            body.ready.clear();
+        }
+    };
+    tokio::select! {
+        biased;
+        () = state.proxy.records.closed() => {}
+        _ = timeout(READ_ON_TIME, usage) => {}
+    }
+}
+
+/// The answers that are being read on, by user: each holds a clone.
+#[derive(Default)]
+pub struct ReadOns(Mutex<HashMap<(Realm, i64), Arc<()>>>);
+
+impl ReadOns {
+    /// `None` if the user or the server has too many.
+    fn start(&self, user: (Realm, i64)) -> Option<Arc<()>> {
+        let mut users = self.0.lock();
+        users.retain(|_, turns| Arc::strong_count(turns) > 1);
+        let all: usize = users.values().map(|it| Arc::strong_count(it) - 1).sum();
+        if all >= MAX_ALL_READ_ONS {
+            return None;
+        }
+        let turns = users.entry(user).or_default();
+        let turn = (Arc::strong_count(turns) <= MAX_READ_ONS).then(|| Arc::clone(turns));
+        drop(users);
+        turn
     }
 }
 
@@ -653,7 +775,12 @@ pub(super) use self::tests::test_meter;
 
 #[cfg(test)]
 mod tests {
+    use futures_util::stream;
+    use tokio::{sync::mpsc, task::yield_now};
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
+    use crate::{proxy::records, server::testing::until};
 
     /// What is kept of `json`, however it is cut.
     fn kept(json: &str) -> String {
@@ -898,6 +1025,7 @@ mod tests {
                 now: Timestamp::UNIX_EPOCH,
                 arrived: Instant::now(),
                 request_bytes: 0,
+                estimated_input: 10,
                 user_agent: None,
             },
         )
@@ -917,6 +1045,15 @@ mod tests {
             idle: IdleTimer::new(upstream::READ_TIMEOUT),
             meter,
         }
+    }
+
+    /// An answer that is what the test sends.
+    fn upstream() -> (mpsc::Sender<reqwest::Result<Bytes>>, reqwest::Body) {
+        let (sender, receiver) = mpsc::channel(4);
+        let chunks = stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        (sender, reqwest::Body::wrap_stream(chunks))
     }
 
     #[tokio::test]
@@ -1006,27 +1143,19 @@ mod tests {
         assert_eq!(Arc::strong_count(&guard), 1);
     }
 
-    struct FlagWaker(std::sync::atomic::AtomicBool);
+    struct FlagWaker(AtomicBool);
 
     impl std::task::Wake for FlagWaker {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
+            self.0.store(true, Ordering::Release);
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn idle_timer_arms_lazily_ignores_empty_frames_and_aborts_after_silence() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use futures_util::stream;
-        use tokio::sync::mpsc;
-
         let dir = tempfile::tempdir().expect("temp dir");
         let state = crate::server::testing::state(&dir);
-        let (tx, rx) = mpsc::channel::<reqwest::Result<Bytes>>(4);
-        let upstream = reqwest::Body::wrap_stream(stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        }));
+        let (tx, upstream) = upstream();
         let mut body = test_body(state, upstream, Format::Unread).await;
         let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&flag));
@@ -1085,5 +1214,121 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
         assert!(body.meter.is_ended);
         assert_eq!(body.meter.error_code, Some("upstream_disconnected"));
+    }
+
+    const TEXT: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+    const DONE: &str = "data: {\"type\":\"response.output_text.done\"}\n\n";
+    const USAGE: &str = "data: {\"response\":{\"usage\":{\"input_tokens\":3}}}\n\n";
+
+    /// The client of `user` leaves after it got `events`. The sender is closed once the upstream is
+    /// dropped.
+    async fn leave(
+        state: &Arc<AppState>,
+        user: i64,
+        events: &[&'static str],
+    ) -> mpsc::Sender<reqwest::Result<Bytes>> {
+        let (sender, upstream) = upstream();
+        let format = Format::Events(Framer::default());
+        let mut body = test_body(Arc::clone(state), upstream, format).await;
+        body.meter.request.identity.user_id = user;
+        body.meter.set_sent(true);
+        body.meter.status = Some(StatusCode::OK);
+        let mut body = Forwarded(Some(body));
+        for &event in events {
+            sender.send(Ok(event.into())).await.expect("it reads");
+            body.frame().await.expect("a frame").expect("no error");
+        }
+        drop(body);
+        yield_now().await; // a task that reads on sets its timer
+        sender
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_read_on_for_its_usage_until_a_limit_or_the_end() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let stop = CancellationToken::new();
+        let writer = tokio::spawn(records::run(Arc::clone(&state), stop.clone()));
+        let begun = Instant::now();
+
+        let upstream = leave(&state, 1, &[DONE, TEXT]).await;
+        assert!(upstream.is_closed(), "the text goes on");
+        for last in [TEXT, USAGE] {
+            let upstream = leave(&state, 1, &[TEXT, DONE]).await;
+            assert!(!upstream.is_closed(), "the usage is missing");
+            upstream.send(Ok(last.into())).await.expect("it reads");
+            until(|| upstream.is_closed()).await;
+        }
+        drop(leave(&state, 1, &[DONE]).await);
+        until(|| {
+            state
+                .shared
+                .read_ons
+                .0
+                .lock()
+                .values()
+                .all(|turns| Arc::strong_count(turns) == 1)
+        })
+        .await;
+        let upstream = leave(&state, 1, &[DONE]).await;
+        let half = Bytes::from(vec![b' '; READ_ON_BYTES / 2 + 1]);
+        upstream.send(Ok(half.clone())).await.expect("it reads");
+        until(|| upstream.capacity() == upstream.max_capacity()).await;
+        assert!(!upstream.is_closed(), "half of the bytes");
+        upstream.send(Ok(half)).await.expect("it reads");
+        until(|| upstream.is_closed()).await;
+        assert!(begun.elapsed() < READ_ON_TIME);
+
+        let upstream = leave(&state, 1, &[DONE]).await;
+        tokio::time::advance(READ_ON_TIME.saturating_sub(Duration::from_millis(1))).await;
+        yield_now().await;
+        assert!(!upstream.is_closed(), "there is time left");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        until(|| upstream.is_closed()).await;
+
+        let upstream = leave(&state, 1, &[DONE]).await;
+        let stopped = Instant::now();
+        stop.cancel();
+        until(|| upstream.is_closed()).await;
+        assert!(stopped.elapsed() < READ_ON_TIME);
+        writer.await.expect("no panic");
+
+        let rows = state.db.read(|conn| {
+            let mut rows =
+                conn.prepare("SELECT status, estimated, tok_in FROM usage ORDER BY id")?;
+            let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<rusqlite::Result<Vec<(u16, bool, i64)>>>()
+        });
+        let cut_off = (499, true, 10);
+        let expected = [
+            cut_off,
+            cut_off,
+            (200, false, 3),
+            (200, true, 10),
+            cut_off,
+            cut_off,
+            cut_off,
+        ];
+        assert_eq!(rows.await.expect("rows"), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_so_many_answers_are_read_on_for_a_user_and_for_all() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let full = MAX_ALL_READ_ONS / MAX_READ_ONS;
+        let users = (0..).take(full + 1);
+        let mut upstreams = Vec::new();
+        for user in users.flat_map(|user| [user; MAX_READ_ONS + 1]) {
+            upstreams.push(leave(&state, user, &[DONE]).await);
+        }
+        for (n, of_user) in upstreams.chunks(MAX_READ_ONS + 1).enumerate() {
+            let open = of_user.iter().filter(|upstream| !upstream.is_closed());
+            let expected = MAX_READ_ONS * usize::from(n < full);
+            assert_eq!(open.count(), expected, "user {n}");
+        }
+        tokio::time::advance(READ_ON_TIME).await;
+        until(|| upstreams.iter().all(mpsc::Sender::is_closed)).await;
+        assert!(!leave(&state, 1, &[DONE]).await.is_closed(), "free again");
     }
 }

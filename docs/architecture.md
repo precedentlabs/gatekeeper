@@ -120,7 +120,7 @@ None. The pinned seams below take its place.
 | `skill.rs`, `skill.md` | The skill file for AI agents and its template |
 | `hours.rs` | Opening hours in words |
 | `proxy.rs` | `/v1` routes and orchestration |
-| `proxy/body.rs` | Top-level rewrite |
+| `proxy/body.rs` | Top-level rewrite, input estimate |
 | `proxy/json.rs` | Shared RFC 8259 scanning, container nesting, and value skipping for `body` and `usage` |
 | `proxy/headers.rs` | Request/response header filters |
 | `proxy/session_key.rs` | Session key |
@@ -131,7 +131,7 @@ None. The pinned seams below take its place.
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/records.rs` | Bounded queue of usage rows and their writer |
 | `proxy/uploads.rs` | Memory budget for request bodies, per user |
-| `proxy/responses.rs` | Response ownership map |
+| `proxy/responses.rs` | Owner, endpoint and tokens of stored responses |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
 | `api/csv.rs` | Lines of a CSV file, safe to open in a spreadsheet |
@@ -407,12 +407,12 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `Permit` | `Meter` | Frees the concurrency slot |
 | `Lease` | `Meter` | `in_flight -= 1` |
 | Upstream response | `MeteredBody` | Closes the upstream request |
-| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → a place in the usage queue (`proxy/records.rs`) |
+| `Meter` | Handler until step 12, then `MeteredBody`, which `read_on` may keep after the client has left | Final or estimated usage → cost → a place in the usage queue (`proxy/records.rs`) |
 | `ConnGuard` | Connection task | Removes the registry entry |
 
 `Meter::drop` is the only completion path. Normal end, client abort, upstream error and handler cancellation all go through it.
 
-**Client disconnect.** Local TCP closes, the client sends channel EOF, and hyper sees EOF mid-message (`hyper-1.13.1/src/proto/h1/conn.rs:496-509`). It then drops the handler or body. `half_close` must stay `false`, its default (`server/conn/http1.rs:247`).
+**Client disconnect.** Local TCP closes, the client sends channel EOF, and hyper sees EOF mid-message (`hyper-1.13.1/src/proto/h1/conn.rs:496-509`). It then drops the handler or body; a body whose usage is still to come goes to the task `read_on` in `proxy/meter.rs` (limits: `docs/design.md`, step 3). `half_close` must stay `false`, its default (`server/conn/http1.rs:247`).
 
 ---
 
@@ -518,7 +518,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | G6 | "Model block has exactly one parent" vs "unlinked blocks are saved" | At most one parent |
 | G7 | A linked model block under an `all_models` provider gives two paths | One path, through the model block |
 | G10 | Estimating usage for upstream error replies would charge for failures | Estimate only for 2xx, or when the client aborts after the request was sent. Other failures cost 0 |
-| G11 | No status defined for a client abort | Row with status 499 and `client_closed` |
+| G11 | No status defined for a client abort | Row with status 499 and `client_closed` (not if the answer ended within the time it was read on) |
 | G12 | `previous_response_id` forces an endpoint that may be down or not serve the model | 503 `no_endpoint_available`; 400 `previous_response_not_found` |
 | G13 | Whether a session's first request counts as pinned on 429 is undefined | Pinned only if the pin was set by a request that arrived earlier |
 | G14 | Session key 4 breaks if a client moves `cache_control` between turns `[INFERENCE]` | Hash role and text parts only |
@@ -828,6 +828,7 @@ pub struct Shared {
     pub rights: Arc<tokio::sync::RwLock<()>>,              // the gate, see Shape
     pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
     pub ledger: Ledger, pub conn_ids: Arc<AtomicU64>,
+    pub read_ons: ReadOns,                            // answers read on for their usage (`docs/design.md`, step 3)
 }
 pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
