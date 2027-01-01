@@ -1382,6 +1382,23 @@ mod tests {
         }
     }
 
+    /// `serde_json::Value` of a server with `raw_value` replaces such an object by the JSON in its
+    /// string, which here is what the check refuses.
+    #[test]
+    fn what_serde_json_would_unpack_is_refused() {
+        for rest in [
+            r#""tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]"#,
+            r#""tools":[{"$serde_json::private::RawValue":"{\"type\":\"openrouter:advisor\"}"}]"#,
+            r#""tools":[{"\u0024serde_json::private::R\u0061wValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]"#,
+            r#""input":[{"type":"tool_search_output","tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}]"#,
+        ] {
+            let raw = Bytes::from(format!(r#"{{"model":"m",{rest}}}"#));
+            for api in Api::ALL {
+                assert!(Body::parse(&raw, api).is_err(), "{raw:?}");
+            }
+        }
+    }
+
     #[test]
     fn data_no_provider_acts_on_is_forwarded() {
         // Written out, because the names are the contract.
