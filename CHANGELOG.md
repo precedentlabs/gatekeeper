@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.6] - 2027-01-01
+
 ### Changed
 
 - Databases of 0.3.0 and 0.3.5 are upgraded when this version first opens them, also by `gatekeeper invite` and `gatekeeper audit verify`. Older versions refuse them afterwards: to go back, restore a backup made before the update.
