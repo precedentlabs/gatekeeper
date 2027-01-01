@@ -298,7 +298,7 @@ impl Open {
             Failed::from(refused)
         })?;
         let groups = group_ids(transaction, self.id)?;
-        groups::set_of_user(transaction, now, actor, user_id, &groups)?;
+        groups::add_to_groups(transaction, now, actor, (user_id, &**username), &groups)?;
         transaction
             .prepare_cached(
                 "INSERT INTO seat (invite_id, user_id, username, joined_at) \

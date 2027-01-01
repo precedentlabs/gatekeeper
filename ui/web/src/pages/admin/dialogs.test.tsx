@@ -7,7 +7,7 @@ import userEvent, { type UserEvent } from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { expect, test, vi } from "vitest";
 
-import { inScope } from "../../test-queries";
+import { inScope, reload } from "../../test-queries";
 import { Groups } from "./Groups";
 import { Providers } from "./Providers";
 import { Users } from "./Users";
@@ -478,3 +478,71 @@ test("group members are picked by username, as display names need not be unique"
   const labels = screen.getAllByRole("checkbox").map((box) => box.closest("label")!.textContent);
   expect(labels).toEqual(golden.users.map((user) => user.username));
 });
+
+test("editing a group sends only what the admin changed, even after a list refresh", async () => {
+  let groups = golden.groups;
+  let users = golden.users;
+  const sent: unknown[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    if (init?.body) {
+      sent.push(JSON.parse(init.body as string));
+      return Response.json(groups[0]);
+    }
+    return Response.json(url.endsWith("users") ? users : groups);
+  });
+  const dave = { ...golden.users[2]!, id: 4, username: "dave" };
+  show(<Groups />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Edit engineering" }));
+
+  // Remove alice, add carol, toggle bob off and back on, rename.
+  await user.click(screen.getByRole("checkbox", { name: "alice" }));
+  await user.click(screen.getByRole("checkbox", { name: "carol" }));
+  await user.click(screen.getByRole("checkbox", { name: "bob" }));
+  await user.click(screen.getByRole("checkbox", { name: "bob" }));
+  const name = screen.getByLabelText("Name");
+  await user.clear(name);
+  await user.type(name, "platform");
+
+  // Meanwhile dave joined by seat code and the list refreshed.
+  groups = groups.map((g, i) => (i === 0 ? { ...g, user_ids: [...g.user_ids, dave.id] } : g));
+  users = [...golden.users, dave];
+  await reload();
+  expect(screen.getByRole("checkbox", { name: "alice" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("checkbox", { name: "bob" }).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("checkbox", { name: "carol" }).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByRole("checkbox", { name: "dave" }).getAttribute("aria-checked")).toBe("true");
+
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(sent).toEqual([{ name: "platform", add_user_ids: [3], remove_user_ids: [1] }]);
+});
+
+test.each([
+  ["edit", "Edit engineering", "Save", "add_user_ids"],
+  ["new", "New group", "Create group", "user_ids"],
+] as const)(
+  "%s group: a ticked user who is deleted meanwhile is not sent",
+  async (mode, open, submit, field) => {
+    let users = golden.users;
+    const sent: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (init?.body) {
+        sent.push(JSON.parse(init.body as string));
+        return Response.json(golden.groups[0]);
+      }
+      return Response.json(url.endsWith("users") ? users : golden.groups);
+    });
+    show(<Groups />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: open }));
+    if (mode === "new") await user.type(screen.getByLabelText("Name"), "x");
+    await user.click(screen.getByRole("checkbox", { name: "carol" }));
+    users = golden.users.filter((u) => u.username !== "carol");
+    await reload();
+    expect(screen.queryByRole("checkbox", { name: "carol" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: submit }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sent[0]![field]).toEqual([]);
+  },
+);

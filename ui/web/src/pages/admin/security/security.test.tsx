@@ -416,6 +416,45 @@ test.each([
     "bob changed group “Support”: members added “frank”, removed “eve”",
   ],
   [
+    "group members added and removed",
+    event("admin.changed", {
+      ...bob,
+      target: "Support",
+      detail: {
+        object: "group",
+        old: {},
+        new: { members_added: ["frank"], members_removed: ["eve"] },
+      },
+    }),
+    "bob changed group “Support”: added “frank”, removed “eve”",
+  ],
+  [
+    "a renamed group with a removed member",
+    event("admin.changed", {
+      ...bob,
+      target: "Support",
+      detail: {
+        object: "group",
+        old: { name: "Support" },
+        new: { members_removed: ["eve"], name: "Desk" },
+      },
+    }),
+    "bob changed group “Support”: name “Support” → “Desk”, removed “eve”",
+  ],
+  [
+    "a user joining a group by seat code",
+    event("admin.changed", {
+      key_fingerprint: "SHA512:k",
+      target: "Support",
+      detail: {
+        object: "group",
+        old: {},
+        new: { members_added: ["carol"] },
+      },
+    }),
+    "A seat code changed group “Support”: added “carol”",
+  ],
+  [
     "a changed name and prices",
     event("admin.changed", {
       ...bob,

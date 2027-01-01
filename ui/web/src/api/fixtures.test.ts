@@ -29,7 +29,11 @@ test("membership is the same seen from users and from groups", async () => {
   const members = async (id: number) =>
     (await send<Group[]>("GET", "admin/groups")).find((group) => group.id === id)?.user_ids;
 
-  await send("PUT", "admin/groups/1", { name: "engineering", user_ids: [3] });
+  await send("PUT", "admin/groups/1", {
+    name: "engineering",
+    add_user_ids: [3],
+    remove_user_ids: [1, 2],
+  });
   expect(await groupIds(3)).toEqual([1]);
   expect(await groupIds(1)).toEqual([]);
 

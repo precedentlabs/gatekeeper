@@ -111,6 +111,13 @@ function collection(name: string, body: Body, id?: string): { items: Item[]; add
 function stored(name: string, id: Item["id"], { api_key, ...body }: Body): Body {
   if (name === "endpoints" && api_key !== undefined) body.has_api_key = api_key !== null;
   if (name === "policies" && typeof body.version === "number") body.version += 1;
+  if (name === "groups" && "add_user_ids" in body) {
+    const group = state.groups.find((g) => g.id === id)!;
+    const members = new Set(group.user_ids);
+    for (const userId of body.add_user_ids as number[]) members.add(userId);
+    for (const userId of body.remove_user_ids as number[]) members.delete(userId);
+    return { name: body.name, user_ids: [...members].sort((a, b) => a - b) };
+  }
   if (name === "users") {
     for (const group of state.groups) {
       group.user_ids = group.user_ids.filter((user) => user !== id);

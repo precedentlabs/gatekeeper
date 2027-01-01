@@ -459,7 +459,7 @@ pub mod realms {
         realm::Realm,
         state::AppState,
         store::{
-            groups::{self, GroupUpdate},
+            groups::{self, NewGroup},
             users::{self, UserUpdate},
         },
     };
@@ -566,7 +566,7 @@ pub mod realms {
                 ends_at: None,
             };
             users::update(t, now, by, 1, &update)?;
-            let group = GroupUpdate {
+            let group = NewGroup {
                 name: mark.to_owned(),
                 user_ids: vec![1],
             };

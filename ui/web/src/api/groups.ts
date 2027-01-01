@@ -1,4 +1,4 @@
-import type { Group, GroupInput } from "@gatekeeper/shared/api";
+import type { Group, GroupInput, GroupUpdate } from "@gatekeeper/shared/api";
 
 import { useAdminGet, useAdminWrite } from "./query";
 
@@ -8,6 +8,8 @@ export const useCreateGroup = () =>
   useAdminWrite((api, body: GroupInput) => api.post<Group>("groups", body));
 
 export const useUpdateGroup = () =>
-  useAdminWrite((api, { id, ...body }: Group) => api.put<Group>(`groups/${id}`, body));
+  useAdminWrite((api, { id, ...body }: GroupUpdate & { id: number }) =>
+    api.put<Group>(`groups/${id}`, body),
+  );
 
 export const useDeleteGroup = () => useAdminWrite((api, id: number) => api.delete(`groups/${id}`));

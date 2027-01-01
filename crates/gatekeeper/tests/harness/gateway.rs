@@ -11,7 +11,7 @@ use gatekeeper::{
     state::AppState,
     store::{
         audit::Stream,
-        groups::{self, GroupUpdate},
+        groups::{self, NewGroup},
         models::{self, ModelUpdate, ServedBy},
         policies,
         prices::{self, PriceRow},
@@ -202,7 +202,7 @@ impl Gateway {
         }
         write(&self.state, move |t| {
             let name = name.to_owned();
-            let group = GroupUpdate { name, user_ids };
+            let group = NewGroup { name, user_ids };
             groups::create(t, Timestamp::now(), Actor::default(), &group)
         })
         .await

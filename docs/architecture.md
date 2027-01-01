@@ -369,6 +369,7 @@ type User = { id: number; username: string; display_name: string; enabled: boole
 type UserKey = { id: number; name: string; fingerprint: string; is_admin: boolean; created_at: number; last_used_at: number|null }
 type InviteCreated = { invite: string; expires_at: number }            // shown once
 type Group = { id: number; name: string; user_ids: number[] }
+type GroupUpdate = { name: string; add_user_ids: number[]; remove_user_ids: number[] } // PUT /admin/groups/{id}; POST keeps { name, user_ids }
 type Endpoint = { id: number; provider_id: number; name: string; kind: Kind; base_url: string; has_api_key: boolean;
                   auth_style: 'bearer'|'x-api-key'|'none'; apis: Api[]; priority: number; weight: number; enabled: boolean;
                   health: 'healthy'|'unhealthy'; discovered: { upstream_name: string; last_seen: number }[] }
@@ -645,7 +646,7 @@ impl Audit {                                                                    
 | `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?`; of a seat code also `seat_invite` and `created_by`; more reasons in section 9 |
 | `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
 | `admin.denied` | `method`, `path` |
-| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`, `seat_invite`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
+| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`, `seat_invite`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; a group membership change writes only `members_added` and `members_removed` in `new` (creation and deletion keep `members`); an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
 | `token.changed` | `object`: `token`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null`; written by `store::Change` with its `kind` |
 | `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy`, `no_token` |
 | `audit.purged` | `entries`, `from`, `to` (ms), `anchor` (id of the last removed entry) |

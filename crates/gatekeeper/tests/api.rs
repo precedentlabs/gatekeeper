@@ -355,7 +355,7 @@ pub mod api {
     /// opens in two hours, and has used what `my_models.json` shows.
     pub async fn check_my_models(server: &Server, admin: &Client, night: &Value) {
         let state = server.state();
-        let group = json!({"name": "batch", "user_ids": [1, 2]});
+        let group = json!({"name": "batch", "add_user_ids": [1], "remove_user_ids": []});
         put(admin, "admin/groups/2", &group).await;
         let now = Timestamp::now();
         let hour = (now.to_zoned_datetime(TimeZone::UTC).hour() + 2) % 24;
@@ -631,7 +631,7 @@ async fn accounts_are_managed_and_their_rules_hold() {
     let renamed = put(
         &admin,
         "admin/groups/2",
-        &json!({"name": "rest", "user_ids": [2]}),
+        &json!({"name": "rest", "add_user_ids": [2], "remove_user_ids": []}),
     )
     .await;
     assert_eq!(renamed["user_ids"], json!([2]));
@@ -674,6 +674,39 @@ async fn accounts_are_managed_and_their_rules_hold() {
     let closed = server.audited(Kind::ConnectionClosed, 1).await;
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].username.as_deref(), Some("bob"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_group_rename_keeps_members_who_joined() {
+    let server = Server::start().await;
+    let admin = server.connect("alice", true).await;
+    post(
+        &admin,
+        "admin/groups",
+        &json!({"name": "team", "user_ids": []}),
+    )
+    .await;
+    for username in ["bob", "carol"] {
+        let joined = json!({
+            "username": username, "display_name": "", "ends_at": null, "group_ids": [1],
+        });
+        post(&admin, "admin/users", &joined).await;
+    }
+    let renamed = put(
+        &admin,
+        "admin/groups/1",
+        &json!({"name": "core", "add_user_ids": [], "remove_user_ids": []}),
+    )
+    .await;
+    assert_eq!(renamed["user_ids"], json!([2, 3]));
+    let updated = put(
+        &admin,
+        "admin/groups/1",
+        &json!({"name": "core", "add_user_ids": [1], "remove_user_ids": [99]}),
+    )
+    .await;
+    assert_eq!(updated["user_ids"], json!([1, 2, 3]));
     server.stop().await;
 }
 

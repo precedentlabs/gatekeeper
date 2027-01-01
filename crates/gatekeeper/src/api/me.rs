@@ -280,7 +280,7 @@ mod tests {
         api::commit::tests::identity,
         server::testing::state,
         store::{
-            groups::{self, GroupUpdate},
+            groups::{self, NewGroup},
             policies,
             testing::{
                 ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, policy,
@@ -394,7 +394,7 @@ mod tests {
         let db = &state.db;
         let alice = add_user(db, "alice").await;
         let group_id = write(db, move |t| {
-            let group = GroupUpdate {
+            let group = NewGroup {
                 name: "engineering".to_owned(),
                 user_ids: vec![alice],
             };
