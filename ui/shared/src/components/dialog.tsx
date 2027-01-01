@@ -48,8 +48,11 @@ export function Dialog(props: ComponentProps<typeof Primitive.Root>) {
 export function ModalPanel({
   className,
   children,
+  dismissible = true,
+  onEscapeKeyDown,
+  onInteractOutside,
   ...props
-}: ComponentProps<typeof Primitive.Content>) {
+}: ComponentProps<typeof Primitive.Content> & { dismissible?: boolean }) {
   const path = useContext(ReturnPath);
   return (
     <Primitive.Portal>
@@ -61,6 +64,14 @@ export function ModalPanel({
         )}
         ref={(panel) => {
           if (panel) panelPaths.set(panel, path);
+        }}
+        onEscapeKeyDown={(event) => {
+          if (!dismissible) return event.preventDefault();
+          onEscapeKeyDown?.(event);
+        }}
+        onInteractOutside={(event) => {
+          if (!dismissible) return event.preventDefault();
+          onInteractOutside?.(event);
         }}
         onCloseAutoFocus={(event) => {
           const back = path.find((element) => element.isConnected);
@@ -80,17 +91,22 @@ export function ModalPanel({
         {...props}
       >
         {children}
-        <Primitive.Close asChild>
-          <Button variant="ghost" size="icon" aria-label="Close" className="absolute top-3.5 right-3.5">
-            <X />
-          </Button>
-        </Primitive.Close>
+        {dismissible && (
+          <Primitive.Close asChild>
+            <Button variant="ghost" size="icon" aria-label="Close" className="absolute top-3.5 right-3.5">
+              <X />
+            </Button>
+          </Primitive.Close>
+        )}
       </Primitive.Content>
     </Primitive.Portal>
   );
 }
 
-export function DialogContent({ className, ...props }: ComponentProps<typeof Primitive.Content>) {
+export function DialogContent({
+  className,
+  ...props
+}: ComponentProps<typeof ModalPanel>) {
   return (
     <ModalPanel
       className={cn(

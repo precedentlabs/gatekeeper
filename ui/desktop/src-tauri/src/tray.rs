@@ -4,7 +4,7 @@ use std::iter;
 
 use gk_client::tunnel::TunnelState;
 use tauri::{
-    AppHandle, Manager as _, Wry,
+    AppHandle, Emitter as _, Manager as _, Wry,
     image::Image,
     include_image,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -15,9 +15,12 @@ use crate::{
     commands::{self, Address},
     connections::{Connection, Connections, Status, is_active},
     error::AppError,
+    updater::{self, OpenDialog},
     window,
 };
 
+const UPDATE_SHOW: &str = "update-show";
+const UPDATE_CHECK: &str = "update-check";
 const SETTINGS: &str = "settings";
 const QUIT: &str = "quit";
 
@@ -31,6 +34,7 @@ pub struct Tray {
 struct Content {
     look: Look,
     entries: Vec<Entry>,
+    update_version: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -86,11 +90,12 @@ impl Look {
 }
 
 impl Content {
-    fn of(connections: &[Connection]) -> Self {
+    fn of(connections: &[Connection], update_version: Option<&str>) -> Self {
         let states = connections.iter().map(|c| &c.status.state);
         Self {
             look: Look::most_urgent(states),
             entries: connections.iter().map(Entry::of).collect(),
+            update_version: update_version.map(str::to_owned),
         }
     }
 }
@@ -138,18 +143,30 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .icon(shown.look.icon())
             .tooltip(shown.look.tooltip())
-            .menu(&menu(app, &shown.entries)?)
+            .menu(&menu(app, &shown.entries, shown.update_version.as_deref())?)
             .on_menu_event(|app, event| on_menu_event(app, event.id().as_ref()))
             .build(app)?;
         Ok(Self { icon, shown })
     }
 
-    pub fn show(&mut self, connections: &[Connection]) -> tauri::Result<()> {
-        let content = Content::of(connections);
+    pub fn update_version(&self) -> Option<&str> {
+        self.shown.update_version.as_deref()
+    }
+
+    pub fn show(
+        &mut self,
+        connections: &[Connection],
+        update_version: Option<&str>,
+    ) -> tauri::Result<()> {
+        let content = Content::of(connections, update_version);
         if content == self.shown {
             return Ok(());
         }
-        let menu = menu(self.icon.app_handle(), &content.entries)?;
+        let menu = menu(
+            self.icon.app_handle(),
+            &content.entries,
+            content.update_version.as_deref(),
+        )?;
         self.icon.set_menu(Some(menu))?;
         self.icon.set_icon(Some(content.look.icon()))?;
         self.icon.set_tooltip(Some(content.look.tooltip()))?;
@@ -158,7 +175,18 @@ impl Tray {
     }
 }
 
-fn menu(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
+fn update_item(update_version: Option<&str>) -> (&'static str, String) {
+    update_version.map_or_else(
+        || (UPDATE_CHECK, "Check for updates".to_owned()),
+        |version| (UPDATE_SHOW, format!("Update available: v{version}")),
+    )
+}
+
+fn menu(
+    app: &AppHandle,
+    entries: &[Entry],
+    update_version: Option<&str>,
+) -> tauri::Result<Menu<Wry>> {
     let item = |id: &str, text: &str| MenuItem::with_id(app, id, text, true, None::<&str>);
     let menu = Menu::new(app)?;
     for entry in entries {
@@ -171,7 +199,9 @@ fn menu(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
     if !entries.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
+    let (update_id, update_text) = update_item(update_version);
     menu.append_items(&[
+        &item(update_id, &update_text)?,
         &item(SETTINGS, "Settings")?,
         &item(QUIT, "Quit GateKeeper")?,
     ])?;
@@ -180,6 +210,13 @@ fn menu(app: &AppHandle, entries: &[Entry]) -> tauri::Result<Menu<Wry>> {
 
 fn on_menu_event(app: &AppHandle, action: &str) {
     match action {
+        UPDATE_SHOW | UPDATE_CHECK => {
+            window::show(app);
+            let check = action == UPDATE_CHECK;
+            if let Err(error) = app.emit(updater::OPEN_DIALOG_EVENT, OpenDialog { check }) {
+                tracing::warn!(%error, "the window was not told to open the update dialog");
+            }
+        }
         SETTINGS => window::show(app),
         QUIT => app.exit(0),
         _ => {
@@ -261,5 +298,18 @@ mod tests {
                 "{states:?}"
             );
         }
+    }
+
+    #[test]
+    fn update_menu_entry_reflects_available_version() {
+        assert_eq!(
+            update_item(None),
+            ("update-check", "Check for updates".to_owned())
+        );
+        assert_eq!(
+            update_item(Some("0.4.0")),
+            ("update-show", "Update available: v0.4.0".to_owned())
+        );
+        assert!(Content::of(&[], None) != Content::of(&[], Some("0.4.0")));
     }
 }

@@ -72,9 +72,36 @@ export type PassphraseChange =
 
 export type PassphraseStorage = "not_needed" | "asked" | "remembered";
 
+export type UpdateInfo = { version: string; notes: string | null; date: string | null; can_install: boolean };
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "uptodate"
+  | "error"
+  | "downloading"
+  | "restarting";
+export type UpdaterSnapshot = {
+  current_version: string;
+  phase: UpdaterPhase;
+  update: UpdateInfo | null;
+  error: string | null;
+  auto_check: boolean;
+  skipped_version: string | null;
+};
+export type UpdateProgress = { downloaded: number; total: number | null };
+export type OpenUpdateDialog = { check: boolean };
+
+export type Events = {
+  "tunnel-status": Status;
+  "update-state": UpdaterSnapshot;
+  "update-progress": UpdateProgress;
+  "open-update-dialog": OpenUpdateDialog;
+};
+
 export type Bridge = {
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
-  onStatus: (listener: (status: Status) => void) => Promise<() => void>;
+  listen: <K extends keyof Events>(event: K, listener: (payload: Events[K]) => void) => Promise<() => void>;
   autostart: Pick<typeof autostart, "isEnabled" | "enable" | "disable">;
 };
 
@@ -85,7 +112,8 @@ async function loadBridge(): Promise<Bridge> {
   }
   return {
     invoke,
-    onStatus: (listener) => listen<Status>("tunnel-status", (event) => listener(event.payload)),
+    listen: <K extends keyof Events>(event: K, listener: (payload: Events[K]) => void) =>
+      listen<Events[K]>(event, (message) => listener(message.payload)),
     autostart,
   };
 }
@@ -120,6 +148,27 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
 }
 
+/** Registers an async event listener and returns a synchronous cleanup that handles unmount races. */
+export function subscribe<K extends keyof Events>(
+  event: K,
+  listener: (payload: Events[K]) => void,
+  onReady?: (isActive: () => boolean) => void,
+): () => void {
+  let active = true;
+  let stop: (() => void) | undefined;
+  void bridge
+    .then(({ listen }) => listen(event, (payload) => active && listener(payload)))
+    .then((unlisten) => {
+      if (!active) return unlisten();
+      stop = unlisten;
+      onReady?.(() => active);
+    });
+  return () => {
+    active = false;
+    stop?.();
+  };
+}
+
 export const backend = {
   listProfiles: () => call<Connection[]>("list_profiles"),
   previewInvite: (invite: string) => call<InvitePreview>("preview_invite", { invite }),
@@ -135,7 +184,13 @@ export const backend = {
   /** Puts the base URL for client programs, or the skill file's, on the clipboard. */
   copyUrl: (id: string, address: "api" | "skill") => call<void>("copy_url", { id, address }),
   openDashboard: (id: string) => call<void>("open_dashboard", { id }),
-  onStatus: async (listener: (status: Status) => void) => (await bridge).onStatus(listener),
+  updaterState: () => call<UpdaterSnapshot>("updater_state"),
+  checkForUpdate: () => call<UpdaterSnapshot>("check_for_update"),
+  installUpdate: () => call<void>("install_update"),
+  openReleasePage: () => call<void>("open_release_page"),
+  setAutoCheck: (enabled: boolean) => call<UpdaterSnapshot>("set_auto_check", { enabled }),
+  skipUpdate: () => call<UpdaterSnapshot>("skip_update"),
+  clearSkippedVersion: () => call<UpdaterSnapshot>("clear_skipped_version"),
   startsOnLogin: async () => (await bridge).autostart.isEnabled(),
   setStartsOnLogin: async (enabled: boolean) => {
     const { autostart } = await bridge;

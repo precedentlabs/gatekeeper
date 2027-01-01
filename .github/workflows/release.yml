@@ -184,7 +184,7 @@ jobs:
   # The installers, on a fresh runner: nothing is compiled here and only the Tauri CLI runs, so the
   # signing secrets meet no build script. A run by hand gets none of them and signs nothing.
   package:
-    needs: build
+    needs: [check, build]
     environment: release
     strategy:
       fail-fast: false
@@ -199,15 +199,19 @@ jobs:
             bundles: nsis
           - runner: macos-26
             target: aarch64-apple-darwin
-            bundles: dmg
+            bundles: app dmg
+            arch: aarch64
           - runner: macos-26-intel
             target: x86_64-apple-darwin
-            bundles: dmg
+            bundles: app dmg
+            arch: x64
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     timeout-minutes: 60
     env:
       BUNDLES: ${{ matrix.bundles }}
+      VERSION: ${{ needs.check.outputs.version }}
+      ARCH: ${{ matrix.arch }}
     defaults:
       run:
         shell: bash
@@ -215,6 +219,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Require updater signing key
+        if: github.event_name == 'push'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set in the release environment"
+            exit 1
+          fi
       - if: runner.os == 'Linux'
         run: bash .github/ubuntu-container.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -246,6 +259,8 @@ jobs:
           AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           # An artifact keeps no file modes.
           chmod +x target/release/gatekeeper-desktop*
@@ -268,15 +283,42 @@ jobs:
               > "$RUNNER_TEMP/signing.json"
             signing=(--config "$RUNNER_TEMP/signing.json")
           fi
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            printf '%s\n' '{"bundle":{"createUpdaterArtifacts":true}}' > "$RUNNER_TEMP/updater.json"
+            signing+=(--config "$RUNNER_TEMP/updater.json")
+          fi
           npm run tauri --workspace @gatekeeper/desktop --prefix ui -- bundle --ci --bundles "${BUNDLES// /,}" \
             --config src-tauri/tauri.release.conf.json "${signing[@]}"
+          shopt -s nullglob
           mkdir -p target/release-files
+          copy_glob() {
+            local matches=("$@")
+            [ ${#matches[@]} -gt 0 ] || { echo "::error::missing expected bundle artifact(s)"; exit 1; }
+            cp "${matches[@]}" target/release-files/
+          }
           for kind in $BUNDLES; do
             case $kind in
-              nsis) extension=exe ;;
-              *) extension=$kind ;;
+              deb|rpm|nsis)
+                ext=$kind
+                [ "$kind" = nsis ] && ext=exe
+                copy_glob target/release/bundle/"$kind"/*."$ext"
+                if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+                  copy_glob target/release/bundle/"$kind"/*."$ext".sig
+                fi
+                ;;
+              dmg)
+                copy_glob target/release/bundle/dmg/*.dmg
+                ;;
+              app)
+                if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+                  tarball=target/release/bundle/macos/GateKeeper.app.tar.gz
+                  sig=$tarball.sig
+                  [ -f "$tarball" ] && [ -f "$sig" ] || { echo "::error::missing macOS updater archive or signature"; exit 1; }
+                  cp "$tarball" "target/release-files/GateKeeper_${VERSION}_${ARCH}.app.tar.gz"
+                  cp "$sig" "target/release-files/GateKeeper_${VERSION}_${ARCH}.app.tar.gz.sig"
+                fi
+                ;;
             esac
-            cp target/release/bundle/"$kind"/*."$extension" target/release-files/
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -304,6 +346,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name == 'push'
+        with:
+          node-version: 26
+          package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: files-*
@@ -314,6 +361,16 @@ jobs:
           SIGNED_WINDOWS: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' }}
           NOTARISED_MACOS: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_API_KEY != '' }}
         run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            node scripts/updater-json.mjs \
+              --sigdir release-files \
+              --repo "$GITHUB_REPOSITORY" \
+              --tag "$GITHUB_REF_NAME" \
+              --app-version "$VERSION" \
+              --changelog CHANGELOG.md \
+              > release-files/latest.json
+            jq -e '(.version | length > 0) and (.platforms | length > 0)' release-files/latest.json > /dev/null
+          fi
           # No pipe: `tee` could create the file before the names are expanded.
           (cd release-files && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 

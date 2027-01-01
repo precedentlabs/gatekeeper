@@ -161,3 +161,55 @@ test("a click beside a form leaves it open, Escape closes it", async () => {
   await user.keyboard("{Escape}");
   expect(onClose).toHaveBeenCalledOnce();
 });
+
+test("dismissible={false} hides Close and blocks Escape and outside interactions until restored", async () => {
+  const onOpenChange = vi.fn();
+  const onEscapeKeyDown = vi.fn();
+  const onInteractOutside = vi.fn();
+  const user = userEvent.setup();
+
+  const renderPanel = (dismissible: boolean) => (
+    <>
+      <button type="button">Outside</button>
+      <Dialog open modal={false} onOpenChange={onOpenChange}>
+        <DialogContent
+          aria-describedby={undefined}
+          dismissible={dismissible}
+          onEscapeKeyDown={onEscapeKeyDown}
+          onInteractOutside={onInteractOutside}
+        >
+          <DialogTitle>Panel</DialogTitle>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+
+  const { rerender } = render(renderPanel(false));
+  const dialog = screen.getByRole("dialog");
+  const outside = screen.getByRole("button", { name: "Outside" });
+
+  expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+  await user.keyboard("{Escape}");
+  outside.focus();
+  await user.pointer({ target: outside, keys: "[MouseLeft]" });
+  expect(onOpenChange).not.toHaveBeenCalled();
+  expect(onEscapeKeyDown).not.toHaveBeenCalled();
+  expect(onInteractOutside).not.toHaveBeenCalled();
+
+  rerender(renderPanel(true));
+  dialog.focus();
+  await user.keyboard("{Escape}");
+  expect(onEscapeKeyDown).toHaveBeenCalledTimes(1);
+  expect(onOpenChange).toHaveBeenNthCalledWith(1, false);
+
+  outside.focus();
+  expect(onInteractOutside).toHaveBeenCalledTimes(1);
+  expect(onOpenChange).toHaveBeenNthCalledWith(2, false);
+
+  await user.pointer({ target: outside, keys: "[MouseLeft]" });
+  expect(onInteractOutside).toHaveBeenCalledTimes(2);
+  expect(onOpenChange).toHaveBeenNthCalledWith(3, false);
+
+  await user.click(screen.getByRole("button", { name: "Close" }));
+  expect(onOpenChange).toHaveBeenNthCalledWith(4, false);
+});

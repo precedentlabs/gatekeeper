@@ -1,17 +1,15 @@
 //! Which monthly limits the user has been told about, and in what words.
 
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use gk_proto::{
     display::{self, NAME_CHARS},
     limits::{LimitKind, LimitState, MonthlyLimit},
-    private_file,
 };
 use russh::keys::ssh_key::Fingerprint;
 use serde::{Deserialize, Serialize};
+
+use crate::json_file;
 
 const FILE_NAME: &str = "notified.json";
 /// Two ends of a month that are closer are of the same one: a limit may get another timezone.
@@ -54,7 +52,7 @@ impl Notices {
     pub fn open(dir: &Path) -> Self {
         let path = dir.join(FILE_NAME);
         Self {
-            given: read(&path),
+            given: json_file::read(&path, "the earlier notices are lost"),
             path,
         }
     }
@@ -116,28 +114,11 @@ impl Notices {
     }
 
     fn write(&self) {
-        let written = serde_json::to_vec(&self.given)
-            .map_err(Into::into)
-            .and_then(|json| private_file::replace(&self.path, &json));
-        if let Err(error) = written {
+        if let Err(error) = json_file::write(&self.path, &self.given) {
             // The notices are still given: a repeated one after a restart is better than none.
             tracing::warn!(%error, path = %self.path.display(), "notices could not be recorded");
         }
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a small file, read once before the app starts"
-)]
-fn read(path: &Path) -> Vec<Record> {
-    let read = std::fs::read(path).and_then(|json| Ok(serde_json::from_slice(&json)?));
-    read.unwrap_or_else(|error| {
-        if error.kind() != ErrorKind::NotFound {
-            tracing::warn!(%error, path = %path.display(), "the earlier notices are lost");
-        }
-        Vec::new()
-    })
 }
 
 /// The titles and texts of the notifications for the limits of `tenant` that are
@@ -269,8 +250,9 @@ mod tests {
         ] {
             let limits = [limit(id, LimitState::Warning, month_ends)];
             notices.due(&server(server_id), "acme", &limits);
-            let records = read(&dir.path().join(FILE_NAME)).into_iter();
-            let recorded = records.flat_map(|record| record.notices);
+            let records: Vec<Record> =
+                json_file::read(&dir.path().join(FILE_NAME), "the earlier notices are lost");
+            let recorded = records.into_iter().flat_map(|record| record.notices);
             let recorded: Vec<_> = recorded.map(|notice| notice.id).collect();
             assert_eq!(recorded, expected, "{step}");
         }

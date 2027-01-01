@@ -38,6 +38,18 @@ pub enum AppError {
     Clipboard(#[from] tauri_plugin_clipboard_manager::Error),
     #[error("the browser could not be opened: {0}")]
     Browser(Box<tauri_plugin_opener::Error>),
+    #[error("updating GateKeeper failed: {0}")]
+    Update(Box<tauri_plugin_updater::Error>),
+    #[error("an update is already being installed")]
+    UpdateBusy,
+    #[error("no update is pending — check for updates again")]
+    NoUpdatePending,
+    #[error(
+        "this installation cannot update itself — download the new version from the release page"
+    )]
+    UpdateUnsupported,
+    #[error("the update settings could not be saved: {0}")]
+    Preferences(std::io::Error),
     #[error("an internal step failed: {0}")]
     Internal(#[from] tokio::task::JoinError),
 }
@@ -52,6 +64,13 @@ impl From<ClientError> for AppError {
 impl From<tauri_plugin_opener::Error> for AppError {
     fn from(error: tauri_plugin_opener::Error) -> Self {
         Self::Browser(Box::new(error))
+    }
+}
+
+/// Boxed for its size.
+impl From<tauri_plugin_updater::Error> for AppError {
+    fn from(error: tauri_plugin_updater::Error) -> Self {
+        Self::Update(Box::new(error))
     }
 }
 
@@ -113,6 +132,13 @@ mod tests {
             (ClientError::MaybeJoined.into(), "other"),
             (AppError::AddressUnconfirmed, "address_unconfirmed"),
             (AppError::Invalid("Enter a name."), "invalid"),
+            (AppError::UpdateBusy, "other"),
+            (AppError::NoUpdatePending, "other"),
+            (AppError::UpdateUnsupported, "other"),
+            (
+                AppError::Preferences(std::io::Error::other("disk")),
+                "other",
+            ),
         ] {
             let reply = serde_json::to_value(&error).expect("serialises");
             assert_eq!(reply["kind"], expected, "{error}");

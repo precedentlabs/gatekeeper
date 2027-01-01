@@ -14,6 +14,7 @@ use crate::{
     },
     error::AppError,
     secrets::Secret,
+    updater::{Updater, UpdaterSnapshot},
 };
 
 type Reply<T> = Result<T, AppError>;
@@ -107,6 +108,42 @@ pub async fn open_dashboard(app: AppHandle, id: String) -> Reply<()> {
     Ok(app
         .opener()
         .open_url(format!("{url}/gatekeeper/"), None::<&str>)?)
+}
+
+#[tauri::command]
+pub async fn updater_state(updater: State<'_, Updater>) -> Reply<UpdaterSnapshot> {
+    Ok(updater.snapshot())
+}
+
+#[tauri::command]
+pub async fn check_for_update(app: AppHandle) -> Reply<UpdaterSnapshot> {
+    app.state::<Updater>().check(&app, true).await
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Reply<()> {
+    app.state::<Updater>().install(&app).await
+}
+
+#[tauri::command]
+pub async fn open_release_page(app: AppHandle) -> Reply<()> {
+    let url = app.state::<Updater>().release_page_url();
+    Ok(app.opener().open_url(url, None::<&str>)?)
+}
+
+#[tauri::command]
+pub async fn set_auto_check(updater: State<'_, Updater>, enabled: bool) -> Reply<UpdaterSnapshot> {
+    updater.set_auto_check(enabled).await
+}
+
+#[tauri::command]
+pub async fn skip_update(updater: State<'_, Updater>) -> Reply<UpdaterSnapshot> {
+    updater.skip_update().await
+}
+
+#[tauri::command]
+pub async fn clear_skipped_version(updater: State<'_, Updater>) -> Reply<UpdaterSnapshot> {
+    updater.clear_skipped_version().await
 }
 
 #[cfg(test)]

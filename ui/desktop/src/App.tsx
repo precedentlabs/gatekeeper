@@ -2,19 +2,21 @@ import { Button } from "@gatekeeper/shared/components/button";
 import { ConfirmDialog } from "@gatekeeper/shared/components/confirm-dialog";
 import { Page } from "@gatekeeper/shared/components/page";
 import { toast } from "@gatekeeper/shared/components/toast";
-import { KeyRound, Plus } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { ArrowUp, KeyRound, Plus } from "lucide-react";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { AddConnection } from "./AddConnection";
-import { backend, type Profile } from "./backend";
+import { backend, type Profile, subscribe } from "./backend";
 import { ConnectionCard } from "./ConnectionCard";
-import { useConnections } from "./connections";
+import { isActive, useConnections } from "./connections";
 import { EditConnection } from "./EditConnection";
 import { Notice } from "./Notice";
 import { PassphrasePrompt } from "./PassphrasePrompt";
 import { StartOnLogin } from "./StartOnLogin";
+import { UpdateDialog } from "./UpdateDialog";
+import { pillVersion, useUpdater } from "./updater";
 
-type Open = { kind: "add" } | { kind: "edit" | "delete"; profile: Profile };
+type Open = { kind: "add" } | { kind: "edit" | "delete"; profile: Profile } | { kind: "update" };
 
 function Empty({ children }: { children: ReactNode }) {
   return (
@@ -34,9 +36,24 @@ function Empty({ children }: { children: ReactNode }) {
 
 export function App() {
   const { connections, error, reload, prompt, closePrompt } = useConnections();
+  const updater = useUpdater();
+  const { check } = updater;
   const [open, setOpen] = useState<Open>();
   const close = () => setOpen(undefined);
   const add = () => setOpen({ kind: "add" });
+
+  const pill = pillVersion(updater.snapshot);
+  const activeConnections = connections?.filter((c) => isActive(c.status)).length ?? 0;
+  const dialogOpen = open !== undefined && (open.kind !== "update" || updater.snapshot !== undefined);
+  const openUpdates = (shouldCheck: boolean) => {
+    setOpen({ kind: "update" });
+    if (shouldCheck) void check();
+  };
+
+  useEffect(
+    () => subscribe("open-update-dialog", ({ check: shouldCheck }) => openUpdates(shouldCheck)),
+    [check],
+  );
 
   return (
     <div className="flex min-h-dvh flex-col">
@@ -89,7 +106,36 @@ export function App() {
           )}
         </Page>
       </main>
-      <StartOnLogin />
+      <footer className="border-t bg-sidebar px-6 py-3 max-sm:px-4">
+        <div className="mx-auto flex max-w-168 flex-wrap items-center justify-between gap-3">
+          <StartOnLogin />
+          {updater.snapshot && (
+            <div className="flex items-center gap-2">
+              {pill !== null && (
+                <Button
+                  size="small"
+                  variant="default"
+                  className="border-accent/40 text-accent"
+                  aria-label={`Update available: v${pill}`}
+                  onClick={() => setOpen({ kind: "update" })}
+                >
+                  <ArrowUp />
+                  v{pill}
+                </Button>
+              )}
+              <Button
+                size="small"
+                variant="ghost"
+                className="font-mono"
+                title="Check for updates"
+                onClick={() => openUpdates(true)}
+              >
+                v{updater.snapshot.current_version}
+              </Button>
+            </div>
+          )}
+        </div>
+      </footer>
 
       {open?.kind === "add" && <AddConnection onSaved={reload} onClose={close} />}
       {open?.kind === "edit" && (
@@ -112,7 +158,15 @@ export function App() {
           }}
         />
       )}
-      {open === undefined && prompt && (
+      {open?.kind === "update" && updater.snapshot && (
+        <UpdateDialog
+          snapshot={updater.snapshot}
+          updater={updater}
+          activeConnections={activeConnections}
+          onClose={close}
+        />
+      )}
+      {!dialogOpen && prompt && (
         <PassphrasePrompt key={prompt.profile.id} profile={prompt.profile} onClose={closePrompt} />
       )}
     </div>

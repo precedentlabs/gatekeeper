@@ -36,7 +36,7 @@ file and publishes nothing. The files are artifacts of the run. A release, unlik
 
 ## Signing the desktop app
 
-Without the values below the build succeeds, the files are unsigned and the release notes say so.
+Without the code-signing values below the build succeeds, the files are unsigned and the release notes say so. In-app updater signing (`TAURI_SIGNING_PRIVATE_KEY`) is required on tag pushes as described below.
 They belong to the environment `release` (Settings, Environments), which only the job that builds the
 installers and the one that publishes use: `gh secret set NAME --env release`,
 `gh variable set NAME --env release`. A required reviewer on the environment holds a release back
@@ -80,3 +80,19 @@ You need a membership of the [Apple Developer Program](https://developer.apple.c
 
 `APPLE_CERTIFICATE` switches signing on, `APPLE_API_KEY` notarisation. Without a certificate the app
 gets an ad-hoc signature.
+
+### In-app updater signing
+
+The desktop app verifies updates against the minisign public key embedded in
+`ui/desktop/src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
+
+| Secret | Value |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | Minisign private key matching `plugins.updater.pubkey` (required on tag pushes) |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Passphrase for the key, if encrypted |
+
+On a tag push the `package` job fails fast if `TAURI_SIGNING_PRIVATE_KEY` is unset, enables
+`createUpdaterArtifacts` via a temporary config overlay, and `release` assembles `latest.json`.
+Manual trial runs (`workflow_dispatch`) omit both secrets and skip `.sig` files, `.app.tar.gz`
+archives and `latest.json`. Keep an offline backup of the private key and never rotate it lightly:
+losing or replacing it strands already-installed copies, which refuse signatures from any other key.

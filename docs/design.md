@@ -37,7 +37,7 @@ Latest stable versions, read from crates.io, npm, rust-lang.org and nodejs.org o
 | HTTP | tokio 1.55.1, tokio-util 0.7.20, axum 0.8.9, hyper 1.13.1, hyper-util 0.1.22, http 1.6.0, http-body-util 0.1.5, tower 0.5.3, tower-http 0.7.1, reqwest 0.13.5, bytes 1.12.2, futures-util 0.3.34 |
 | Data | rusqlite 0.44.0, serde 1.0.230, serde_json 1.0.157, indexmap 2.15.0, moka 0.12.16, arc-swap 1.9.5, jiff 1.1.1, toml 1.2.3 |
 | App | clap 4.6.10, directories 6.0.0, keyring 4.2.0, rust-embed 8.14.0, tracing 0.1.45, tracing-subscriber 0.3.24, thiserror 2.0.27, anyhow 1.0.105, tempfile 3.27.0 (tests) |
-| Desktop | tauri 2.13.1, tauri-build 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-notification 2.8.1, tauri-plugin-single-instance 2.5.5, @tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.1, @tauri-apps/plugin-autostart 2.7.0 |
+| Desktop | tauri 2.13.1, tauri-build 2.8.1, tauri-plugin-autostart 2.7.0, tauri-plugin-notification 2.8.1, tauri-plugin-single-instance 2.5.5, tauri-plugin-updater 2.14.1, @tauri-apps/api 2.13.0, @tauri-apps/cli 2.13.1, @tauri-apps/plugin-autostart 2.7.0 |
 | UI | react and react-dom 19.3.1, typescript 7.1.2, vite 8.4.6, @vitejs/plugin-react 6.4.0, tailwindcss and @tailwindcss/vite 4.3.5, shadcn 4.24.1, @xyflow/react 13.1.0, @dagrejs/dagre 3.1.5, @tanstack/react-query 5.109.0, react-router 8.5.5, recharts 3.11.3, lucide-react 1.96.0, vitest 5.1.2, @playwright/test 1.66.1 |
 
 Features: russh `default-features = false`, `["aws-lc-rs","cipher-aes-gcm","kex-mlkem-nistp","key-mldsa","key-encryption"]`; reqwest `default-features = false`, `["rustls","http2","stream"]`; rusqlite `bundled`; serde_json `raw_value`; indexmap `serde`; moka `sync`; tauri `tray-icon`. russh must never go below 0.67.1: 0.67.0 fixed pre-auth denial-of-service advisories.
@@ -318,15 +318,16 @@ React + TypeScript + Vite + Tailwind + shadcn/ui, TanStack Query, react-router, 
 
 ### 10. Desktop app
 
-Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart`, `single-instance` and `notification` (called from Rust only). Rust side calls `gk-client`; the web view never touches keys or the network.
+Tauri 2, the latest stable line (`tauri` 3 is still alpha), React + TypeScript from `ui/desktop`, reusing `ui/shared`. Plugins: `autostart`, `single-instance`, `notification` and `updater` (called from Rust only; no `@tauri-apps/plugin-updater` npm package). Rust side calls `gk-client`; the web view never touches keys or the network.
 
 - **Main window:** list of connections with status dot and local URL; Connect, Disconnect, Copy URL, Open dashboard (system browser).
 - **Add connection:** paste an invite; the app asks the server and shows "You are joining <organization>" and the login name. For a seat code the user also enters first name, last name and login name; a login name that is taken is asked again and uses no seat. An admin invite asks for a passphrase. "More settings", closed at first, holds server and fingerprint, connection name, optional passphrase, local address and port; it opens by itself when a message is about one of them. A server that cannot be reached: "The server <host> cannot be reached. Check your internet connection or ask whoever sent you the invite."
 - **Edit connection:** name, server address, user name, key file, local address, port, connect on start, remember passphrase (OS keychain through `keyring`; hidden for admin connections). Binding to a non-loopback address needs confirmation: "Anyone who can reach this address can use your models."
 - The skill URL (step 13) is one click away too: "Copy agent skill URL" on each connection card and in the tray menu.
-- **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Copy agent skill URL, Open dashboard, Settings, Quit. The icon shows connected, connecting or error.
+- **Tray menu:** status per connection, Connect/Disconnect, Copy URL, Copy agent skill URL, Open dashboard, Check for updates (or Update available: `vX.Y.Z`), Settings, Quit. The icon shows connected, connecting or error.
 - Closing the window hides it to the tray on Windows and macOS. On Linux it minimises, because GNOME shows no tray without an extension.
-- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite` (asks the server), `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url` (the base URL or the skill URL), `open_dashboard`; event `tunnel-status`.
+- Tauri commands: `list_profiles`, `save_profile`, `delete_profile`, `preview_invite` (asks the server), `join`, `connect`, `disconnect`, `passphrase_storage`, `copy_url` (the base URL or the skill URL), `open_dashboard`, `updater_state`, `check_for_update`, `install_update`, `open_release_page`, `set_auto_check`, `skip_update`, `clear_skipped_version`; events `tunnel-status`, `update-state`, `update-progress`, `open-update-dialog`.
+- **Updates:** checks the signed GitHub Releases feed `latest.json` (`requireSignedVersion: true`, minisign public key in `tauri.conf.json`) 15 s after launch and every 6 h (30 s check timeout), persisting `auto_check` and `skipped_version` in `updater.json` beside `notified.json`. Footer shows the version button and an unskipped update pill; the update dialog renders plain-text release notes, an active-connection warning, progress bar, skip/clear-skipped controls and the auto-check switch. Downloads require HTTPS with a 256 MiB cap and 60 s idle timeout. macOS `.app` bundle installs stop tunnels cleanly before restarting; Windows NSIS (`installMode: "passive"`) exits directly after launching the installer (letting the OS close sockets); Linux `.deb`/`.rpm` and unbundled/dev builds are notify-only and open the GitHub release page.
 - **Notifications:** a system notification when a monthly limit of a connected connection reaches its warning level and when it is used up, once per limit, state and month, also across restarts (step 15). More than three that are due at once are told in one. What a server can have recorded is bounded: at most 1,000 notices per server and tenant, the oldest forgotten first; a limit with an `id` over 200 characters is ignored.
 - A service admin's connection has no "Copy URL" and no skill URL.
 - If the keychain is unavailable, ask for the passphrase on each connect.
@@ -484,10 +485,10 @@ Repository: `github.com/precedentlabs/gatekeeper`, public. Merge commits only.
 | Part | Linux | Windows | macOS |
 |---|---|---|---|
 | Server and CLI (`gatekeeper`) | `x86_64`, `aarch64` as `.tar.gz`, glibc 2.35 or newer | `x86_64` as `.zip` | `aarch64`, `x86_64` as `.tar.gz` |
-| Desktop app | `x86_64` as `.deb`, `.rpm`; no AppImage, because it would contain LGPL libraries of the system | `x86_64` installer `.exe` | `aarch64`, `x86_64` as `.dmg` |
+| Desktop app | `x86_64` as `.deb`, `.rpm` (plus `.sig` on tag releases); no AppImage, because it would contain LGPL libraries of the system | `x86_64` installer `.exe` (plus `.sig` on tag releases) | `aarch64`, `x86_64` as `.dmg`, and on tag releases `.app.tar.gz` + `.sig` |
 
-  Plus `SHA256SUMS`. Every archive holds `LICENSE.md`, `COMMERCIAL.md` and `THIRD-PARTY-LICENSES.md`.
-- **Signing:** the desktop files are signed (and notarised on macOS) when the repository has the certificates as secrets. Without them the build still succeeds, and the release notes say that Windows and macOS will warn.
+  Plus `SHA256SUMS` and, on tag releases, the signed updater feed `latest.json`. Every archive holds `LICENSE.md`, `COMMERCIAL.md` and `THIRD-PARTY-LICENSES.md`.
+- **Signing:** the desktop files are code-signed (and notarised on macOS) when the repository has the certificates as secrets; without them the build still succeeds, and the release notes say that Windows and macOS will warn. In-app updater signing (`TAURI_SIGNING_PRIVATE_KEY`) is required on tag pushes and omitted on manual trial runs (which skip `.sig` files, `.app.tar.gz` updater archives and `latest.json`).
 
 ### 15. Tenants, global providers and monthly limits
 
