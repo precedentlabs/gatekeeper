@@ -449,12 +449,24 @@ mod tests {
         }
     }
 
+    fn assert_retell_cases(cases: &[(&str, &str, &str)]) {
+        let long64 = "x".repeat(64);
+        let long65 = "x".repeat(65);
+        for &(case, event, expected) in cases {
+            let expand = |text: &str| {
+                text.replace("$S", SECRET)
+                    .replace("$O", UPSTREAM_FAILED)
+                    .replace("$65", &long65)
+                    .replace("$64", &long64)
+            };
+            assert_eq!(told(case, &expand(event)), expand(expected), "{case}");
+        }
+    }
+
     #[test]
     fn an_error_in_an_event_loses_its_text_and_nothing_else() {
         let (log, _guard) = Log::capture();
-        let long64 = "x".repeat(64);
-        let long65 = "x".repeat(65);
-        for (case, event, expected) in [
+        assert_retell_cases(&[
             (
                 "chat",
                 r#"{"id":"c","error":{"message":"$S","type":"tokens","param":null,"code":"rate_limit_exceeded","metadata":{"raw":"$S"}},"choices":[]}"#,
@@ -525,6 +537,18 @@ mod tests {
                 r#"{"error":["$S"]}"#,
                 r#"{"error":{"message":"$O"}}"#,
             ),
+        ]);
+        let log = log.text();
+        assert!(!log.contains("org-AAA"), "{log}");
+        let first = log.lines().next().expect("a line");
+        for field in ["endpoint=7", "status=200", "tokens", "rate_limit_exceeded"] {
+            assert!(first.contains(field), "{field}: {first}");
+        }
+    }
+
+    #[test]
+    fn escaped_duplicate_and_nested_errors_lose_their_text() {
+        assert_retell_cases(&[
             (
                 "error as number or bool",
                 r#"{"id":"c","error":429,"message":"$S","organization":"org-1"}"#,
@@ -610,21 +634,7 @@ mod tests {
                 r#"{"id":"c","choices":[{"index":0,"error":{"code":429,"message":"$S"},"\u0065rror":null}]}"#,
                 r#"{"id":"c","choices":[{"index":0,"error":{"code":429,"message":"$O"}}]}"#,
             ),
-        ] {
-            let expand = |text: &str| {
-                text.replace("$S", SECRET)
-                    .replace("$O", UPSTREAM_FAILED)
-                    .replace("$65", &long65)
-                    .replace("$64", &long64)
-            };
-            assert_eq!(told(case, &expand(event)), expand(expected), "{case}");
-        }
-        let log = log.text();
-        assert!(!log.contains("org-AAA"), "{log}");
-        let first = log.lines().next().expect("a line");
-        for field in ["endpoint=7", "status=200", "tokens", "rate_limit_exceeded"] {
-            assert!(first.contains(field), "{field}: {first}");
-        }
+        ]);
     }
 
     /// The code that is found if the body of an error is `sent` and then nothing more comes.
