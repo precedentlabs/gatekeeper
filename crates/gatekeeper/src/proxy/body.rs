@@ -63,6 +63,8 @@ const PAST_CALL: &str = r#""image_generation_call""#;
 const NESTED_MODEL: &str = "model inside a tool or item";
 /// How the `type` of `OpenRouter`'s own tools starts. They run other models without naming them.
 const OPENROUTER: &str = "openrouter:";
+/// Private `serde_json` object key that `Value` (with `raw_value`) unpacks as embedded JSON.
+const RAW_VALUE_MARKER: &str = "$serde_json::private::RawValue";
 /// The parameter to blame for such a tool.
 const OPENROUTER_TOOL: &str = r#"type "openrouter:…""#;
 /// Fields that go around the policy: a provider runs another model or adapter than `model` by them;
@@ -689,13 +691,16 @@ impl<'a> Parser<'a> {
             return Err(NOT_AN_OBJECT);
         }
         self.pos += 1;
+        let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
+        let key = unescaped(raw, has_escape)?;
+        if key == RAW_VALUE_MARKER {
+            return Err(NOT_AN_OBJECT);
+        }
         if depth == 1 {
             self.handle_top_key(start, end, has_escape)?;
         } else if self.in_stream_options_object() {
             self.handle_options_key(start, end, has_escape)?;
         } else if self.free_in.is_none() {
-            let raw = self.json.get(start..end).ok_or(NOT_AN_OBJECT)?;
-            let key = unescaped(raw, has_escape)?;
             self.pending_value = self.objects.add_key(&key, depth);
         }
         Ok(())
@@ -1010,10 +1015,12 @@ fn decode_strict_key(raw: &str, has_escape: bool, err: ApiError) -> Result<Cow<'
     }
 }
 
-/// Strictly greater than every ASCII name matched in [`OpenObjects`]: `FREE_FORM` (max 20 bytes,
-/// `"chat_template_kwargs"`), `"openrouter:"` (11 bytes), `"model"`, `"type"`, and `"input"`.
-const MAX_SCANNED_NAME: usize = 21;
+/// Strictly greater than every ASCII name matched by [`Parser::parse_key`] and [`OpenObjects`]:
+/// [`RAW_VALUE_MARKER`] (30 bytes), `FREE_FORM` (max 20 bytes, `"chat_template_kwargs"`),
+/// `"openrouter:"` (11 bytes), `"model"`, `"type"`, and `"input"`.
+const MAX_SCANNED_NAME: usize = 31;
 const _: () = {
+    assert!(RAW_VALUE_MARKER.len() < MAX_SCANNED_NAME);
     assert!(OPENROUTER.len() < MAX_SCANNED_NAME);
     assert!(MODEL.len() < MAX_SCANNED_NAME);
     assert!("type".len() < MAX_SCANNED_NAME);
@@ -1216,7 +1223,6 @@ mod tests {
 
     #[test]
     fn broken_bodies_are_invalid_requests() {
-        let private = r#"{"$serde_json::private::RawValue":"{\"model\":\"m\"}"}"#;
         let deep = |levels: usize| {
             format!(
                 r#"{{"model":"m","x":{}{}}}"#,
@@ -1281,7 +1287,6 @@ mod tests {
             r#"{"model":"m","stream":true,"stream_options":{"include_usage":1}}"#,
             r#"{"model":"m","x":"unterminated"#,
             r#"{"model":"m","x":"unterminated\"#,
-            private,
             &deep(128),
             &deep(1_000_000),
         ] {
@@ -1386,15 +1391,43 @@ mod tests {
     /// string, which here is what the check refuses.
     #[test]
     fn what_serde_json_would_unpack_is_refused() {
-        for rest in [
-            r#""tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]"#,
-            r#""tools":[{"$serde_json::private::RawValue":"{\"type\":\"openrouter:advisor\"}"}]"#,
-            r#""tools":[{"\u0024serde_json::private::R\u0061wValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]"#,
-            r#""input":[{"type":"tool_search_output","tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}]"#,
+        for body in [
+            r#"{"model":"m","tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}"#,
+            r#"{"model":"m","tools":[{"$serde_json::private::RawValue":"{\"type\":\"openrouter:advisor\"}"}]}"#,
+            r#"{"model":"m","tools":[{"\u0024serde_json::private::R\u0061wValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}"#,
+            r#"{"model":"m","tools":[{"type":"function","$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}"#,
+            r#"{"model":"m","input":[{"type":"tool_search_output","tools":[{"$serde_json::private::RawValue":"{\"type\":\"image_generation\",\"model\":\"n\"}"}]}]}"#,
+            r#"{"$serde_json::private::RawValue":"{\"model\":\"n\"}","model":"m"}"#,
+            r#"{"\u0024serde_json::private::RawValue":"{\"model\":\"n\"}","model":"m"}"#,
+            r#"{"model":"m","$serde_json::private::RawValue":"{\"model\":\"n\"}"}"#,
+            r#"{"model":"m","stream":true,"stream_options":{"$serde_json::private::RawValue":"{\"include_usage\":false}"}}"#,
+            r#"{"model":"m","metadata":{"$serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"m","metadata":{"\u0024serde_json::private::R\u0061wValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"m","x":{"a":1,"$serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"m","x":{"a":1,"\u0024serde_json::private::RawValue":"{\"model\":\"n\"}"}}"#,
+            r#"{"model":"m","a":[{"b":[{"c":[{"d":{"$serde_json::private::RawValue":"1"}}]}]}]}"#,
+            r#"{"model":"m","a":[{"b":[{"c":[{"d":{"$serde_json\u003A\u003aprivate::RawValue":"1"}}]}]}]}"#,
         ] {
-            let raw = Bytes::from(format!(r#"{{"model":"m",{rest}}}"#));
+            let raw = Bytes::from_static(body.as_bytes());
             for api in Api::ALL {
-                assert!(Body::parse(&raw, api).is_err(), "{raw:?}");
+                assert!(
+                    matches!(Body::parse(&raw, api), Err(ApiError::InvalidRequest(_))),
+                    "{raw:?}"
+                );
+            }
+        }
+
+        // A string value or a near-miss key is treated as ordinary JSON.
+        for body in [
+            r#"{"model":"m","x":"$serde_json::private::RawValue"}"#,
+            r#"{"model":"m","x":["$serde_json::private::RawValue"]}"#,
+            r#"{"model":"m","x":{"$serde_json::private::RawValueX":"1"}}"#,
+            r#"{"model":"m","x":{"\u0024serde_json::private::RawValueX":"1"}}"#,
+            r#"{"model":"m","x":{"$serde_json::private::RawValu":"1"}}"#,
+        ] {
+            let raw = Bytes::from_static(body.as_bytes());
+            for api in Api::ALL {
+                parse_bytes(&raw, api);
             }
         }
     }

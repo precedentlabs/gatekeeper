@@ -508,7 +508,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 | # | Issue | Conservative resolution |
 |---|---|---|
-| G1 | `raw_value` changes how `serde_json::Value` parses: a client object with the private RawValue key is parsed again with a fresh recursion limit | Never parse client data into `Value`; use typed structs or `RawValue` |
+| G1 | `raw_value` changes how `serde_json::Value` parses: an object with the `$serde_json::private::RawValue` key (at any position when serde removes earlier keys via `flatten` or `tag`) is parsed again with a fresh recursion limit and can smuggle policy-decided fields into a Rust upstream | Never parse client data into `Value`; use typed structs or `RawValue`, and refuse any request object with a key that decodes to `$serde_json::private::RawValue` (plain or escaped, at any position, anywhere in the body) |
 | G2 | "gk-client never parses HTTP" (spec, `AGENTS.md`), but join needs a status and JSON body | hyper's client in `join.rs` only. The rule covers tunnel traffic only |
 | G3 | The guard applies to every route, but the join channel's host is `join` | The client sends `Host: localhost` |
 | G4 | `/v1/models` needs `created`; the schema has no such column | Return `0` |
