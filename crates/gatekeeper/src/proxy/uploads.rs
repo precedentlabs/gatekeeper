@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, ready},
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 
@@ -21,7 +21,7 @@ use hyper::body::{Body as _, Frame, SizeHint};
 use parking_lot::Mutex;
 use reqwest::{RequestBuilder, Response};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::PollSemaphore;
@@ -45,15 +45,21 @@ const BURST_BYTES: u64 = 512 << 20;
 /// What a frame costs beside its bytes: a client can send every byte in a chunk of its own, and the
 /// time for one (1.7 us) is that of about 115 bytes at the sustained rate.
 const FRAME_BYTES: u64 = 128;
+/// How long reading a body waits for the first non-empty frame before giving up.
+const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 /// Every this long while reading a body must bring [`PROGRESS_BYTES`] or the end.
 const PROGRESS_WINDOW: Duration = Duration::from_secs(30);
 const PROGRESS_BYTES: usize = 256 << 10;
+/// Initial reservation for a body of unknown length, grown in doubling steps up to `max`.
+const INITIAL_UNKNOWN_RESERVE: u64 = 1 << 20;
 const BODY_UNREADABLE: &str = "The request body could not be read.";
-/// Bodies are sent in copies of at most so many bytes. Smaller ones make large uploads slower.
-/// Has to stay well below the 408 KiB that hyper buffers: with more it no longer asks for the next.
-const PIECE: usize = 256 << 10;
-/// A body of so many bytes goes out whole.
-const SMALL: usize = 64 << 10;
+/// A body of so many bytes goes out whole, zero-copy.
+const SMALL: usize = 256 << 10;
+/// Larger bodies are sent in copies of at most `PIECE` with up to `IN_FLIGHT_PIECES` in flight.
+/// Their product (`384 KiB`) must stay below hyper's `408 KiB` HTTP/1 `DEFAULT_MAX_BUFFER_SIZE`,
+/// or hyper stops calling `poll_frame` when the socket stalls and `Try::drop` cannot abort it.
+const PIECE: usize = 192 << 10;
+const IN_FLIGHT_PIECES: u32 = 2;
 /// How long a request may take to end once its body was cut. The error is there at once, unless the
 /// request waits for something else, such as the window of HTTP/2.
 const CUT_TIME: Duration = Duration::from_secs(1);
@@ -89,43 +95,63 @@ pub(super) struct Upload {
     memory: Memory,
 }
 
-/// Permits of the user, the realm and the server. To hold them is all that one can do with them.
+/// Permits of the user, the realm and the server. Type-erased so holding an [`Upload`] does not
+/// trigger `significant_drop_tightening` across every caller that keeps the body alive.
 type Memory = Arc<dyn Send + Sync>;
 
-/// A form of a body, with the memory of the request.
-struct Held {
-    bytes: Bytes,
-    _memory: Memory,
+/// Bytes kept alive with a guard: the request's memory permits, or an in-flight piece's permit.
+struct Held<B, G> {
+    bytes: B,
+    _guard: G,
+}
+
+/// Memory reserved for one in-flight read across user, realm and server in that order.
+struct Reserve<'a> {
+    user: &'a Arc<Semaphore>,
+    realm: &'a Arc<Semaphore>,
+    server: &'a Arc<Semaphore>,
+    permits: [OwnedSemaphorePermit; 3],
+    /// Reserved capacity in [`UNIT`] permits.
+    reserved: u32,
+    /// Upper bound in [`UNIT`] permits.
+    max_units: u32,
 }
 
 /// A body on its way to an endpoint. hyper closes a connection only after it has written all it has,
-/// unless the body returns an error. For that it has to ask for more: it gets one piece at a time,
-/// and the last byte alone, because after that it does not ask again. A small body goes out whole:
-/// the system nearly always takes it at once. The pieces are copies, so that none keeps the whole
-/// buffer.
+/// unless the body returns an error. For that it has to ask for more: a larger body goes out in
+/// copies of at most [`PIECE`] with up to [`IN_FLIGHT_PIECES`] in flight, and the last byte alone
+/// after they drain. A body up to [`SMALL`] goes out whole, zero-copy.
 pub(super) struct Sending {
-    /// Empty before its time once the body was taken back.
-    rest: Arc<Mutex<Bytes>>,
+    shared: Arc<Shared>,
     /// How much of the body hyper has not got yet.
     left: usize,
-    /// The size of the last piece.
-    last: usize,
-    /// Has one permit, which the present piece holds. Closed when the [`Try`] ends.
-    turn: PollSemaphore,
+    /// `None` for `<= SMALL`. For larger bodies, holds [`IN_FLIGHT_PIECES`] permits; closed when
+    /// the [`Try`] ends.
+    turn: Option<PollSemaphore>,
+}
+
+struct Shared {
+    rest: Mutex<Rest>,
+    /// Set by [`Try::take_back`] so [`Sending::poll_frame`] avoids locking `rest` twice.
+    taken: AtomicBool,
     is_sent: Arc<AtomicBool>,
 }
 
-/// A part of a body until it is written.
-struct Piece {
+struct Rest {
+    /// Empty before its time once the body was taken back.
     bytes: Bytes,
-    _turn: OwnedSemaphorePermit,
+    /// Set when the whole body has been handed to hyper, so [`Try::drop`] skips `CUT_TIME`.
+    done: bool,
+    /// Set when the [`Try`] drops.
+    closed: bool,
+    /// Woken when the [`Try`] drops after a small body was taken back before hyper polled it.
+    waker: Option<Waker>,
 }
 
 /// One try to send a body. Its end frees what hyper has not got yet and closes the connection.
 pub(super) struct Try {
-    rest: Arc<Mutex<Bytes>>,
-    turn: Arc<Semaphore>,
-    is_sent: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    turn: Option<Arc<Semaphore>>,
     /// Until it is answered. Locked only because a [`Try`] has to be `Sync`.
     request: Mutex<Option<BoxFuture<'static, reqwest::Result<Response>>>>,
 }
@@ -149,55 +175,62 @@ impl Uploads {
     }
 
     /// Reads a body of at most `self.max` bytes after reserving user, realm and server memory in
-    /// that order and checking the user's decoded-byte bucket.
+    /// that order and checking the user's decoded-byte bucket. Unknown-length bodies start at
+    /// [`INITIAL_UNKNOWN_RESERVE`] and grow as bytes arrive.
     pub(super) async fn read(&self, user: i64, body: Body) -> Result<Upload, ApiError> {
         let announced = body.size_hint().upper();
-        let length = announced.unwrap_or(self.max);
-        if length > self.max {
+        let max_bytes = announced.unwrap_or(self.max);
+        if max_bytes > self.max {
             return Err(ApiError::TooLarge);
         }
-        let taken = units(length);
-        let free = self.budget(user);
-        let own = free
-            .acquire_many_owned(taken)
+        let initial_bytes = announced.unwrap_or_else(|| INITIAL_UNKNOWN_RESERVE.min(self.max));
+        let initial_units = units(initial_bytes);
+        let announced_bytes = announced.unwrap_or(0);
+        let free = self.budget_and_check(user, announced_bytes)?;
+        let (own, waited) = acquire_detect_wait(&free, initial_units)
             .await
             .map_err(anyhow::Error::from)?;
-        self.check_bucket(user, announced.unwrap_or(0))?;
-        let [realm, server] = timeout(SHARED_WAIT, both_permits(&self.realm, &self.server, taken))
-            .await
-            .map_err(|_| ApiError::ServerBusy)?
-            .map_err(anyhow::Error::from)?;
-
-        // Dropped before the permits, so that whoever gets those finds the user charged.
-        let mut sent = Sent {
-            all: self,
-            user,
-            bytes: 0,
+        if waited {
+            self.check_bucket(user, announced_bytes)?;
+        }
+        let [realm, server] = timeout(
+            SHARED_WAIT,
+            both_permits(&self.realm, &self.server, initial_units),
+        )
+        .await
+        .map_err(|_| ApiError::ServerBusy)?
+        .map_err(anyhow::Error::from)?;
+        let mut reserve = Reserve {
+            user: &free,
+            realm: &self.realm,
+            server: &self.server,
+            permits: [own, realm, server],
+            reserved: initial_units,
+            max_units: units(max_bytes),
         };
-        let length = usize::try_from(length).unwrap_or(usize::MAX);
-        let bytes = collect(body, length, &mut sent.bytes).await?;
-        drop(sent);
-        let unused = taken.saturating_sub(units(bytes.len() as u64)) as usize;
-        let permits = [own, realm, server].map(|mut permit| {
-            drop(permit.split(unused));
-            permit
-        });
-        Ok(Upload::new(bytes, permits))
+
+        let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        // `sent` drops before `reserve`, so whoever gets those permits finds the user charged.
+        let bytes = {
+            let mut sent = Sent {
+                all: self,
+                user,
+                bytes: 0,
+            };
+            collect(body, max_len, &mut sent.bytes, &mut reserve).await?
+        };
+        let used = bytes.len() as u64;
+        Ok(Upload::new(bytes, reserve.trim(used)))
     }
 
-    fn budget(&self, user: i64) -> Arc<Semaphore> {
+    fn budget_and_check(&self, user: i64, announced: u64) -> Result<Arc<Semaphore>, ApiError> {
         let now = Instant::now();
         let mut users = self.users.lock();
-        if users.len() >= MAX_CACHED_USERS && !users.contains_key(&user) {
-            users.retain(|_, budget| budget.is_in_use() || budget.sent_until > now);
-        }
-        let budget = users.entry(user).or_insert_with(|| Budget {
-            free: memory(PER_USER.max(self.max)),
-            sent_until: now,
-        });
-        let free = Arc::clone(&budget.free);
+        let sent_until = users.get(&user).map_or(now, |budget| budget.sent_until);
+        self.check_wait(sent_until, now, announced)?;
+        let free = self.insert_budget(&mut users, user, now);
         drop(users);
-        free
+        Ok(free)
     }
 
     fn check_bucket(&self, user: i64, announced: u64) -> Result<(), ApiError> {
@@ -207,12 +240,43 @@ impl Uploads {
             .lock()
             .get(&user)
             .map_or(now, |budget| budget.sent_until);
+        self.check_wait(sent_until, now, announced)
+    }
+
+    fn check_wait(
+        &self,
+        sent_until: Instant,
+        now: Instant,
+        announced: u64,
+    ) -> Result<(), ApiError> {
         let needed = sent_until.max(now) + time_for(announced);
         let wait = needed.saturating_duration_since(now + self.burst);
         if !wait.is_zero() {
             return Err(ApiError::TooMuchSent { retry_in: wait });
         }
         Ok(())
+    }
+
+    fn insert_budget(
+        &self,
+        users: &mut HashMap<i64, Budget>,
+        user: i64,
+        now: Instant,
+    ) -> Arc<Semaphore> {
+        if users.len() >= MAX_CACHED_USERS && !users.contains_key(&user) {
+            users.retain(|_, budget| budget.is_in_use() || budget.sent_until > now);
+        }
+        let budget = users.entry(user).or_insert_with(|| Budget {
+            free: memory(PER_USER.max(self.max)),
+            sent_until: now,
+        });
+        Arc::clone(&budget.free)
+    }
+
+    #[cfg(test)]
+    fn budget(&self, user: i64) -> Arc<Semaphore> {
+        let mut users = self.users.lock();
+        self.insert_budget(&mut users, user, Instant::now())
     }
 
     #[cfg(test)]
@@ -232,7 +296,7 @@ impl Upload {
     fn new(bytes: Bytes, permits: [OwnedSemaphorePermit; 3]) -> Self {
         let memory: Memory = Arc::new(permits);
         Self {
-            bytes: Held::share(bytes, &memory),
+            bytes: Held::share(bytes, Arc::clone(&memory)),
             memory,
         }
     }
@@ -248,22 +312,67 @@ impl Upload {
             return body.render(upstream_name);
         }
         let bytes = off_runtime(self.bytes.len(), || body.render(upstream_name))?;
-        Ok(Held::share(bytes, &self.memory))
+        Ok(Held::share(bytes, Arc::clone(&self.memory)))
     }
 }
 
-impl Held {
-    fn share(bytes: Bytes, memory: &Memory) -> Bytes {
+impl<B, G> Held<B, G> {
+    fn share(bytes: B, guard: G) -> Bytes
+    where
+        B: AsRef<[u8]> + Send + 'static,
+        G: Send + 'static,
+    {
         Bytes::from_owner(Self {
             bytes,
-            _memory: Arc::clone(memory),
+            _guard: guard,
         })
     }
 }
 
-impl AsRef<[u8]> for Held {
+impl<B: AsRef<[u8]>, G> AsRef<[u8]> for Held<B, G> {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
+    }
+}
+
+impl Reserve<'_> {
+    /// Grows the reservation in user -> realm -> server order with `SHARED_WAIT` so stalled
+    /// unknown-length streams cannot deadlock on the user, realm or server pool.
+    async fn grow(&mut self, needed: u32) -> Result<(), ApiError> {
+        if needed <= self.reserved {
+            return Ok(());
+        }
+        let target = self
+            .reserved
+            .saturating_mul(2)
+            .max(needed)
+            .min(self.max_units);
+        let extra = target - self.reserved;
+        let more = timeout(SHARED_WAIT, async {
+            let own = Arc::clone(self.user)
+                .acquire_many_owned(extra)
+                .await
+                .map_err(anyhow::Error::from)?;
+            let [realm, server] = both_permits(self.realm, self.server, extra)
+                .await
+                .map_err(anyhow::Error::from)?;
+            Ok::<_, anyhow::Error>([own, realm, server])
+        })
+        .await
+        .map_err(|_| ApiError::ServerBusy)??;
+        for (permit, added) in self.permits.iter_mut().zip(more) {
+            permit.merge(added);
+        }
+        self.reserved = target;
+        Ok(())
+    }
+
+    fn trim(self, used_bytes: u64) -> [OwnedSemaphorePermit; 3] {
+        let unused = self.reserved.saturating_sub(units(used_bytes)) as usize;
+        self.permits.map(|mut permit| {
+            drop(permit.split(unused));
+            permit
+        })
     }
 }
 
@@ -271,18 +380,27 @@ impl Sending {
     /// `is_sent` is set when there is a connection that asks for the bytes.
     pub(super) fn new(bytes: Bytes, is_sent: Arc<AtomicBool>) -> (Self, Try) {
         let left = bytes.len();
-        let this_try = Try {
-            rest: Arc::new(Mutex::new(bytes)),
-            turn: Arc::new(Semaphore::new(1)),
+        let is_small = left <= SMALL;
+        let shared = Arc::new(Shared {
+            rest: Mutex::new(Rest {
+                bytes,
+                done: left == 0,
+                closed: false,
+                waker: None,
+            }),
+            taken: AtomicBool::new(false),
             is_sent,
-            request: Mutex::default(),
-        };
+        });
+        let turn = (!is_small).then(|| Arc::new(Semaphore::new(IN_FLIGHT_PIECES as usize)));
         let sending = Self {
-            rest: Arc::clone(&this_try.rest),
+            shared: Arc::clone(&shared),
             left,
-            last: if left <= SMALL { left } else { 1 },
-            turn: PollSemaphore::new(Arc::clone(&this_try.turn)),
-            is_sent: Arc::clone(&this_try.is_sent),
+            turn: turn.as_ref().map(|t| PollSemaphore::new(Arc::clone(t))),
+        };
+        let this_try = Try {
+            shared,
+            turn,
+            request: Mutex::default(),
         };
         (sending, this_try)
     }
@@ -293,37 +411,47 @@ impl hyper::body::Body for Sending {
     type Error = io::Error;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
-        if self.left == 0 {
+        let Self { shared, left, turn } = self.get_mut();
+        if *left == 0 {
             return Poll::Ready(None);
         }
-        self.is_sent.store(true, Ordering::Release);
+        shared.is_sent.store(true, Ordering::Release);
+        let Some(turn) = turn.as_mut() else {
+            let mut rest = shared.rest.lock();
+            if rest.closed {
+                return Poll::Ready(Some(Err(io::Error::other("the try is over"))));
+            }
+            if rest.bytes.is_empty() {
+                rest.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let piece = mem::take(&mut rest.bytes);
+            rest.done = true;
+            drop(rest);
+            *left = 0;
+            return Poll::Ready(Some(Ok(Frame::data(piece))));
+        };
         loop {
-            // Taken back, it waits for more turns than there are, and so for the end of the try.
-            let turns = 1 + u32::from(self.rest.lock().is_empty());
-            let Some(turn) = ready!(self.turn.poll_acquire_many(cx, turns)) else {
+            // Taken back: wait for more permits than exist, so for the end of the try.
+            // The final byte acquires all permits so prior pieces have been written first.
+            let turns = if shared.taken.load(Ordering::Acquire) {
+                IN_FLIGHT_PIECES + 1
+            } else if *left == 1 {
+                IN_FLIGHT_PIECES
+            } else {
+                1
+            };
+            let Some(permit) = ready!(turn.poll_acquire_many(cx, turns)) else {
                 return Poll::Ready(Some(Err(io::Error::other("the try is over"))));
             };
-            let piece = {
-                let mut rest = self.rest.lock();
-                let length = match self.left - self.last {
-                    0 => self.last,
-                    before => before.min(PIECE),
-                };
-                let length = length.min(rest.len());
-                rest.split_to(length)
-            };
-            if piece.is_empty() {
+            let Some(piece) = shared.rest.lock().take_piece(left) else {
                 continue; // taken back just now
-            }
-            self.left -= piece.len();
-            let piece = Piece {
-                bytes: Bytes::copy_from_slice(&piece),
-                _turn: turn,
             };
-            return Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(piece)))));
+            let piece = Held::share(piece.to_vec(), permit);
+            return Poll::Ready(Some(Ok(Frame::data(piece))));
         }
     }
 
@@ -336,9 +464,26 @@ impl hyper::body::Body for Sending {
     }
 }
 
-impl AsRef<[u8]> for Piece {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
+impl Rest {
+    fn take_piece(&mut self, left: &mut usize) -> Option<Bytes> {
+        let length = match *left - 1 {
+            0 => 1,
+            before => before.min(PIECE),
+        };
+        let length = length.min(self.bytes.len());
+        if length == 0 {
+            return None;
+        }
+        let piece = if length == self.bytes.len() {
+            mem::take(&mut self.bytes)
+        } else {
+            self.bytes.split_to(length)
+        };
+        *left -= piece.len();
+        if *left == 0 {
+            self.done = true;
+        }
+        Some(piece)
     }
 }
 
@@ -353,20 +498,34 @@ impl Try {
 
     /// Frees what hyper has not got yet. The connection stays, for the rest of the answer.
     pub(super) fn take_back(&self) -> Bytes {
-        mem::take(&mut *self.rest.lock())
+        let mut rest = self.shared.rest.lock();
+        self.shared.taken.store(true, Ordering::Release);
+        mem::take(&mut rest.bytes)
     }
 }
 
 impl Drop for Try {
     fn drop(&mut self) {
-        drop(self.take_back());
-        self.turn.close();
+        let (bytes, done, waker) = {
+            let mut rest = self.shared.rest.lock();
+            rest.closed = true;
+            (mem::take(&mut rest.bytes), rest.done, rest.waker.take())
+        };
+        drop(bytes);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if let Some(turn) = &self.turn {
+            turn.close();
+        }
         // hyper does not ask for the body of a request that is dropped, so this one first has to end
-        // with the error. One that waits for a connection or only for the answer needs no error.
-        let has_body = Arc::strong_count(&self.rest) > 1;
+        // with the error. One that already got its whole body, waits for a connection, or only
+        // waits for the answer needs no error.
+        let has_body = Arc::strong_count(&self.shared) > 1;
         if let Some(request) = self.request.get_mut().take()
             && has_body
-            && self.is_sent.load(Ordering::Acquire)
+            && !done
+            && self.shared.is_sent.load(Ordering::Acquire)
         {
             // Detached: it holds nothing but the connection, and ends after this time at the latest.
             tokio::spawn(timeout(CUT_TIME, request));
@@ -384,13 +543,21 @@ impl Drop for Sent<'_> {
 }
 
 /// Reads a body of at most `max` bytes into one buffer. Kept as they come, its frames would need far
-/// more memory than their bytes: a client can send every byte in a chunk of its own. Every 30 s
-/// must bring at least 256 KiB or the end of the body. `read` counts what the user pays for.
-async fn collect(mut body: Body, max: usize, read: &mut u64) -> Result<Bytes, ApiError> {
+/// more memory than their bytes: a client can send every byte in a chunk of its own. The first
+/// non-empty frame must arrive within [`FIRST_BYTE_WAIT`], and after that every 30 s must bring at
+/// least 256 KiB or the end of the body. `read` counts what the user pays for.
+async fn collect(
+    mut body: Body,
+    max: usize,
+    read: &mut u64,
+    reserve: &mut Reserve<'_>,
+) -> Result<Bytes, ApiError> {
     let announced = body.size_hint().exact().map_or(0, |_| max);
     let mut bytes = Vec::with_capacity(announced);
     let mut first: Option<Bytes> = None;
-    let mut deadline = Instant::now() + PROGRESS_WINDOW;
+    let start = Instant::now();
+    let mut deadline = start + FIRST_BYTE_WAIT;
+    let mut started = false;
     let mut progress = 0usize;
     while let Some(frame) = timeout_at(deadline, body.frame())
         .await
@@ -404,14 +571,19 @@ async fn collect(mut body: Body, max: usize, read: &mut u64) -> Result<Bytes, Ap
         if data.is_empty() {
             continue;
         }
+        let used = bytes.len() + first.as_ref().map_or(0, Bytes::len);
+        if data.len() > max - used {
+            return Err(ApiError::TooLarge);
+        }
+        reserve.grow(units((used + data.len()) as u64)).await?;
+        if !started {
+            started = true;
+            deadline = start + PROGRESS_WINDOW;
+        }
         progress = progress.saturating_add(data.len());
         if progress >= PROGRESS_BYTES {
             progress = 0;
             deadline = Instant::now() + PROGRESS_WINDOW;
-        }
-        let used = bytes.len() + first.as_ref().map_or(0, Bytes::len);
-        if data.len() > max - used {
-            return Err(ApiError::TooLarge);
         }
         if announced == 0 && bytes.is_empty() {
             match first.take() {
@@ -436,6 +608,23 @@ async fn collect(mut body: Body, max: usize, read: &mut u64) -> Result<Bytes, Ap
         bytes.shrink_to_fit();
     }
     Ok(bytes.into())
+}
+
+/// Acquires `n` permits in FIFO order and reports whether the call had to wait.
+async fn acquire_detect_wait(
+    sem: &Arc<Semaphore>,
+    n: u32,
+) -> Result<(OwnedSemaphorePermit, bool), AcquireError> {
+    let mut fut = std::pin::pin!(Arc::clone(sem).acquire_many_owned(n));
+    let mut waited = false;
+    std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(res) => Poll::Ready(res.map(|permit| (permit, waited))),
+        Poll::Pending => {
+            waited = true;
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 fn units(bytes: u64) -> u32 {
@@ -468,7 +657,7 @@ mod tests {
     use tokio::{
         net::{TcpListener, TcpStream},
         runtime::Handle,
-        sync::oneshot,
+        sync::{mpsc, oneshot},
         time::{advance, pause, sleep, sleep_until},
     };
 
@@ -502,24 +691,50 @@ mod tests {
         upload.expect("there is room").expect("a body")
     }
 
-    /// A body of unknown length that is complete once something is sent.
-    fn slow(text: &'static str) -> (oneshot::Sender<()>, Body) {
+    /// Announces `upper` bytes without `exact`, so `Uploads::read` reserves `upper` while
+    /// `collect` allocates only what arrives.
+    struct UpperAnnounced<B> {
+        inner: B,
+        upper: u64,
+    }
+
+    impl<B: hyper::body::Body + Unpin> hyper::body::Body for UpperAnnounced<B> {
+        type Data = B::Data;
+        type Error = B::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Pin::new(&mut self.inner).poll_frame(cx)
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let mut hint = SizeHint::new();
+            hint.set_upper(self.upper);
+            hint
+        }
+    }
+
+    /// A body announcing `size` bytes that completes once something is sent.
+    fn slow(size: u64, text: &'static str) -> (oneshot::Sender<()>, Body) {
         let (sender, sent) = oneshot::channel();
         let piece = stream::once(async move {
             let _ = sent.await;
             Ok::<_, Infallible>(text)
         });
-        (sender, Body::from_stream(piece))
+        let inner = Body::from_stream(piece);
+        (sender, Body::new(UpperAnnounced { inner, upper: size }))
     }
 
     #[tokio::test]
     async fn bodies_of_a_user_wait_for_memory_in_their_order() {
-        // Each chunked body reserves 100 of the user's 256 MiB.
+        // Each body announces 100 of the user's 256 MiB.
         let all = uploads(100, 1024, 2048);
         let full = free(&all, 1);
-        let (finish_first, first) = slow("first");
-        let (_leaves, second) = slow("second");
-        let (finish_third, third) = slow("third");
+        let (finish_first, first) = slow(100 * MIB, "first");
+        let (_leaves, second) = slow(100 * MIB, "second");
+        let (finish_third, third) = slow(100 * MIB, "third");
         let read = |body| Box::pin(all.read(1, body));
         let (mut first, mut second, mut third) = (read(first), read(second), read(third));
         assert!(first.as_mut().now_or_never().is_none());
@@ -574,38 +789,130 @@ mod tests {
         }
     }
 
+    struct FlagWaker(AtomicBool);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     #[test]
     fn each_piece_of_a_body_waits_for_the_one_before_or_the_end_of_the_try() {
-        let new = || Sending::new(vec![b'a'; 2 * PIECE].into(), Arc::default());
+        let new = |len| Sending::new(vec![b'a'; len].into(), Arc::default());
         let next = |body: &mut Sending| body.frame().now_or_never();
-        let (mut body, _try) = new();
-        for length in [PIECE, PIECE - 1, 1] {
-            let frame = next(&mut body).expect("its turn").expect("more");
+
+        // Larger bodies pipeline up to IN_FLIGHT_PIECES; the final byte waits until all drain.
+        let (mut body, _try) = new((IN_FLIGHT_PIECES as usize + 1) * PIECE);
+        let mut held = Vec::new();
+        for _ in 0..IN_FLIGHT_PIECES {
+            let frame = next(&mut body).expect("pipelined").expect("more");
             let frame = frame.expect("a piece");
-            assert_eq!(frame.data_ref().map(Bytes::len), Some(length));
-            assert!(length == 1 || next(&mut body).is_none(), "the next one");
+            assert_eq!(frame.data_ref().map(Bytes::len), Some(PIECE));
+            held.push(frame);
         }
+        assert!(next(&mut body).is_none(), "in-flight cap reached");
+        drop(held.remove(0));
+        let fifth = next(&mut body).expect("slot freed").expect("more");
+        let fifth = fifth.expect("a piece");
+        assert_eq!(fifth.data_ref().map(Bytes::len), Some(PIECE - 1));
+        held.push(fifth);
+        assert!(next(&mut body).is_none(), "last byte waits for all");
+        drop(held.drain(..held.len() - 1));
+        assert!(next(&mut body).is_none(), "last byte waits for last piece");
+        held.clear();
+        let last = next(&mut body).expect("all drained").expect("last");
+        assert_eq!(last.expect("a piece").data_ref().map(Bytes::len), Some(1));
         assert!(body.is_end_stream());
 
-        // Nothing waits for a last byte of its own in a small one.
-        let (mut small, _try) = Sending::new(vec![b'a'; SMALL].into(), Arc::default());
+        // A body up to SMALL goes out whole, zero-copy, without waiting for a final byte.
+        let input = Bytes::from(vec![b'a'; SMALL]);
+        let ptr = input.as_ptr();
+        let (mut small, _try) = Sending::new(input, Arc::default());
         let frame = next(&mut small).expect("its turn").expect("all of it");
-        assert_eq!(
-            frame.expect("a piece").data_ref().map(Bytes::len),
-            Some(SMALL)
-        );
+        let data = frame.expect("a piece").into_data().expect("data");
+        assert_eq!(data.len(), SMALL);
+        assert_eq!(data.as_ptr(), ptr, "zero-copy");
         assert!(small.is_end_stream());
 
+        // Small body taken back before hyper polls it stays pending until the try ends, wakes its
+        // waker on drop, then errors.
+        let (mut small, this_try) = new(SMALL);
+        assert_eq!(this_try.take_back().len(), SMALL);
+        let woken = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut small).poll_frame(&mut cx).is_pending());
+        assert!(!woken.0.load(Ordering::Acquire), "still pending");
+        drop(this_try);
+        assert!(woken.0.load(Ordering::Acquire), "woken on drop");
+        let end = next(&mut small).expect("the end").expect("no whole body");
+        assert!(end.is_err(), "small taken back");
+
         for is_taken_back in [false, true] {
-            let (mut body, this_try) = new();
-            drop(next(&mut body));
+            let (mut body, this_try) = new(5 * PIECE);
+            let first = next(&mut body).expect("first").expect("more").expect("ok");
             if is_taken_back {
                 drop(this_try.take_back());
+                drop(first);
                 assert!(next(&mut body).is_none(), "the answer is still wanted");
+            } else {
+                drop(first);
             }
             drop(this_try);
             let end = next(&mut body).expect("the end").expect("no whole body");
             assert!(end.is_err(), "{is_taken_back}");
+        }
+    }
+
+    fn pending_request() -> (
+        BoxFuture<'static, reqwest::Result<reqwest::Response>>,
+        Arc<AtomicBool>,
+        oneshot::Receiver<()>,
+    ) {
+        struct Flag(Arc<AtomicBool>, Option<oneshot::Sender<()>>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                drop(self.1.take());
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = oneshot::channel();
+        let guard = Flag(Arc::clone(&dropped), Some(tx));
+        let future = async move {
+            let _guard = guard;
+            std::future::pending::<reqwest::Result<reqwest::Response>>().await
+        };
+        (future.boxed(), dropped, rx)
+    }
+
+    #[tokio::test]
+    async fn try_drop_skips_cut_time_only_after_whole_body_is_sent() {
+        pause();
+        for (case, length, take_back, poll_count, immediate_drop) in [
+            ("small sent", SMALL, false, 1, true),
+            ("small taken back before poll", SMALL, true, 1, false),
+            ("large partial", SMALL + 1, false, 1, false),
+            (
+                "large sent",
+                SMALL + 1,
+                false,
+                SMALL.div_ceil(PIECE) + 1,
+                true,
+            ),
+        ] {
+            let (mut body, mut this_try) = Sending::new(vec![b'a'; length].into(), Arc::default());
+            drop(take_back.then(|| this_try.take_back()));
+            (0..poll_count).for_each(|_| drop(body.frame().now_or_never()));
+            let (pending, dropped, done) = pending_request();
+            *this_try.request.get_mut() = Some(pending);
+            drop(this_try);
+            assert_eq!(dropped.load(Ordering::Acquire), immediate_drop, "{case}");
+            tokio::task::yield_now().await;
+            advance(CUT_TIME).await;
+            let ended = timeout(Duration::from_millis(10), done).await;
+            assert!(ended.expect("dropped by CUT_TIME").is_err(), "{case}");
         }
     }
 
@@ -632,8 +939,8 @@ mod tests {
             let (body, mut this_try) = Sending::new(vec![b'a'; length].into(), Arc::default());
             let request = client.post(format!("http://{address}/"));
             let request = request.body(reqwest::Body::wrap(body));
-            let rest = Arc::downgrade(&this_try.rest);
-            let left = || rest.upgrade().map_or(0, |rest| rest.lock().len());
+            let shared = Arc::downgrade(&this_try.shared);
+            let left = || shared.upgrade().map_or(0, |s| s.rest.lock().bytes.len());
             let _silent = tokio::select! {
                 _ = this_try.send(request) => panic!("it is silent"),
                 socket = accept(&listener, left) => socket,
@@ -694,9 +1001,7 @@ mod tests {
             ("read", 1),
             ("read", SMALL),
             ("read", SMALL + 1),
-            ("read", PIECE),
-            ("read", PIECE + 1),
-            ("read", 2 * PIECE),
+            ("read", 5 * PIECE),
             ("read", 8 << 20),
             ("early", 8 << 20),
         ] {
@@ -766,7 +1071,27 @@ mod tests {
     }
 
     async fn collected(body: Body, max: usize) -> Bytes {
-        collect(body, max, &mut 0).await.expect("a body")
+        let all = Uploads::new(max as u64, max as u64, memory(max as u64));
+        let user = all.budget(1);
+        let max_units = units(max as u64);
+        let own = Arc::clone(&user)
+            .acquire_many_owned(max_units)
+            .await
+            .expect("room");
+        let [realm, server] = both_permits(&all.realm, &all.server, max_units)
+            .await
+            .expect("room");
+        let mut reserve = Reserve {
+            user: &user,
+            realm: &all.realm,
+            server: &all.server,
+            permits: [own, realm, server],
+            reserved: max_units,
+            max_units,
+        };
+        collect(body, max, &mut 0, &mut reserve)
+            .await
+            .expect("a body")
     }
 
     #[tokio::test]
@@ -919,10 +1244,26 @@ mod tests {
         let full = free(&all, 1);
         // What comes at which second, and how and at which second the reading ends.
         for (case, pieces, expected, at) in [
-            ("silent", &[(90, 1)][..], 400, 30),
-            ("too little", &[(15, 1024), (29, 1024), (90, 1)], 400, 30),
-            ("then silent", &[(25, PROGRESS_BYTES), (90, 1)], 400, 55),
-            ("in time", &[(25, PROGRESS_BYTES), (50, 100)], 200, 50),
+            ("silent", &[(90, 1)][..], 400, 5),
+            ("empty frames only", &[(1, 0), (4, 0), (90, 1)][..], 400, 5),
+            (
+                "too little",
+                &[(1, 1), (15, 1024), (29, 1024), (90, 1)][..],
+                400,
+                30,
+            ),
+            (
+                "then silent",
+                &[(4, 1), (25, PROGRESS_BYTES), (90, 1)][..],
+                400,
+                55,
+            ),
+            (
+                "in time",
+                &[(4, 1), (25, PROGRESS_BYTES), (50, 100)][..],
+                200,
+                50,
+            ),
         ] {
             let start = Instant::now();
             let result = all.read(1, timed(pieces)).await;
@@ -931,6 +1272,148 @@ mod tests {
             drop(result);
             assert_eq!(free(&all, 1), full, "{case}");
         }
+    }
+
+    fn channel_body() -> (mpsc::Sender<io::Result<Bytes>>, Body) {
+        let (tx, rx) = mpsc::channel(8);
+        let stream = stream::unfold(rx, |mut rx| async { Some((rx.recv().await?, rx)) });
+        (tx, Body::from_stream(stream))
+    }
+
+    fn owed(all: &Uploads, user: i64) -> Duration {
+        all.users
+            .lock()
+            .get(&user)
+            .expect("charged")
+            .sent_until
+            .saturating_duration_since(Instant::now())
+    }
+
+    #[tokio::test]
+    async fn unknown_length_uploads_reserve_incrementally() {
+        pause();
+        // Initial reserve is INITIAL_UNKNOWN_RESERVE (1 MiB), not max (64 MiB).
+        let all = uploads(64, 8, 8);
+        let full = free(&all, 1);
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let (_tx, body) = channel_body();
+            let mut read = Box::pin(all.read(1, body));
+            assert!(read.as_mut().now_or_never().is_none());
+            readers.push(read);
+        }
+        let unit_mib = units(MIB) as usize;
+        assert_eq!(free(&all, 1), full.map(|n| n - 4 * unit_mib));
+        drop(readers);
+        assert_eq!(free(&all, 1), full);
+
+        // When max is below INITIAL_UNKNOWN_RESERVE, reserve only max.
+        let tiny = Uploads::new(4096, 8 * MIB, memory(8 * MIB));
+        let tiny_full = free(&tiny, 1);
+        let (_tx, body) = channel_body();
+        let mut read = Box::pin(tiny.read(1, body));
+        assert!(read.as_mut().now_or_never().is_none());
+        assert_eq!(free(&tiny, 1), tiny_full.map(|n| n - 4));
+        drop(read);
+        assert_eq!(free(&tiny, 1), tiny_full);
+
+        // Grows in doubling steps (1 -> 2 -> 4 -> 8 MiB) and trims to actual size (5 MiB).
+        let all = uploads(8, 16, 16);
+        let full = free(&all, 1);
+        let (tx, body) = channel_body();
+        let mut read = Box::pin(all.read(1, body));
+        for expected_reserved_mib in [1usize, 2, 4, 4, 8] {
+            tx.try_send(Ok(mib())).expect("open");
+            assert!(read.as_mut().now_or_never().is_none());
+            assert_eq!(
+                free(&all, 1),
+                full.map(|n| n - expected_reserved_mib * unit_mib),
+                "after chunk for {expected_reserved_mib} MiB reserve"
+            );
+        }
+        drop(tx);
+        let upload = read.await.expect("succeeds");
+        assert_eq!(upload.bytes.len(), 5 << 20);
+        assert_eq!(free(&all, 1), full.map(|n| n - 5 * unit_mib));
+        drop(upload);
+        assert_eq!(free(&all, 1), full);
+
+        // Single chunk larger than 2 * INITIAL_UNKNOWN_RESERVE jumps straight to needed (3 MiB).
+        let (tx, body) = channel_body();
+        let mut read = Box::pin(all.read(3, body));
+        tx.try_send(Ok(Bytes::from(vec![b'x'; 3 << 20])))
+            .expect("open");
+        assert!(read.as_mut().now_or_never().is_none());
+        assert_eq!(free(&all, 3), full.map(|n| n - 3 * unit_mib));
+        drop(tx);
+        let upload = read.await.expect("3 MiB chunk succeeds");
+        assert_eq!(upload.bytes.len(), 3 << 20);
+        drop(upload);
+        assert_eq!(free(&all, 3), full);
+
+        // Error mid-stream after growth drops all permits and charges received bytes.
+        let (tx, body) = channel_body();
+        let read = Box::pin(all.read(2, body));
+        tx.try_send(Ok(mib())).expect("open");
+        tx.try_send(Ok(mib())).expect("open");
+        tx.try_send(Err(io::Error::other("reset"))).expect("open");
+        assert_eq!(status(&read.await), 400);
+        assert_eq!(free(&all, 2), full);
+        assert_eq!(owed(&all, 2), time_for(2 * (MIB + FRAME_BYTES)));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn unknown_length_growth_starvation_times_out_with_503() {
+        pause();
+        let unit_mib = units(MIB) as usize;
+        let partial_charge = time_for(MIB + 1 + 2 * FRAME_BYTES);
+
+        // Starvation on realm/server growth times out with 503 after SHARED_WAIT and frees permits.
+        let all = uploads(2, 2, 2);
+        let full = free(&all, 1);
+        let (tx_a, body_a) = channel_body();
+        let (tx_b, body_b) = channel_body();
+        let mut read_a = Box::pin(all.read(1, body_a));
+        let mut read_b = Box::pin(all.read(2, body_b));
+        tx_a.try_send(Ok(mib())).expect("open");
+        tx_b.try_send(Ok(mib())).expect("open");
+        assert!(read_a.as_mut().now_or_never().is_none());
+        assert!(read_b.as_mut().now_or_never().is_none());
+        tx_a.try_send(Ok(Bytes::from_static(b"x"))).expect("open");
+        tx_b.try_send(Ok(Bytes::from_static(b"x"))).expect("open");
+        assert!(read_a.as_mut().now_or_never().is_none());
+        assert!(read_b.as_mut().now_or_never().is_none());
+        advance(SHARED_WAIT).await;
+        assert_eq!(status(&read_a.await), 503);
+        // Releasing read_a's permit lets read_b grow and finish once EOF arrives.
+        drop(tx_b);
+        let b = read_b.await.expect("read_b unblocks");
+        assert_eq!(b.bytes.len(), (1 << 20) + 1);
+        drop(b);
+        assert_eq!(free(&all, 1), full);
+        assert_eq!(owed(&all, 1), partial_charge);
+        assert_eq!(owed(&all, 2), partial_charge);
+
+        // Self-deadlock on the user's own semaphore (realm/server have spare room) also times out.
+        let all = uploads(256, 512, 512);
+        let full = free(&all, 1);
+        let (finish_held, held_body) = slow(255 * MIB, "held");
+        let mut held = Box::pin(all.read(1, held_body));
+        assert!(held.as_mut().now_or_never().is_none());
+        let (tx, body) = channel_body();
+        let mut growing = Box::pin(all.read(1, body));
+        tx.try_send(Ok(mib())).expect("open");
+        assert!(growing.as_mut().now_or_never().is_none());
+        tx.try_send(Ok(Bytes::from_static(b"x"))).expect("open");
+        assert!(growing.as_mut().now_or_never().is_none());
+        advance(SHARED_WAIT).await;
+        assert_eq!(status(&growing.await), 503);
+        assert_eq!(free(&all, 1), full.map(|n| n - 255 * unit_mib));
+        assert_eq!(owed(&all, 1), partial_charge);
+        finish_held.send(()).expect("open");
+        drop(held.await.expect("held finishes"));
+        assert_eq!(free(&all, 1), full);
     }
 
     fn status(result: &Result<Upload, ApiError>) -> u16 {
@@ -946,6 +1429,21 @@ mod tests {
             user,
             bytes: mib * MIB,
         });
+    }
+
+    fn slow_mib(upper: u64, count: usize) -> (oneshot::Sender<()>, Body) {
+        let (tx, rx) = oneshot::channel();
+        let piece = stream::once(async move {
+            let _ = rx.await;
+            Ok::<_, Infallible>(Bytes::from(vec![b'x'; count << 20]))
+        });
+        (
+            tx,
+            Body::new(UpperAnnounced {
+                inner: Body::from_stream(piece),
+                upper,
+            }),
+        )
     }
 
     #[tokio::test]
@@ -994,5 +1492,33 @@ mod tests {
         read_now(&all, 1);
         let next = all.read(1, mib().into()).await;
         assert_eq!(status(&next), 429);
+
+        // Queued known-length and chunked requests re-check the bucket after waiting for `free`.
+        let all = uploads(256, 512, 512);
+        // Known-length: passes initial check (256 + 256 <= 512), queues behind 256 MiB head, then
+        // fails 429 once head charges 1 MiB (257 + 256 > 512).
+        charge(&all, 1, 256);
+        let (finish_known, head_body) = slow_mib(256 * MIB, 1);
+        let mut head = Box::pin(all.read(1, head_body));
+        assert!(head.as_mut().now_or_never().is_none());
+        let mut queued_known = Box::pin(all.read(1, Body::new(Announced(256 * MIB))));
+        assert!(queued_known.as_mut().now_or_never().is_none());
+        finish_known.send(()).expect("open");
+        drop(head.await.expect("known head succeeds"));
+        assert_eq!(status(&queued_known.await), 429, "queued known-length");
+
+        // Chunked: head holds all 256 MiB, prior debt reaches 511 MiB, queued chunked passes
+        // initial check (511 + 0 <= 512), then fails 429 once head charges 2 MiB (513 > 512).
+        let (finish_chunked, head_body) = slow_mib(256 * MIB, 2);
+        let mut head = Box::pin(all.read(2, head_body));
+        assert!(head.as_mut().now_or_never().is_none());
+        charge(&all, 2, 511);
+        let pending_chunked = Body::from_stream(stream::pending::<io::Result<Bytes>>());
+        let mut queued_chunked = Box::pin(all.read(2, pending_chunked));
+        assert!(queued_chunked.as_mut().now_or_never().is_none());
+        finish_chunked.send(()).expect("open");
+        drop(head.await.expect("chunked head succeeds"));
+        assert_eq!(status(&queued_chunked.await), 429, "queued chunked");
+        assert!(all.is_unused());
     }
 }
