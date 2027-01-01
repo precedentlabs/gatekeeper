@@ -35,17 +35,33 @@ function GroupDialog({
   const create = useCreateGroup();
   const update = useUpdateGroup();
   const [name, setName] = useState(group?.name ?? "");
-  const [userIds, setUserIds] = useState(group?.user_ids ?? []);
+  /** Admin's own toggles: `true` to add, `false` to remove. Survives list refreshes. */
+  const [changes, setChanges] = useState(() => new Map<number, boolean>());
+  const base = new Set(group?.user_ids ?? []);
+  const selected = users.map((u) => u.id).filter((id) => changes.get(id) ?? base.has(id));
+  const toggle = (next: number[]) => {
+    const on = new Set(next);
+    setChanges(
+      new Map(
+        users
+          .filter((u) => on.has(u.id) !== base.has(u.id))
+          .map((u) => [u.id, on.has(u.id)]),
+      ),
+    );
+  };
   return (
     <FormDialog
       title={group ? "Edit group" : "New group"}
       action={group ? "Save" : "Create group"}
       onClose={onClose}
-      onSubmit={() =>
-        group
-          ? update.mutateAsync({ id: group.id, name, user_ids: userIds })
-          : create.mutateAsync({ name, user_ids: userIds })
-      }
+      onSubmit={() => {
+        if (!group) return create.mutateAsync({ name, user_ids: selected });
+        const add_user_ids = selected.filter((id) => !base.has(id));
+        const remove_user_ids = [...changes]
+          .filter(([, added]) => !added)
+          .map(([id]) => id);
+        return update.mutateAsync({ id: group.id, name, add_user_ids, remove_user_ids });
+      }}
     >
       <Field label="Name">
         {(control) => (
@@ -61,8 +77,8 @@ function GroupDialog({
       <CheckList
         legend="Members"
         items={users.map((user) => ({ id: user.id, label: user.username }))}
-        selected={userIds}
-        onChange={setUserIds}
+        selected={selected}
+        onChange={toggle}
         empty="There are no users yet."
       />
     </FormDialog>
@@ -137,7 +153,11 @@ function GroupTable({ groups, users }: { groups: Group[]; users: User[] }) {
         )}
       </Card>
       {editing !== undefined && (
-        <GroupDialog group={editing} users={users} onClose={() => setEditing(undefined)} />
+        <GroupDialog
+          group={editing && (groups.find((g) => g.id === editing.id) ?? editing)}
+          users={users}
+          onClose={() => setEditing(undefined)}
+        />
       )}
     </Page>
   );

@@ -57,7 +57,7 @@ jobs:
         with:
           node-version: 26
       - run: npm ci --ignore-scripts --prefix ui && npm run build --prefix ui
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
     if: github.event_name != 'schedule'

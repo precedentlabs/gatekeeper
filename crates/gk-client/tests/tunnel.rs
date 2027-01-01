@@ -48,7 +48,9 @@ pub mod harness {
         tunnel::{Tunnel, TunnelState},
     };
     use gk_proto::{
-        JOIN_HOST, TUNNEL_HOST, TUNNEL_PORT, TUNNEL_ZSTD_HOST, compress::ZstdStream, crypto,
+        JOIN_HOST, TUNNEL_HOST, TUNNEL_PORT, TUNNEL_ZSTD_HOST,
+        compress::{SERVER_WINDOW_LOG, ZstdStream},
+        crypto,
     };
     use parking_lot::Mutex;
     use russh::{
@@ -297,7 +299,8 @@ pub mod harness {
                 (TUNNEL_ZSTD_HOST, TUNNEL_PORT) => {
                     self.seen.lock().hosts.push(host.to_owned());
                     reply.accept().await;
-                    let stream = ZstdStream::new(channel.into_stream()).expect("zstd stream");
+                    let stream = ZstdStream::new(channel.into_stream(), SERVER_WINDOW_LOG)
+                        .expect("zstd stream");
                     tokio::spawn(self.clone().serve_channel(stream, mode));
                 }
                 (JOIN_HOST, TUNNEL_PORT) => {

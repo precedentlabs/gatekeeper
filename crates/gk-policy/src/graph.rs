@@ -6,7 +6,10 @@ use foldhash::{HashMap, HashMapExt as _, HashSet, HashSetExt as _};
 use jiff::tz::TimeZone;
 use uuid::Uuid;
 
-use crate::document::{Block, Policy, Target};
+use crate::document::{Block, Policy, Target, Windows};
+
+/// Time windows of a block. Each path through the block says and checks them all.
+const MAX_WINDOWS: usize = 100;
 
 /// A broken rule and the block that breaks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -30,6 +33,8 @@ pub enum GraphRule {
     RepeatedBlock,
     #[error("a user or group can appear only once in a policy")]
     RepeatedSubject,
+    #[error("a block can have at most {} time windows", MAX_WINDOWS)]
+    TooManyWindows,
     #[error("a link must go from a user or group to a provider, or from a provider to a model")]
     Link,
     #[error("a user or group can be linked to only one block of the same provider")]
@@ -63,6 +68,10 @@ pub fn validate<S: BuildHasher>(
             && !subjects.insert(block.target)
         {
             return broken(Some(block), GraphRule::RepeatedSubject);
+        }
+        if matches!(&block.settings.windows, Some(Windows::Only(list)) if list.len() > MAX_WINDOWS)
+        {
+            return broken(Some(block), GraphRule::TooManyWindows);
         }
     }
 
@@ -107,7 +116,7 @@ fn broken(block: Option<&Block>, rule: GraphRule) -> Result<(), GraphError> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::document::{BlockSettings, Edge};
+    use crate::document::{BlockSettings, Edge, Weekday, Window};
 
     pub const ALICE: Target = Target::User { user_id: 1 };
     pub const BOB: Target = Target::User { user_id: 2 };
@@ -286,6 +295,24 @@ pub mod tests {
             let mut policy = policy(&[ALICE], &[]);
             timezone.clone_into(&mut policy.timezone);
             assert_eq!(check(&policy), expected, "{timezone}");
+        }
+    }
+
+    #[test]
+    fn a_block_has_at_most_100_time_windows() {
+        let window = Window {
+            days: vec![Weekday::Mon],
+            from: jiff::civil::time(8, 0, 0, 0),
+            to: jiff::civil::time(9, 0, 0, 0),
+        };
+        for (count, expected) in [
+            (100, Ok(())),
+            (101, Err((Some(1), GraphRule::TooManyWindows))),
+        ] {
+            let mut policy = policy(&[ALICE, OPENAI], &[(0, 1)]);
+            let windows = vec![window.clone(); count];
+            policy.blocks[1].settings.windows = Some(Windows::Only(windows));
+            assert_eq!(check(&policy), expected, "{count}");
         }
     }
 

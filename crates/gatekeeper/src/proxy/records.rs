@@ -46,6 +46,11 @@ impl Records {
         let place = self.places.clone().reserve_owned().await;
         place.map_err(|_| ApiError::NoEndpoint)
     }
+
+    /// Returns when the server stops, or the tenant is deleted.
+    pub(super) async fn closed(&self) {
+        self.places.closed().await;
+    }
 }
 
 /// Stores records until `stop`, and then those of the requests that still have a place.

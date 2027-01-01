@@ -49,7 +49,7 @@ use crate::{
     error::{ApiError, Dialect},
     filter,
     ssh::Identity,
-    state::{AppState, Snapshot},
+    state::{AppState, Shared, Snapshot},
     store::usage::COUNT_TOKENS,
 };
 
@@ -57,11 +57,23 @@ use crate::{
 const LARGE_BODY: usize = 1 << 20;
 
 /// What requests share, besides the balancer.
-#[derive(Default)]
 pub struct ProxyState {
     pub responses: Responses,
     pub records: Records,
     pub uploads: Uploads,
+}
+
+impl ProxyState {
+    pub fn new(shared: &Shared) -> Self {
+        let config = &shared.config;
+        let of_realm = config.upload_memory_bytes() / 2;
+        let server = Arc::clone(&shared.upload_memory);
+        Self {
+            responses: Responses::default(),
+            records: Records::default(),
+            uploads: Uploads::new(config.max_body_bytes(), of_realm, server),
+        }
+    }
 }
 
 /// A route that is passed through.
@@ -144,10 +156,9 @@ async fn relay(
     clock: impl Fn() -> Timestamp + Send,
 ) -> Result<Response, ApiError> {
     let (head, body) = request.into_parts();
-    let max = u64::from(state.shared.config.max_body_mib.get()) << 20;
-    let uploads = &state.proxy.uploads;
-    // Until this returns: with the head of the answer, after which there is no retry.
-    let upload = uploads.read(identity.user_id, body, max).await?;
+    // Until this returns: with the head of the answer, after which there is no retry. What is still
+    // being sent then keeps its memory until the answer ends.
+    let upload = state.proxy.uploads.read(identity.user_id, body).await?;
     let bytes = &upload.bytes;
     let (body, session) = off_runtime(bytes.len(), || {
         let body = Body::parse(bytes, operation.api)?;
@@ -168,16 +179,16 @@ async fn relay(
     if !model.routes.iter().any(speaks) {
         return Err(ApiError::UnsupportedApi);
     }
-    let forced = previous
+    let stored = previous
         .map(|id| {
-            let key = state.proxy.responses.endpoint(&id, identity.user_id);
+            let (key, tokens) = state.proxy.responses.get(&id, identity.user_id)?;
             let mut routes = model.routes.iter();
-            routes
-                .find(|route| key == Some(EndpointKey::new(&model, route)))
-                .map(|route| route.endpoint.id)
-                .ok_or(ApiError::PreviousResponseNotFound)
+            let route = routes.find(|route| key == EndpointKey::new(&model, route))?;
+            Some((route.endpoint.id, tokens))
         })
+        .map(|stored| stored.ok_or(ApiError::PreviousResponseNotFound))
         .transpose()?;
+    let (forced, stored_tokens) = stored.unzip();
 
     let (now, arrived) = (clock(), Instant::now());
     let (user, id) = (identity.user_id, model.id);
@@ -204,6 +215,7 @@ async fn relay(
             now,
             arrived,
             request_bytes: bytes.len() as u64,
+            estimated_input: body.input_tokens().max(stored_tokens.unwrap_or(0)),
             user_agent: head.headers.get(USER_AGENT).cloned(),
         },
     );
@@ -215,7 +227,7 @@ async fn relay(
         query: head.uri.query(),
         headers: &head.headers,
         body: &body,
-        body_bytes: bytes.len(),
+        upload: &upload,
         session,
         forced,
         arrived,
@@ -303,18 +315,21 @@ mod tests {
         time::Duration,
     };
 
+    use bytes::Bytes;
     use futures_util::{FutureExt as _, future::OptionFuture, stream};
     use gk_policy::{BlockSettings, Limit, Target, Windows};
+    use http_body_util::BodyExt as _;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::{TcpListener, TcpStream},
+        net::{TcpListener, TcpSocket, TcpStream},
+        runtime::Handle,
         task::yield_now,
-        time::{advance, pause, resume},
+        time::{advance, pause, resume, timeout},
     };
 
     use super::*;
     use crate::{
-        server::testing::state,
+        server::testing::{state, until},
         store::{
             providers,
             testing::{
@@ -448,14 +463,19 @@ mod tests {
         }
     }
 
-    async fn listener() -> TcpListener {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
-        listener.expect("a free port")
+    /// Its connections have small buffers, so that a large body waits for its reader.
+    fn listener() -> TcpListener {
+        let socket = TcpSocket::new_v4().expect("a socket");
+        socket.set_recv_buffer_size(16 << 10).expect("a size");
+        let address = (Ipv4Addr::LOCALHOST, 0).into();
+        socket.bind(address).expect("a free port");
+        socket.listen(16).expect("listens")
     }
 
     /// A connection on which a request arrives.
     async fn asked(endpoint: &TcpListener) -> TcpStream {
-        let (mut socket, _) = endpoint.accept().await.expect("accepts");
+        let accepted = timeout(Duration::from_secs(10), endpoint.accept()).await;
+        let (mut socket, _) = accepted.expect("no new connection").expect("accepts");
         let read = socket.read_buf(&mut Vec::with_capacity(1024)).await;
         assert!(read.expect("readable") > 0);
         socket
@@ -473,7 +493,7 @@ mod tests {
     /// have refused the request.
     async fn after_silence(is_refused_before: bool) -> u16 {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (busy, silent) = (listener().await, listener().await);
+        let (busy, silent) = (listener(), listener());
         let endpoints = [&busy, &silent];
         let endpoints = &endpoints[usize::from(!is_refused_before)..];
         let settings = BlockSettings::default();
@@ -490,6 +510,11 @@ mod tests {
             sockets = until_silence => sockets,
         };
         assert!(!state.proxy.uploads.is_unused(), "a retry may need it");
+        assert_eq!(
+            state.shared.upstream.running(),
+            1 + usize::from(is_refused_before),
+            "kept 429 and in-flight request both count"
+        );
         pause();
         advance(Duration::from_mins(15)).await;
         resume();
@@ -503,7 +528,12 @@ mod tests {
         let load = state.balancer.load(silent);
         assert_eq!((load.running, load.healthy), (0, true));
         assert!(state.proxy.uploads.is_unused(), "nothing needs the body");
+        assert_eq!(
+            state.shared.upstream.running(),
+            usize::from(is_refused_before)
+        );
         let status = answer.map_or_else(|error| error.status_and_code().0, |a| a.status());
+        assert_eq!(state.shared.upstream.running(), 0);
         status.as_u16()
     }
 
@@ -517,10 +547,194 @@ mod tests {
         );
     }
 
+    /// More than the system takes for a connection that nobody reads.
+    fn large_body() -> Bytes {
+        format!(r#"{{"model":"m","x":"{}"}}"#, "a".repeat(16 << 20)).into()
+    }
+
+    /// Reads on from [`asked`] to the end. Returns whether the whole `body` came.
+    async fn read_rest(socket: &mut TcpStream, body: &[u8]) -> bool {
+        let mut received = Vec::with_capacity(body.len());
+        while !received.ends_with(b"\"}")
+            && socket.read_buf(&mut received).await.is_ok_and(|n| n > 0)
+        {}
+        received.ends_with(&body[1024..])
+    }
+
+    /// Sends a large request, which the endpoint answers with `head` or not at all. Then the endpoint
+    /// reads on or the client reads the answer, before the client leaves.
+    async fn leave(
+        state: &Arc<AppState>,
+        identity: Identity,
+        endpoint: &TcpListener,
+        head: &str,
+        (is_body_read, is_answer_read): (bool, bool),
+    ) -> TcpStream {
+        let uploads = &state.proxy.uploads;
+        let body = large_body();
+        let request = Request::new(body.clone().into());
+        let answer = relay(state, identity, &OPERATIONS[0], request, Timestamp::now);
+        let mut answer = Box::pin(answer);
+        let mut socket = tokio::select! {
+            _ = &mut answer => panic!("answered without the endpoint"),
+            socket = asked(endpoint) => socket,
+        };
+        assert!(!uploads.is_unused(), "the answer is awaited");
+        if head.is_empty() {
+            return socket;
+        }
+        socket.write_all(head.as_bytes()).await.expect("writes");
+        let answer = answer.await.expect("an answer").into_body();
+        assert!(!uploads.is_unused(), "it may still be read");
+        if is_body_read {
+            assert!(read_rest(&mut socket, &body).await);
+            assert!(uploads.is_unused(), "it is sent");
+        }
+        if is_answer_read {
+            answer.collect().await.expect("a whole answer");
+        }
+        socket
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_is_over_keeps_neither_its_body_nor_its_connection() {
+        const EMPTY: &str = "HTTP/1.1 429 Busy\r\ncontent-length: 0\r\n\r\n";
+        const BUSY: &str = "HTTP/1.1 429 Busy\r\ncontent-length: 4\r\n\r\nbusy";
+        const ANSWER: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}";
+        const STREAM: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let endpoint = listener();
+        let (state, identity) = with_endpoints(&dir, BlockSettings::default(), &[&endpoint]).await;
+        for (case, head, reads) in [
+            ("refused without a body", EMPTY, (false, true)),
+            ("refused, answer dropped", BUSY, (false, false)),
+            ("answered", ANSWER, (false, true)),
+            ("the client leaves the stream", STREAM, (false, false)),
+            ("the client leaves before the head", "", (false, false)),
+            ("read after the head", STREAM, (true, false)),
+        ] {
+            let tasks = || Handle::current().metrics().num_alive_tasks();
+            let before = tasks();
+            let _open = leave(&state, identity.clone(), &endpoint, head, reads).await;
+            // hyper has a task for each connection. Reading here would let it end by itself.
+            let over = until(|| state.proxy.uploads.is_unused() && tasks() == before);
+            let over = timeout(Duration::from_secs(10), over).await;
+            assert!(over.is_ok(), "{case}: {} tasks more", tasks() - before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_body_is_taken_back_for_the_next_endpoint_but_its_answer_is_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (busy, down) = (listener(), listener());
+        let settings = BlockSettings::default();
+        let (state, identity) = with_endpoints(&dir, settings, &[&busy, &down]).await;
+        let body = large_body();
+        let request = Request::new(body.clone().into());
+        let answer = relay(&state, identity, &OPERATIONS[0], request, Timestamp::now);
+        let endpoints = async {
+            let mut refused = asked(&busy).await;
+            let head = b"HTTP/1.1 429 Busy\r\ntransfer-encoding: chunked\r\n\r\n2\r\nbu\r\n";
+            refused.write_all(head).await.expect("writes");
+            drop(asked(&down).await);
+            // Before that, there is a pause in which the rest would come.
+            let mut again = tokio::select! {
+                _ = read_rest(&mut refused, &body) => panic!("it was sent on, or cut off"),
+                again = asked(&down) => again,
+            };
+            assert!(read_rest(&mut again, &body).await, "asked again");
+            let down = b"HTTP/1.1 503 Down\r\ncontent-length: 0\r\n\r\n";
+            again.write_all(down).await.expect("writes");
+            let rest = b"2\r\nsy\r\n0\r\n\r\n";
+            refused.write_all(rest).await.expect("writes");
+            refused
+        };
+        let answer = async {
+            let answer = answer.await.expect("the refusal");
+            assert_eq!(answer.status(), 429);
+            answer.into_body().collect().await.expect("whole")
+        };
+        let (answer, _refused) = tokio::join!(answer, endpoints);
+        assert_eq!(answer.to_bytes(), "busy");
+        assert!(state.proxy.uploads.is_unused());
+    }
+
+    #[tokio::test]
+    async fn open_stream_counts_on_client_until_body_ends() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let endpoint = listener();
+        let (state, identity) = with_endpoints(&dir, BlockSettings::default(), &[&endpoint]).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\na\r\ndata: hi\n\n\r\n";
+
+        // 1. Open stream counts through relay until drained and dropped.
+        let open = relay(
+            &state,
+            identity.clone(),
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, mut socket) = tokio::join!(open, async {
+            let mut socket = asked(&endpoint).await;
+            socket.write_all(head).await.expect("writes head");
+            socket
+        });
+        let mut body = answer.expect("an answer").into_body();
+        assert_eq!(state.shared.upstream.running(), 1);
+        let first = body.frame().await.expect("a frame").expect("ok");
+        assert_eq!(
+            first.data_ref().map(AsRef::as_ref),
+            Some(b"data: hi\n\n".as_slice())
+        );
+        assert_eq!(state.shared.upstream.running(), 1);
+        socket.write_all(b"0\r\n\r\n").await.expect("ends stream");
+        drop(socket);
+        while let Some(frame) = body.frame().await {
+            frame.expect("ok");
+        }
+        drop(body);
+        assert_eq!(state.shared.upstream.running(), 0);
+
+        // 2. Client leaving mid-stream releases the count.
+        let open = relay(
+            &state,
+            identity.clone(),
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, _socket) = tokio::join!(open, async {
+            let mut socket = asked(&endpoint).await;
+            socket.write_all(head).await.expect("writes head");
+            socket
+        });
+        let mut body = answer.expect("an answer").into_body();
+        let _ = body.frame().await.expect("a frame").expect("ok");
+        assert_eq!(state.shared.upstream.running(), 1);
+        drop(body);
+        assert_eq!(state.shared.upstream.running(), 0);
+
+        // 3. No answer releases the count.
+        let failed = relay(
+            &state,
+            identity,
+            &OPERATIONS[0],
+            Request::new(BODY.into()),
+            Timestamp::now,
+        );
+        let (answer, ()) = tokio::join!(failed, async {
+            drop(endpoint.accept().await.expect("first try"));
+            drop(endpoint.accept().await.expect("retry"));
+        });
+        assert!(answer.is_err());
+        assert_eq!(state.shared.upstream.running(), 0);
+    }
+
     #[tokio::test]
     async fn a_query_that_is_too_long_does_not_count_against_the_endpoint() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let endpoint = listener().await;
+        let endpoint = listener();
         let settings = BlockSettings::default();
         let (state, identity) = with_endpoints(&dir, settings, &[&endpoint]).await;
         // Each becomes `%27`, and an address has at most 65,534 bytes.
@@ -582,7 +796,6 @@ mod tests {
 
         use axum::body::Body;
         use http::StatusCode;
-        use http_body_util::BodyExt as _;
         use tower::ServiceExt as _;
 
         let hits = Arc::new(AtomicUsize::new(0));

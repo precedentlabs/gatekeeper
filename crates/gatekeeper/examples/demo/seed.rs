@@ -22,7 +22,7 @@ use gatekeeper::{
     store::{
         self,
         assignments::{self, AssignmentUpdate},
-        groups::{self, GroupUpdate},
+        groups::{self, NewGroup},
         keys::{self, NewKey},
         mirror,
         models::{self, ModelUpdate, ServedBy},
@@ -402,7 +402,7 @@ impl Founding<'_> {
         );
         for name in &company.groups {
             let is_member = |who: &&Who| who.group == Some(name) && !who.is_admin;
-            let group = GroupUpdate {
+            let group = NewGroup {
                 name: (*name).to_owned(),
                 user_ids: people
                     .iter()

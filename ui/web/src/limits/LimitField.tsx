@@ -44,20 +44,35 @@ type LimitFieldProps = {
   initial: number;
   /** The smallest whole number that may be set; money is above 0. */
   min?: number;
+  /** Refused text remembered while the field is unmounted. */
+  refused?: string;
 } & (
   | {
       /** The limit may inherit from the level above: then `null` is "Inherit". */
       inherit: true;
       value: Limit | null;
-      onChange: (value: Limit | null) => void;
+      onChange: (value: Limit | null, refused?: string) => void;
     }
-  | { inherit: false; value: Limit; onChange: (value: Limit) => void }
+  | { inherit: false; value: Limit; onChange: (value: Limit, refused?: string) => void }
 );
 
-export function LimitField({ label, unit, inherit, value, initial, min = 1, onChange }: LimitFieldProps) {
+export function LimitField({
+  label,
+  unit,
+  inherit,
+  value,
+  initial,
+  min = 1,
+  refused,
+  onChange,
+}: LimitFieldProps) {
   // What is typed, and the limit it replaces: that one stays stored while the text is invalid.
-  // In a form such a text also stays when the field is left, and the form cannot be sent with it.
-  const [typed, setTyped] = useState<{ text: string; before: number }>();
+  // Refused text and its error stay when the field is left, and a form cannot be sent with it.
+  const [typed, setTyped] = useState<{ text: string; before: number } | undefined>(() =>
+    refused !== undefined && typeof value === "number"
+      ? { text: refused, before: value }
+      : undefined,
+  );
   const parsed = typed && parse(unit, typed.text, min);
   const error = parsed && "error" in parsed ? parsed.error : undefined;
   const mode = value === null ? "inherit" : value === "unlimited" ? value : "value";
@@ -95,9 +110,10 @@ export function LimitField({ label, unit, inherit, value, initial, min = 1, onCh
                 const before = typed?.before ?? value;
                 setTyped({ text: target.value, before });
                 const next = parse(unit, target.value, min);
-                onChange("value" in next ? next.value : before);
+                if ("value" in next) onChange(next.value);
+                else onChange(before, target.value);
               }}
-              onBlur={({ target }) => !(error && target.form) && setTyped(undefined)}
+              onBlur={() => !error && setTyped(undefined)}
               ref={(input) => input?.setCustomValidity(error ?? "")}
               {...note}
             />

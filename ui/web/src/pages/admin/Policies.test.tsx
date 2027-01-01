@@ -266,20 +266,95 @@ test("a budget that limits nothing names the model and opens the token limits", 
   expect(block(GROUP).textContent).not.toContain("does not limit");
 });
 
-test.each(["2.5", "5000000000"])("the refused limit %s leaves the one before it", async (text) => {
+const COUNT_ERROR = "Enter a whole number from 1 to 4,294,967,295.";
+
+test.each([
+  ["Requests per minute", "2.5", "spinbutton", "rpm", COUNT_ERROR, "25", 25],
+  ["Requests per minute", "5000000000", "spinbutton", "rpm", COUNT_ERROR, "5000", 5000],
+  ["Budget per month (USD)", "50,00", "textbox", "budget", "Enter an amount such as 2.50", "50.00", 50_000_000],
+] as const)("%s: Save sends nothing for the refused text %s, which stays until it is corrected", async (
+  name,
+  refused,
+  role,
+  setting,
+  error,
+  corrected,
+  stored,
+) => {
   const { user } = open();
   await rename(user, "Mine");
   await openBlock(user, GROUP);
   const settings = panel("engineering");
-  const value = settings.getByRole("spinbutton", { name: "Requests per minute, value" });
-  await user.clear(value);
-  await user.type(value, text);
-  expect(settings.getByRole("alert").textContent).toBe(
-    "Enter a whole number from 1 to 4,294,967,295.",
-  );
+  await choose(user, settings.getByRole("combobox", { name }), "Value");
+  const field = () => settings.getByRole<HTMLInputElement>(role, { name: `${name}, value` });
+  await user.clear(field());
+  await user.type(field(), refused);
+  await user.click(button("Save"));
+  expect(puts).toEqual([]);
+
+  field().focus();
+  await user.tab();
+  expect(document.activeElement).not.toBe(field());
+  expect(field().value).toBe(refused);
+  expect(settings.getByText(error)).toBeTruthy();
+
+  await user.clear(field());
+  await user.type(field(), corrected);
+  expect(settings.queryByText(error)).toBeNull();
   await user.click(button("Save"));
   await waitFor(() => expect(puts).toHaveLength(1));
-  expect(puts[0]!.blocks).toEqual(engineering.blocks);
+  const [group, ...others] = engineering.blocks as [Block, ...Block[]];
+  expect(puts[0]!.blocks).toEqual([
+    { ...group, settings: { ...group.settings, [setting]: stored } },
+    ...others,
+  ]);
+});
+
+test("a refused limit as the only edit blocks Save, focuses the field, and clears on Discard or mode switch", async () => {
+  const { user } = open();
+  await openBlock(user, GROUP);
+  const rpm = () =>
+    panel("engineering").getByRole<HTMLInputElement>("spinbutton", {
+      name: "Requests per minute, value",
+    });
+  const mode = () => panel("engineering").getByRole("combobox", { name: "Requests per minute" });
+  const unload = () => window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
+  await user.clear(rpm());
+  await user.type(rpm(), "2.5");
+  expect(screen.getByText("unsaved changes")).toBeTruthy();
+  expect(unload()).toBe(false);
+
+  // Changing another setting keeps the refused text; Save focuses the refused field and sends nothing.
+  await choose(user, panel("engineering").getByRole("combobox", { name: "Priority class" }), "Low");
+  await user.click(button("Save"));
+  expect(puts).toEqual([]);
+  expect(document.activeElement).toBe(rpm());
+
+  // Another block selected: Save reopens the refused block and focuses the field.
+  await openBlock(user, ANTHROPIC);
+  await user.click(button("Save"));
+  expect(puts).toEqual([]);
+  expect(document.activeElement).toBe(rpm());
+  expect(rpm().value).toBe("2.5");
+  expect(panel("engineering").getByText(COUNT_ERROR)).toBeTruthy();
+
+  await user.click(button("Discard"));
+  await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+  expect(screen.queryByText("unsaved changes")).toBeNull();
+  expect(unload()).toBe(true);
+
+  // Switching the mode clears the refused state so Save can send again.
+  await openBlock(user, GROUP);
+  await user.clear(rpm());
+  await user.type(rpm(), "2.5");
+  await choose(user, mode(), "Inherit");
+  await choose(user, mode(), "Value");
+  expect(screen.queryByText("unsaved changes")).toBeNull();
+  await choose(user, mode(), "Unlimited");
+  await user.click(button("Save"));
+  await waitFor(() => expect(puts).toHaveLength(1));
+  expect(puts[0]!.blocks[0]!.settings.rpm).toBe("unlimited");
 });
 
 test("Delete removes the selected block, but not from its settings, a list or a dialog", async () => {
@@ -321,6 +396,19 @@ test("a refused policy names the block until the next edit and keeps the edits",
   await rename(user, "Engineers");
   expect(screen.queryByRole("alert")).toBeNull();
   expect(block(CLAUDE).textContent).not.toContain("refused");
+
+  // A local refusal on Save drops an earlier server refusal banner.
+  await user.click(button("Save"));
+  expect((await screen.findByRole("alert")).textContent).toContain("its own provider");
+  await openBlock(user, GROUP);
+  const rpm = panel("engineering").getByRole<HTMLInputElement>("spinbutton", {
+    name: "Requests per minute, value",
+  });
+  await user.clear(rpm);
+  await user.type(rpm, "2.5");
+  await user.click(button("Save"));
+  expect(puts).toHaveLength(2);
+  expect(screen.queryByText(/its own provider/)).toBeNull();
 });
 
 test.each([
@@ -384,9 +472,27 @@ test("a newer version replaces the shown one only while there are no edits", asy
   stored = [{ ...engineering, name: "Second", version: 4 }, night];
   await queryClient.invalidateQueries();
   await screen.findByRole("heading", { name: "Second" });
-  await rename(user, "Mine");
-  stored = [{ ...engineering, name: "Third", version: 5 }, night];
+
+  // Refused text as the only edit also prevents a newer version from replacing the draft.
+  await openBlock(user, GROUP);
+  const rpm = () =>
+    panel("engineering").getByRole<HTMLInputElement>("spinbutton", {
+      name: "Requests per minute, value",
+    });
+  await user.clear(rpm());
+  await user.type(rpm(), "2.5");
+  const third = structuredClone({ ...engineering, name: "Third", version: 5 });
+  third.blocks[0]!.settings.rpm = null;
+  stored = [third, night];
   await queryClient.invalidateQueries();
+  await waitFor(() =>
+    expect(queryClient.getQueryData<Policy[]>(["admin/policies"])?.[0]?.version).toBe(5),
+  );
+  expect(rpm().value).toBe("2.5");
+
+  await rename(user, "Mine");
+  await user.clear(rpm());
+  await user.type(rpm(), "60");
   await user.click(button("Save"));
   await screen.findByText("Someone else changed this policy");
   expect(puts).toMatchObject([{ name: "Mine", version: 4 }]);

@@ -17,6 +17,7 @@ const DAYS: usize = 16;
 /// The windows of a block in the timezone of its policy.
 #[derive(Debug)]
 pub struct Schedule {
+    /// Each names a day at most once.
     pub windows: Vec<Window>,
     /// IANA name.
     pub timezone: String,
@@ -27,7 +28,7 @@ pub struct Schedule {
 impl Schedule {
     pub(crate) fn new(windows: &[Window], timezone: &str) -> Self {
         Self {
-            windows: windows.to_vec(),
+            windows: windows.iter().map(with_days_once).collect(),
             timezone: timezone.to_owned(),
             zone: TimeZone::get(timezone).ok(),
         }
@@ -69,6 +70,17 @@ impl Schedule {
             .filter_map(move |window| span(window, day, zone))
             .filter(|(from, to)| from < to)
     }
+}
+
+/// A policy may repeat days without limit, and each path looks at all that are kept.
+fn with_days_once(window: &Window) -> Window {
+    let mut days = Vec::new();
+    for &day in &window.days {
+        if !days.contains(&day) {
+            days.push(day);
+        }
+    }
+    Window { days, ..*window }
 }
 
 /// Start and end of the window that starts on `day`; `None` past the last supported date.
@@ -131,6 +143,21 @@ mod tests {
             Ok(()) => "open".to_owned(),
             Err(Some(opens)) => opens.to_string(),
             Err(None) => "never".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_day_is_kept_once() {
+        let read = |days: &str| {
+            let json = format!(r#"[{{"days":[{days}],"from":"08:00","to":"18:00"}}]"#);
+            serde_json::from_str::<Vec<Window>>(&json).expect("valid windows")
+        };
+        for (days, expected) in [
+            (r#""fri","mon","mon","fri","tue""#, r#""fri","mon","tue""#),
+            ("", ""),
+        ] {
+            let schedule = Schedule::new(&read(days), "UTC");
+            assert_eq!(schedule.windows, read(expected), "{days}");
         }
     }
 

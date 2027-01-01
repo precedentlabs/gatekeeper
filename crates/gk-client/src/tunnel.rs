@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use gk_proto::{TUNNEL_ZSTD_HOST, compress::ZstdStream};
+use gk_proto::{
+    TUNNEL_ZSTD_HOST,
+    compress::{CLIENT_WINDOW_LOG, ZstdStream},
+};
 use russh::{Channel, client::Msg, keys::PrivateKey};
 use serde::Serialize;
 use tokio::{
@@ -360,7 +363,7 @@ async fn next_session(current: &mut watch::Receiver<Current>) -> Current {
 async fn carry(local: &mut TcpStream, channel: Channel<Msg>) -> io::Result<()> {
     let stream = channel.into_stream();
     local.set_nodelay(true)?;
-    let mut zstd = ZstdStream::new(stream)?;
+    let mut zstd = ZstdStream::new(stream, CLIENT_WINDOW_LOG)?;
     let mut pipe = Pipe::new();
     future::poll_fn(|cx| pipe.poll(cx, local, &mut zstd)).await
 }

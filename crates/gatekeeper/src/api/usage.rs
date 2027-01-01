@@ -36,16 +36,21 @@ pub(super) async fn report(
     .await
 }
 
+/// A place for work that may take long, to hold while it runs. There are only a few.
+pub(super) async fn place(state: &AppState) -> Result<impl Send + use<>, ApiError> {
+    let permits = both_permits(&state.reports, &state.shared.reports, 1).await;
+    Ok(permits.map_err(anyhow::Error::from)?)
+}
+
 /// A read that may take long. Only a few run at once.
 pub(super) async fn read<T: Send + 'static>(
     state: &AppState,
     report: impl FnOnce(&Connection) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let permits = both_permits(&state.reports, &state.shared.reports).await;
-    let permits = permits.map_err(anyhow::Error::from)?;
+    let place = place(state).await?;
     let report = state.db.read(move |conn| {
         // Not held by the request: when its client leaves, the read still runs.
-        let _permits = permits;
+        let _place = place;
         report(conn)
     });
     report.await

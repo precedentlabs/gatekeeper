@@ -6,6 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Databases of 0.3.0 and 0.3.5 are upgraded when this version first opens them, also by `gatekeeper invite` and `gatekeeper audit verify`. Older versions refuse them afterwards: to go back, restore a backup made before the update.
+- **Breaking:** Saving a group changes only its name and the members you ticked or unticked, so people who joined in the meantime stay in it. Programs that call `PUT /admin/groups/{id}` must send `add_user_ids` and `remove_user_ids` instead of `user_ids`. The audit entry of a membership change now names only who was added or removed; the entries of a created or deleted group still list all members.
+- Test and Discover wait for their turn when 16 lists of models or tests are already running for the organization, or 32 on the server. A discovery that has started stores its models even if the page is closed.
+- Connections through the tunnel that carry no request for 2 minutes are now closed, and programs open a new one when they need it. Running answers and event streams are not affected, however long they take.
+- One key can have at most 512 compressed connections open at once, over all its tunnels. Further ones are refused and recorded in the audit log as refused tunnels.
+- A compressed connection through the tunnel takes about 40% less memory on the server (0.9 MB instead of 1.6 MB). This works with older clients too.
+- A block of a policy can have at most 100 time windows. A policy that has more stays in force, but asks to be trimmed the next time it is saved.
+- Memory for request bodies is limited for the whole server (new optional setting `upload_memory_mib`, by default 2048 MiB or four times `max_body_mib` if that is more), and one tenant can use half of it. A request that finds no room within 10 seconds gets a 503 (`server_busy`) and can be sent again.
+- An upload that stalls ends with a 400: the first bytes must arrive within 5 seconds, and after that every 30 seconds must bring at least 256 KiB or its end.
+- Each user can send 64 MiB of request bodies per second, and 512 MiB at once (or twice `max_body_mib` if that is more). Beyond that, requests get a 429 that says when to try again.
+
+### Fixed
+
+- Policy editor: Save is refused while a limit field holds invalid text, and leads to that field. Before, the earlier limit was saved without a word. The text and its error stay until they are corrected.
+- After `service.db` alone was restored from an older backup, creating a tenant no longer deletes the folder of an existing one: it is refused with 409 `tenant_folder_in_use`, and the log names the folder and what to do.
+- Servers that were set up with 0.3.0 get the faster loading of policies that 0.3.5 gave to new ones only.
+- FreeBSD backup: one damaged tenant database no longer stops the backup of all others and the next update. Its files are copied as they are, the script names it and ends with status 3, and older archives are kept.
+- Many people who join with a seat code at the same moment, and admin changes made meanwhile, no longer wait for one full reload each: in a large organization joins could take longer than 20 seconds and fail.
+- Requests to an endpoint that come a few seconds apart use its open connection again instead of connecting anew.
+- A streamed answer that the client leaves after its last word, but before the endpoint has reported the usage, is charged what the endpoint reports instead of an estimate. For this GateKeeper reads on for up to 5 seconds, in which the request still counts as running.
+- Estimated usage no longer counts images, files and recordings in base64 as text: each counts 2,000 input tokens plus 1 per 400 bytes. This applies to cancelled requests and to servers that report no usage.
+- A cancelled request that continues a stored response counts at least that response's tokens as input, and one cancelled before an endpoint was connected costs nothing.
+
+### Security
+
+- A request can no longer hide a model or a tool from the policy inside `serde_json`'s private raw value key, which some servers written in Rust unpack: it is refused with 400.
+- FreeBSD `deploy.sh`: code that runs in the build jail can no longer reach root's terminal or environment, or choose where a file of the host is written.
+- An error that the provider of a global model reports inside an answer with status 200, streamed or not, no longer shows the provider's text. Answers over 1 MiB pass unchanged.
+- Endpoints whose names take long to look up can no longer hold up logins and databases: at most 64 names of endpoints limited to public addresses are looked up at once.
+- Large policy sets with many groups and models no longer exhaust the server's memory or hold up its start.
+
 ## [0.3.5] - 2026-12-31
 
 ### Added

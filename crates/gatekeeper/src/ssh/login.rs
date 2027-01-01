@@ -8,7 +8,7 @@ use gk_proto::{ChannelMode, JOIN_HOST, TUNNEL_HOST, TUNNEL_ZSTD_HOST, login};
 use jiff::{SignedDuration, Timestamp};
 use russh::keys::PublicKey;
 use serde_json::Map;
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 
 use super::{Access, Handler, Identity, JoinPeer, Login, MAX_CHANNELS, Server, Verified};
 use crate::{
@@ -216,6 +216,7 @@ impl Handler {
         self.access = Some(Access::new(
             &[(JOIN_HOST, ChannelMode::Plain)],
             1,
+            Arc::new(Semaphore::new(0)),
             &self.server.join,
             peer,
         ));
@@ -312,6 +313,7 @@ impl Handler {
                 (TUNNEL_ZSTD_HOST, ChannelMode::Zstd),
             ],
             MAX_CHANNELS,
+            Arc::clone(&conn.zstd_channels),
             &realm.router,
             identity.clone(),
         ));
@@ -396,7 +398,12 @@ mod tests {
             }));
             let (sender, mut login) = oneshot::channel();
             let ip = [192, 0, 2, 1].into();
-            let mut handler = Handler::new(Arc::clone(&server), ip, Channels::new(), sender);
+            let mut handler = Handler::new(
+                Arc::clone(&server),
+                ip,
+                Channels::new(Timing::default().http_idle),
+                sender,
+            );
             let verified = Verified {
                 realm: Arc::clone(&acme),
                 owner: verified,

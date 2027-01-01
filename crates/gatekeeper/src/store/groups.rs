@@ -5,13 +5,14 @@ use gk_policy::Target;
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{Change, name, name_is_free, policies, users};
 use crate::{audit::Actor, error::ApiError};
 
 /// Of a request that names groups.
 pub(super) const UNKNOWN: &str = "One of the groups does not exist.";
+const UNKNOWN_USER: &str = "Each member must be an existing user.";
 
 #[derive(Serialize)]
 pub struct Group {
@@ -21,11 +22,19 @@ pub struct Group {
     pub user_ids: Vec<i64>,
 }
 
-/// Everything about a group that can change.
+/// A new group.
+#[derive(Deserialize)]
+pub struct NewGroup {
+    pub name: String,
+    pub user_ids: Vec<i64>,
+}
+
+/// Changes to an existing group.
 #[derive(Deserialize)]
 pub struct GroupUpdate {
     pub name: String,
-    pub user_ids: Vec<i64>,
+    pub add_user_ids: Vec<i64>,
+    pub remove_user_ids: Vec<i64>,
 }
 
 impl Group {
@@ -63,7 +72,7 @@ pub fn create(
     transaction: &Transaction<'_>,
     now: Timestamp,
     actor: Actor<'_>,
-    group: &GroupUpdate,
+    group: &NewGroup,
 ) -> Result<i64, ApiError> {
     let name = name::valid(&group.name)?;
     name_is_free(
@@ -72,7 +81,11 @@ pub fn create(
             .execute([name])?,
     )?;
     let id = transaction.last_insert_rowid();
-    set_members(transaction, id, &group.user_ids)?;
+    for &user_id in &group.user_ids {
+        if add_member(transaction, id, user_id)?.is_none() {
+            return Err(ApiError::InvalidRequest("Each member must be named once."));
+        }
+    }
     let new = audited(transaction, id, name)?;
     Change::created("group", name, new).append(transaction, now, actor)?;
     Ok(id)
@@ -83,19 +96,49 @@ pub fn update(
     now: Timestamp,
     actor: Actor<'_>,
     id: i64,
-    update: &GroupUpdate,
+    change: &GroupUpdate,
 ) -> Result<(), ApiError> {
-    let old = get(transaction, id)?;
-    let name = name::valid(&update.name)?;
-    let old_fields = audited(transaction, id, &old.name)?;
+    let old_name: String = transaction
+        .prepare_cached("SELECT name FROM grp WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .ok_or(ApiError::NotFound)?;
+    let name = name::valid(&change.name)?;
+    let add: HashSet<i64> = change.add_user_ids.iter().copied().collect();
+    if change
+        .remove_user_ids
+        .iter()
+        .any(|user_id| add.contains(user_id))
+    {
+        return Err(ApiError::InvalidRequest(
+            "A user cannot be both added and removed.",
+        ));
+    }
     name_is_free(
         transaction
             .prepare_cached("UPDATE OR IGNORE grp SET name = ?2 WHERE id = ?1")?
             .execute(params![id, name])?,
     )?;
-    set_members(transaction, id, &update.user_ids)?;
-    let new = audited(transaction, id, name)?;
-    Change::edited("group", &old.name, old_fields, new).append(transaction, now, actor)
+    let mut added = Vec::new();
+    for user_id in add {
+        if let Some(username) = add_member(transaction, id, user_id)? {
+            added.push(username);
+        }
+    }
+    let mut find_user = transaction.prepare_cached("SELECT username FROM user WHERE id = ?1")?;
+    let mut removed = Vec::new();
+    for &user_id in &change.remove_user_ids {
+        if set_member(transaction, id, user_id, false)? {
+            let username: String = find_user.query_row([user_id], |row| row.get(0))?;
+            removed.push(username);
+        }
+    }
+    added.sort();
+    removed.sort();
+    let old = json!({ "name": old_name });
+    let mut new = membership_fields(&added, &removed);
+    new.insert("name".to_owned(), name.into());
+    Change::edited("group", &old_name, old, Value::Object(new)).append(transaction, now, actor)
 }
 
 /// Deletes the group and its policy blocks.
@@ -122,45 +165,98 @@ pub fn set_of_user(
     user_id: i64,
     group_ids: &[i64],
 ) -> Result<(), ApiError> {
-    users::get(transaction, user_id)?;
+    let username = users::get(transaction, user_id)?.username;
     let mut wanted: HashSet<i64> = group_ids.iter().copied().collect();
-    for Group { id, name, user_ids } in list(transaction)? {
-        let joins = wanted.remove(&id);
-        if joins == user_ids.contains(&user_id) {
+    // CROSS JOIN keeps this order, as grp_member has no index on user_id.
+    let current: Vec<(i64, String)> = transaction
+        .prepare_cached(
+            "SELECT grp.id, grp.name FROM grp CROSS JOIN grp_member \
+             WHERE grp_member.group_id = grp.id AND grp_member.user_id = ?1 ORDER BY grp.id",
+        )?
+        .query_map([user_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, name) in current {
+        if wanted.remove(&id) {
             continue;
         }
-        let old = audited(transaction, id, &name)?;
-        let sql = if joins {
-            "INSERT INTO grp_member (group_id, user_id) VALUES (?1, ?2)"
-        } else {
-            "DELETE FROM grp_member WHERE group_id = ?1 AND user_id = ?2"
-        };
-        transaction.prepare_cached(sql)?.execute([id, user_id])?;
-        let new = audited(transaction, id, &name)?;
-        Change::edited("group", &name, old, new).append(transaction, now, actor)?;
+        set_member(transaction, id, user_id, false)?;
+        let new = Value::Object(membership_fields(&[], &[username.as_str()]));
+        Change::edited("group", &name, json!({}), new).append(transaction, now, actor)?;
     }
-    if wanted.is_empty() {
-        Ok(())
-    } else {
-        Err(ApiError::InvalidRequest(UNKNOWN))
-    }
+    let mut to_add: Vec<i64> = wanted.into_iter().collect();
+    to_add.sort_unstable();
+    add_to_groups(transaction, now, actor, (user_id, &username), &to_add)
 }
 
-fn set_members(transaction: &Transaction<'_>, id: i64, user_ids: &[i64]) -> Result<(), ApiError> {
-    transaction
-        .prepare_cached("DELETE FROM grp_member WHERE group_id = ?1")?
-        .execute([id])?;
-    let mut insert = transaction.prepare_cached(
-        "INSERT OR IGNORE INTO grp_member (group_id, user_id) SELECT ?1, id FROM user WHERE id = ?2",
-    )?;
-    for &user_id in user_ids {
-        if insert.execute([id, user_id])? == 0 {
-            return Err(ApiError::InvalidRequest(
-                "Each member must be an existing user, named once.",
-            ));
+/// Adds the user to each of these groups. Each group that changes gets an audit entry.
+pub fn add_to_groups(
+    transaction: &Transaction<'_>,
+    now: Timestamp,
+    actor: Actor<'_>,
+    (user_id, username): (i64, &str),
+    group_ids: &[i64],
+) -> Result<(), ApiError> {
+    let mut find_group = transaction.prepare_cached("SELECT name FROM grp WHERE id = ?1")?;
+    for &id in group_ids {
+        let name: String = find_group
+            .query_row([id], |row| row.get(0))
+            .optional()?
+            .ok_or(ApiError::InvalidRequest(UNKNOWN))?;
+        if set_member(transaction, id, user_id, true)? {
+            let new = Value::Object(membership_fields(&[username], &[]));
+            Change::edited("group", &name, json!({}), new).append(transaction, now, actor)?;
         }
     }
     Ok(())
+}
+
+/// Adds an existing user to a group. Returns the username when the user was not yet a member.
+fn add_member(
+    transaction: &Transaction<'_>,
+    group_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, ApiError> {
+    let username: String = transaction
+        .prepare_cached("SELECT username FROM user WHERE id = ?1")?
+        .query_row([user_id], |row| row.get(0))
+        .optional()?
+        .ok_or(ApiError::InvalidRequest(UNKNOWN_USER))?;
+    Ok(set_member(transaction, group_id, user_id, true)?.then_some(username))
+}
+
+/// Returns whether the membership changed.
+fn set_member(
+    transaction: &Transaction<'_>,
+    group_id: i64,
+    user_id: i64,
+    joins: bool,
+) -> rusqlite::Result<bool> {
+    let sql = if joins {
+        "INSERT OR IGNORE INTO grp_member (group_id, user_id) VALUES (?1, ?2)"
+    } else {
+        "DELETE FROM grp_member WHERE group_id = ?1 AND user_id = ?2"
+    };
+    Ok(transaction
+        .prepare_cached(sql)?
+        .execute([group_id, user_id])?
+        > 0)
+}
+
+fn membership_fields<S: AsRef<str>>(added: &[S], removed: &[S]) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if !added.is_empty() {
+        fields.insert(
+            "members_added".to_owned(),
+            added.iter().map(|s| Value::from(s.as_ref())).collect(),
+        );
+    }
+    if !removed.is_empty() {
+        fields.insert(
+            "members_removed".to_owned(),
+            removed.iter().map(|s| Value::from(s.as_ref())).collect(),
+        );
+    }
+    fields
 }
 
 /// The fields of a group that the audit log shows, with its present members.
@@ -183,14 +279,22 @@ mod tests {
     };
     use crate::db::Db;
 
-    fn group(name: &str, user_ids: &[i64]) -> GroupUpdate {
-        GroupUpdate {
+    fn group(name: &str, user_ids: &[i64]) -> NewGroup {
+        NewGroup {
             name: name.to_owned(),
             user_ids: user_ids.to_vec(),
         }
     }
 
-    async fn add(db: &Db, new: GroupUpdate) -> Result<i64, ApiError> {
+    fn edit(name: &str, add_user_ids: &[i64], remove_user_ids: &[i64]) -> GroupUpdate {
+        GroupUpdate {
+            name: name.to_owned(),
+            add_user_ids: add_user_ids.to_vec(),
+            remove_user_ids: remove_user_ids.to_vec(),
+        }
+    }
+
+    async fn add(db: &Db, new: NewGroup) -> Result<i64, ApiError> {
         write(db, move |t| create(t, NOW, ADMIN, &new)).await
     }
 
@@ -202,11 +306,18 @@ mod tests {
     async fn each_change_is_audited_once() {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = open(&dir);
-        let [alice, bob] = [add_user(&db, "alice").await, add_user(&db, "bob").await];
+        let [alice, bob, carol] = [
+            add_user(&db, "alice").await,
+            add_user(&db, "bob").await,
+            add_user(&db, "carol").await,
+        ];
         let team = add(&db, group("team", &[bob, alice])).await.expect("new");
         let batch = add(&db, group("batch", &[])).await.expect("new");
-        for members in [&[bob][..], &[bob]] {
-            let change = group("core", members);
+        // Adding a member again, removing a gone user, and duplicates are no error and audit once.
+        for change in [
+            edit("core", &[bob, bob, carol, carol], &[alice, alice, 99]),
+            edit("core", &[bob, carol], &[alice]),
+        ] {
             write(&db, move |t| update(t, NOW, ADMIN, team, &change))
                 .await
                 .expect("a valid change");
@@ -219,18 +330,21 @@ mod tests {
             .iter()
             .map(|group| (group.id, group.name.as_str(), &group.user_ids[..]))
             .collect();
-        assert_eq!(groups, [(team, "core", &[][..]), (batch, "batch", &[bob])]);
+        assert_eq!(
+            groups,
+            [(team, "core", &[carol][..]), (batch, "batch", &[bob])]
+        );
         write(&db, move |t| delete(t, NOW, ADMIN, batch))
             .await
             .expect("it exists");
         assert_eq!(
-            audit(&db).await[2..],
+            audit(&db).await[3..],
             [
                 r#"info admin.changed root team {"new":{"members":["alice","bob"],"name":"team"},"object":"group","old":null}"#,
                 r#"info admin.changed root batch {"new":{"members":[],"name":"batch"},"object":"group","old":null}"#,
-                r#"info admin.changed root team {"new":{"members":["bob"],"name":"core"},"object":"group","old":{"members":["alice","bob"],"name":"team"}}"#,
-                r#"info admin.changed root core {"new":{"members":[]},"object":"group","old":{"members":["bob"]}}"#,
-                r#"info admin.changed root batch {"new":{"members":["bob"]},"object":"group","old":{"members":[]}}"#,
+                r#"info admin.changed root team {"new":{"members_added":["carol"],"members_removed":["alice"],"name":"core"},"object":"group","old":{"name":"team"}}"#,
+                r#"info admin.changed root core {"new":{"members_removed":["bob"]},"object":"group","old":{}}"#,
+                r#"info admin.changed root batch {"new":{"members_added":["bob"]},"object":"group","old":{}}"#,
                 r#"info admin.changed root batch {"new":null,"object":"group","old":{"members":["bob"],"name":"batch"}}"#,
             ]
         );
@@ -245,22 +359,34 @@ mod tests {
         add(&db, group("other", &[])).await.expect("new");
         let entries = audit(&db).await.len();
         for (case, id, change, code) in [
-            ("name taken", team, group("other", &[]), "name_taken"),
-            ("no name", team, group(" ", &[]), "invalid_request"),
+            ("name taken", team, edit("other", &[], &[]), "name_taken"),
+            ("no name", team, edit(" ", &[], &[]), "invalid_request"),
             (
                 "unknown user",
                 team,
-                group("team", &[99]),
+                edit("team", &[99], &[]),
                 "invalid_request",
             ),
-            ("twice", team, group("team", &[bob, bob]), "invalid_request"),
-            ("unknown group", 99, group("x", &[]), "not_found"),
+            (
+                "added and removed",
+                team,
+                edit("team", &[bob], &[bob]),
+                "invalid_request",
+            ),
+            ("unknown group", 99, edit("x", &[], &[]), "not_found"),
         ] {
             let result = write(&db, move |t| update(t, NOW, ADMIN, id, &change)).await;
             assert_eq!(result.expect_err(case).status_and_code().1, code, "{case}");
         }
         let taken = add(&db, group("team", &[])).await;
         assert!(matches!(taken, Err(ApiError::NameTaken)));
+        for (case, bad) in [
+            ("twice", group("new", &[bob, bob])),
+            ("unknown user", group("new", &[99])),
+        ] {
+            let result = add(&db, bad).await;
+            assert!(matches!(result, Err(ApiError::InvalidRequest(_))), "{case}");
+        }
         let unknown = join(&db, bob, vec![99]).await;
         assert!(matches!(unknown, Err(ApiError::InvalidRequest(_))));
         let group = db.read(move |conn| get(conn, team)).await.expect("stays");

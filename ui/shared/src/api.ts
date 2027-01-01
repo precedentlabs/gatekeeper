@@ -133,6 +133,8 @@ export type Group = { id: number; name: string; user_ids: number[] };
 
 export type GroupInput = Omit<Group, "id">;
 
+export type GroupUpdate = { name: string; add_user_ids: number[]; remove_user_ids: number[] };
+
 // Providers: /admin/providers, /admin/endpoints
 
 export type Api = "chat" | "completions" | "responses" | "messages" | "embeddings" | "rerank";

@@ -11,7 +11,7 @@ use gatekeeper::{
     state::AppState,
     store::{
         audit::Stream,
-        groups::{self, GroupUpdate},
+        groups::{self, NewGroup},
         models::{self, ModelUpdate, ServedBy},
         policies,
         prices::{self, PriceRow},
@@ -202,7 +202,7 @@ impl Gateway {
         }
         write(&self.state, move |t| {
             let name = name.to_owned();
-            let group = GroupUpdate { name, user_ids };
+            let group = NewGroup { name, user_ids };
             groups::create(t, Timestamp::now(), Actor::default(), &group)
         })
         .await
@@ -214,8 +214,8 @@ impl Gateway {
         let user_id = self.server.user(name).await;
         let (live, counters) = (self.state.live.load_full(), &self.state.counters);
         let access = live.policy.describe(counters, user_id, Timestamp::now());
-        let paths = access.iter().flat_map(|model| &model.paths);
-        for limit in paths.flat_map(|path| &path.monthly) {
+        let paths = access.flat_map(|model| model.paths);
+        for limit in paths.flat_map(|path| path.monthly) {
             counters.restore(limit.of, "9000-01".parse().expect("a month"), spent);
         }
     }
@@ -239,7 +239,7 @@ impl Gateway {
         let access = live
             .policy
             .describe(&state.counters, user, Timestamp::now());
-        let paths = access.iter().flat_map(|model| &model.paths);
+        let paths = access.flat_map(|model| model.paths);
         let used = paths.filter_map(|path| path.concurrency).map(|c| c.used);
         (state.balancer.load(endpoint).running, used.sum())
     }

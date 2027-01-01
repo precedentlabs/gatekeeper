@@ -52,7 +52,7 @@ pub async fn run(server: Arc<Server>, listener: TcpListener, tasks: TaskTracker)
                 let connection = Connection {
                     server: Arc::clone(&server),
                     ip,
-                    channels: Channels::new(),
+                    channels: Channels::new(server.timing.http_idle),
                 };
                 tasks.spawn(connection.run(socket, permit));
             }

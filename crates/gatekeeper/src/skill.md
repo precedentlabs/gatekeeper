@@ -38,6 +38,8 @@ Tell the user to open {origin}/gatekeeper/models in a browser and set the token 
 | Name to send | Display name | Provider | Description | APIs | Limits and opening hours |
 |---|---|---|---|---|---|
 {models}
+<!-- if models -->
+
 A backslash in a cell is Markdown escaping, not part of the text. An API is served at `/v1/` plus its name, `chat` at `/v1/chat/completions`. Limits are requests per minute and at once, and what a calendar month may cost or use in tokens. Of several joined by "or", a request takes the first that is open and has room. Hours that end at or before their start end on the next day; 00:00-00:00 is the whole day.
 
 ## Set up

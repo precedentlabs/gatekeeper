@@ -9,6 +9,7 @@ use std::sync::{
 use foldhash::{HashMap, HashSet};
 use jiff::Timestamp;
 use parking_lot::Mutex;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::end_date;
@@ -16,6 +17,9 @@ use crate::end_date;
 /// Connections of one key at once. Not per user: a stolen key must not lock its owner out of the
 /// others.
 pub const MAX_PER_KEY: usize = 16;
+
+/// Open zstd channels of one key at once, across all its connections.
+pub const MAX_ZSTD_CHANNELS: usize = 512;
 
 /// How many connection ids each second between two server starts provides.
 const IDS_PER_SECOND: u64 = 100_000;
@@ -29,6 +33,8 @@ pub struct Conns {
 struct Conn {
     holder: Holder,
     close: CancellationToken,
+    /// Shared by all connections of the key.
+    zstd_channels: Arc<Semaphore>,
     /// Of a service admin: the tenants whose admin pages were opened through it.
     visited: HashSet<i64>,
 }
@@ -56,6 +62,8 @@ pub struct ConnGuard {
     pub conn_id: u64,
     /// Cancelled when the connection has to end.
     pub close: CancellationToken,
+    /// Shared by all connections of the key.
+    pub zstd_channels: Arc<Semaphore>,
     conns: Arc<Conns>,
 }
 
@@ -89,11 +97,16 @@ impl Conns {
         if max.is_some_and(|max| open.len() >= max as usize) {
             return Err(Full::Tenant);
         }
+        let zstd_channels = open.values().find(of_key).map_or_else(
+            || Arc::new(Semaphore::new(MAX_ZSTD_CHANNELS)),
+            |conn| Arc::clone(&conn.zstd_channels),
+        );
         let conn_id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let close = CancellationToken::new();
         let conn = Conn {
             holder,
             close: close.clone(),
+            zstd_channels: Arc::clone(&zstd_channels),
             visited: HashSet::default(),
         };
         open.insert(conn_id, conn);
@@ -101,6 +114,7 @@ impl Conns {
         Ok(ConnGuard {
             conn_id,
             close,
+            zstd_channels,
             conns: Arc::clone(self),
         })
     }
@@ -278,5 +292,24 @@ mod tests {
         let ids = ids(STARTED);
         let [a, b] = [(); 2].map(|()| Arc::new(Conns::new(Arc::clone(&ids))));
         assert_ne!(register(&a, 1, 1).conn_id, register(&b, 1, 1).conn_id);
+    }
+
+    #[test]
+    fn a_keys_zstd_semaphore_lives_with_its_connections() {
+        let conns = Arc::new(Conns::new(ids(STARTED)));
+        let first = register(&conns, 1, 10);
+        let second = register(&conns, 1, 10);
+
+        // Dropping one connection keeps the shared semaphore on the surviving one.
+        drop(first);
+        let third = register(&conns, 1, 10);
+        assert!(Arc::ptr_eq(&second.zstd_channels, &third.zstd_channels));
+
+        // After the key's last connection ends, the next one gets a fresh semaphore.
+        let old = Arc::downgrade(&second.zstd_channels);
+        drop((second, third));
+        assert!(old.upgrade().is_none());
+        let fresh = register(&conns, 1, 10);
+        assert_eq!(fresh.zstd_channels.available_permits(), MAX_ZSTD_CHANNELS);
     }
 }

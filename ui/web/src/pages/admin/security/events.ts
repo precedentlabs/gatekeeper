@@ -291,6 +291,10 @@ function difference(key: string, before: unknown, after: unknown): string {
   if (key === "api_key") return "API key changed";
   if (key === "token") return "token replaced";
   if (key === "user_tokens") return newHost(after);
+  if (key === "members_added" && Array.isArray(after)) return `added ${after.map(item).join(", ")}`;
+  if (key === "members_removed" && Array.isArray(after)) {
+    return `removed ${after.map(item).join(", ")}`;
+  }
   const [type] = key.split(" ");
   if (type === "link") {
     if (before === undefined) return `added link ${whole(after)}`;

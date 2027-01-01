@@ -13,7 +13,7 @@ mod window;
 
 use std::time::Duration;
 
-pub use compile::{Compiled, Engine};
+pub use compile::{Compiled, Engine, Link};
 pub use counters::{Assigned, Counted, Counters, Crossed, Permit, Scope};
 pub use describe::{LimitUse, LimitsUse, ModelAccess, MonthlyUse, PathAccess, Via};
 pub use document::{

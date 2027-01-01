@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# For `examples/bench` only: its model server has no certificate, so it cannot agree on HTTP/2.
+bench = []
+
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true

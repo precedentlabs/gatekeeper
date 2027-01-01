@@ -415,6 +415,7 @@ really offers. `http://` is allowed, for model servers on your own network.
 | `timezone` | `UTC` | time zone of usage reports, invoices and the monthly limits of assignments; each policy has its own |
 | `extra_allowed_hosts` | `[]` | further `Host` names accepted on the tunnel besides `localhost`, `127.0.0.1` and `[::1]` |
 | `max_body_mib` | `64` | largest request body |
+| `upload_memory_mib` | `2048` (or 4 x `max_body_mib` if larger) | memory shared by request bodies across the server, of which one tenant gets half (but at least `max_body_mib`); up to twice as much is used while requests wait, because one that goes out under another model name is held in both forms; optional, not written by `init` |
 | `session_idle_minutes` | `60` | how long an idle conversation stays tied to its endpoint |
 | `audit_file` | `audit.jsonl` | export file, relative to `data_dir`; `""` turns the export off |
 | `audit_file_max_mib` | `100` | size at which the export file is rotated |
@@ -446,7 +447,7 @@ Client and server offer exactly these and nothing else.
 | Key exchange | `mlkem1024nistp384-sha384` |
 | Host keys and user keys | `ssh-mldsa87-p384` |
 | Cipher | `aes256-gcm@openssh.com` |
-| Compression | none (SSH layer); per-channel zstd (`windowLog = 17`, 128 KiB window per direction) on forwarded channels |
+| Compression | none (SSH layer); per-channel zstd (`windowLog = 17` / 128 KiB client to server, `windowLog = 15` / 32 KiB server to client) on forwarded channels |
 | Key fingerprints | SHA-512 |
 
 ## Honest limits
@@ -463,11 +464,12 @@ Client and server offer exactly these and nothing else.
     is allowed, and the requirements above do not apply to HTTPS.
   - Your providers receive the prompts.
 - **Compressing forwarded channels carries a narrow BREACH risk.** Forwarded requests and responses
-  use per-channel zstd (`windowLog = 17`, 128 KiB sliding window per direction), with separate state
-  per channel and never on `join`. If untrusted input and sensitive data share the same HTTP
-  connection (or sequential requests on a keep-alive connection within the 128 KiB window) and an
-  attacker can watch encrypted packet sizes on the wire, compressed lengths can still leak
-  information within that channel.
+  use per-channel zstd (`windowLog = 17` / 128 KiB client to server, `windowLog = 15` / 32 KiB
+  server to client), with separate state per channel and never on `join`. If untrusted input and
+  sensitive data share the same HTTP connection (or sequential requests on a keep-alive connection
+  within that direction's window: 128 KiB for requests, 32 KiB for responses) and an attacker can
+  watch encrypted packet sizes on the wire, compressed lengths can still leak information within
+  that channel.
 - **Service admins have full access to every organization.** The audit log shows what they did, it
   does not stop them.
 - **Cost figures are estimates**, and budgets and invoices use the same figures. They come from the
@@ -478,7 +480,8 @@ Client and server offer exactly these and nothing else.
   time can reveal that someone sent the same beginning of a prompt before, but not who or what else.
 - **No upgrade from 0.1.0 and 0.2.0.** Their data cannot be taken over: move `gatekeeper.toml` and the
   `data` folder away, run `gatekeeper init`, install the new version on every computer and invite
-  people again.
+  people again. Databases only migrate forward: to go back after an update that changed the schema,
+  restore a backup made before the update.
 - **No FIPS validation.** ML-KEM and P-384 come from Rust crates that are not validated. This is a
   security target, not a certification.
 - **Unsigned files.** Windows and macOS warn about downloaded files that are not signed, and Windows

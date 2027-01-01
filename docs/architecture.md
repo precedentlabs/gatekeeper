@@ -41,7 +41,7 @@ None. The pinned seams below take its place.
 
 | File | Responsibility |
 |---|---|
-| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `STREAM_WINDOW_LOG=17` (128 KiB sliding window per direction) |
+| `compress.rs` | `ZstdStream<S>` (one RFC 8878 frame per direction, isolated `CCtx`/`DCtx`), `STREAM_LEVEL=1`, `SERVER_WINDOW_LOG=15` (32 KiB server encoder window), `CLIENT_WINDOW_LOG=17` (128 KiB client encoder window), `MAX_WINDOW_LOG=17` (128 KiB decoder maximum) |
 | `crypto.rs` | `preferred()`, `KEY_ALGORITHM`, `fingerprint(&PublicKey)`, `generate_key()` |
 | `invite.rs` | `Invite` encode/decode, `code_hash` (SHA-384) |
 | `username.rs` | `[a-z0-9._-]{1,32}`, not `join` |
@@ -59,7 +59,7 @@ None. The pinned seams below take its place.
 |---|---|
 | `document.rs` | Serde types, used as DB JSON, API JSON and engine input |
 | `graph.rs` | `validate` |
-| `compile.rs` | `Engine`, `Compiled`, path expansion |
+| `compile.rs` | `Engine`, `Compiled`: blocks and links, from which the paths of a user are worked out when asked for |
 | `window.rs` | Time-window open/next-open |
 | `counters.rs` | `Counters`, `Permit`: running slots, RPM log and monthly use of blocks and assignments |
 | `month.rs` | `Month`, `Monthly`, `MonthlyKind`: what is limited per calendar month |
@@ -86,7 +86,7 @@ None. The pinned seams below take its place.
 | `cli.rs`, `cli/{init,serve,invite,audit,join,connect}.rs` | Commands; the only stdout |
 | `config.rs` | `gatekeeper.toml` |
 | `error.rs` | `ApiError`, `Dialect` |
-| `db.rs`, `schema/base.sql`, `schema/service.sql` | Writer thread, readers, what every database starts with and what the service's has besides |
+| `db.rs`, `schema/base.sql`, `schema/service.sql`, `schema/0004_*.sql` | Writer thread, readers, what every database starts with, what the service's has besides, and numbered migrations |
 | `files.rs` | `create`, `host_key`, `database`, the paths of the data folder; `create_tenant`, `remove_tenant`: a tenant's row, folder and database |
 | `realm.rs` | `Realm`: the service or a tenant, and how its logs name a user; `Standing`: what the service has decided about a tenant |
 | `end_date.rs` | The end of a tenant's or a user's access: whether it has come, and whether a stored value is a time |
@@ -120,7 +120,7 @@ None. The pinned seams below take its place.
 | `skill.rs`, `skill.md` | The skill file for AI agents and its template |
 | `hours.rs` | Opening hours in words |
 | `proxy.rs` | `/v1` routes and orchestration |
-| `proxy/body.rs` | Top-level rewrite |
+| `proxy/body.rs` | Top-level rewrite, input estimate |
 | `proxy/json.rs` | Shared RFC 8259 scanning, container nesting, and value skipping for `body` and `usage` |
 | `proxy/headers.rs` | Request/response header filters |
 | `proxy/session_key.rs` | Session key |
@@ -130,8 +130,8 @@ None. The pinned seams below take its place.
 | `proxy/usage.rs` | Per-API usage parsing, cost |
 | `proxy/meter.rs` | Completion guard and response body |
 | `proxy/records.rs` | Bounded queue of usage rows and their writer |
-| `proxy/uploads.rs` | Memory budget for request bodies, per user |
-| `proxy/responses.rs` | Response ownership map |
+| `proxy/uploads.rs` | Request-body memory budgets (user, tenant, server), per-user decoded-byte bucket and stall limit; the body of a try, which is taken back at its end |
+| `proxy/responses.rs` | Owner, endpoint and tokens of stored responses |
 | `proxy/models.rs` | `/v1/models` |
 | `api.rs`, `api/{commit,extract,me,users,groups,providers,models,prices,policies,usage,audit,access_review,settings,tokens,service}.rs` | Management routes, the changes that commit, their extractors and JSON types; `service`: the routes of a service admin and the way into those of a tenant |
 | `api/csv.rs` | Lines of a CSV file, safe to open in a spreadsheet |
@@ -142,6 +142,7 @@ None. The pinned seams below take its place.
 | `api/service/tenants.rs` | `/service/tenants` |
 | `api/seats.rs` | `/admin/seat-invites` |
 | `web.rs`, `../build.rs` | Embedded UI |
+| `../examples/bench/` | Load bench: whole requests through real processes, alone or against another build; the feature `bench` lets it use HTTP/2 without TLS |
 | `../examples/demo/` | Demo server for the browser tests and screenshots: real server, made-up company, scripted model server |
 
 **`ui/`**
@@ -210,10 +211,10 @@ impl Db {
 // gatekeeper: state
 pub struct AppState { pub config: Config, pub db: Arc<Db>, pub audit: Audit, pub conns: Arc<Conns>, pub cipher: Cipher,
     pub host_fingerprint: Fingerprint,        // goes into every invite
-    pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: tokio::sync::Mutex<()>,
+    pub counters: Counters, pub live: ArcSwap<Snapshot>, reload: Reloads,
     pub limits_changed: watch::Sender<()>,    // wakes the streams of `/me/budgets/events`; section 9, R9
     pub balancer: Arc<Balancer>, pub upstream: reqwest::Client,
-    pub reports: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets
+    pub reports: Arc<Semaphore>, pub limit_checks: Arc<Semaphore>, pub proxy: ProxyState }   // `proxy`: response owners, usage queue, body budgets (server-wide budget in `Shared::upload_memory`)
 pub struct Snapshot { pub policy: Compiled, pub catalog: Catalog,
     pub tokens: HashMap<(i64, i64), Arc<UserToken>>,   // (user_id, provider_id), only providers with the switch on
     pub warn_percent: u8,
@@ -225,7 +226,7 @@ impl AppState { pub async fn reload(&self) -> Result<(), ApiError>; } // call af
 pub fn routes() -> axum::Router<Arc<AppState>>;   // exposed by proxy, api and web; api takes the state for its admin layer
 ```
 
-The spec's `ArcSwap<Compiled>` becomes one swap holding policy, catalog and user tokens. A model or token change then cannot be half visible. The `reload` lock keeps an older read from overwriting a newer one.
+The spec's `ArcSwap<Compiled>` becomes one swap holding policy, catalog and user tokens. A model or token change then cannot be half visible. `reload` serialises reads so an older one never overwrites a newer one, and merges callers that arrive while a reload is running into a single follow-up read that starts after their calls.
 
 ```rust
 // gk-policy: document (serde; DB, API and engine)
@@ -257,8 +258,12 @@ impl Compiled {
     pub fn admit(&self, c: &Counters, user: i64, model: i64, now: Timestamp) -> Result<Permit, Denial>;
     pub fn check_open(&self, user: i64, model: i64, now: Timestamp) -> Result<(), Denial>; // count_tokens
     pub fn can_use(&self, user: i64, model: i64) -> bool;
+    pub fn has_access(&self, user: i64, provider: i64) -> bool;              // to any model of it
     pub fn models(&self, user: i64) -> impl Iterator<Item = i64> + '_;
-    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> Vec<ModelAccess<'_>>;   // borrows windows and names
+    pub fn describe(&self, c: &Counters, user: i64, now: Timestamp) -> impl Iterator<Item = ModelAccess<'_>>;   // one model at a time; borrows windows and names
+    pub fn describe_model(&self, c: &Counters, user: i64, model: i64, now: Timestamp) -> impl Iterator<Item = PathAccess<'_>>;   // paths of one model; used by streamed listings (`api::pieces`)
+    pub fn links(&self, user: i64, model: i64) -> impl Iterator<Item = Link> + use<>;   // one for each path, borrowing nothing: the access review describes one path at a time
+    pub fn describe_link(&self, c: &Counters, of: (i64, i64, Link), now: Timestamp) -> Option<PathAccess<'_>>;   // user, model and one of their links
 }
 pub enum Denial { NoAccess, OutsideWindow { opens: Option<ZonedDateTime> }, Concurrency, Rate { retry_in: Duration } }
 
@@ -369,6 +374,7 @@ type User = { id: number; username: string; display_name: string; enabled: boole
 type UserKey = { id: number; name: string; fingerprint: string; is_admin: boolean; created_at: number; last_used_at: number|null }
 type InviteCreated = { invite: string; expires_at: number }            // shown once
 type Group = { id: number; name: string; user_ids: number[] }
+type GroupUpdate = { name: string; add_user_ids: number[]; remove_user_ids: number[] } // PUT /admin/groups/{id}; POST keeps { name, user_ids }
 type Endpoint = { id: number; provider_id: number; name: string; kind: Kind; base_url: string; has_api_key: boolean;
                   auth_style: 'bearer'|'x-api-key'|'none'; apis: Api[]; priority: number; weight: number; enabled: boolean;
                   health: 'healthy'|'unhealthy'; discovered: { upstream_name: string; last_seen: number }[] }
@@ -384,9 +390,9 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 | # | Module | Action |
 |---|---|---|
-| 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80`, served by hyper h1; `Identity` inserted as an extension |
+| 1 | `ssh.rs` | Channel stream wrapped in wire byte counters (`InspectReader`/`InspectWriter`), then `ZstdStream` for `gatekeeper-zstd:80` (at most 512 per key across its connections), served by hyper h1 (120 s idle close, cleanly ended); `Identity` inserted as an extension |
 | 2 | `guard.rs` | Host, Origin |
-| 3 | `proxy.rs` | Read the body up to `max_body_mib`, else 413 |
+| 3 | `proxy.rs` | Read the body up to `max_body_mib` (user, tenant and server memory budgets, incremental for unknown lengths; 64 MiB/s per-user byte bucket; 5 s first-byte and 256 KiB per 30 s progress), else 413 / 429 / 503 / 400 |
 | 4 | `proxy/body.rs` | Validate the JSON body in one pass; extract `model`, `stream`, `stream_options` and the eight inspected fields (falling back to `IndexMap` on duplicate or escaped decided keys) |
 | 5 | `proxy.rs` | Load `Snapshot` once. Unknown model or `!can_use` → 404. Missing per-user token → 403 (`Snapshot::user_token`). No route speaks the API → 400 |
 | 6 | `gk-policy` | `admit` → `Permit` |
@@ -405,12 +411,12 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | `Permit` | `Meter` | Frees the concurrency slot |
 | `Lease` | `Meter` | `in_flight -= 1` |
 | Upstream response | `MeteredBody` | Closes the upstream request |
-| `Meter` | Handler until step 12, then `MeteredBody` | Final or estimated usage → cost → a place in the usage queue (`proxy/records.rs`) |
+| `Meter` | Handler until step 12, then `MeteredBody`, which `read_on` may keep after the client has left | Final or estimated usage → cost → a place in the usage queue (`proxy/records.rs`) |
 | `ConnGuard` | Connection task | Removes the registry entry |
 
 `Meter::drop` is the only completion path. Normal end, client abort, upstream error and handler cancellation all go through it.
 
-**Client disconnect.** Local TCP closes, the client sends channel EOF, and hyper sees EOF mid-message (`hyper-1.13.1/src/proto/h1/conn.rs:496-509`). It then drops the handler or body. `half_close` must stay `false`, its default (`server/conn/http1.rs:247`).
+**Client disconnect.** Local TCP closes, the client sends channel EOF, and hyper sees EOF mid-message (`hyper-1.13.1/src/proto/h1/conn.rs:496-509`). It then drops the handler or body; a body whose usage is still to come goes to the task `read_on` in `proxy/meter.rs` (limits: `docs/design.md`, step 3). `half_close` must stay `false`, its default (`server/conn/http1.rs:247`).
 
 ---
 
@@ -500,7 +506,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 **B6. Disable can race with login.** Commit first, then close connections. In `auth_succeeded`, register and then re-read the key row.
 
-**B7. Hiding the usage event conflicts with "bytes are forwarded as they arrive".** Buffer to event boundaries only for streamed chat and completions where GateKeeper added `include_usage`. Forward events above 1 MiB raw. Everything else stays a plain tee.
+**B7. Hiding the usage event conflicts with "bytes are forwarded as they arrive".** Buffer to event boundaries only for streamed chat and completions where GateKeeper added `include_usage`, and for streams of global models. Hold non-streamed 200 answers of global models up to 1 MiB until complete, passing leading whitespace through. Forward events and answers above 1 MiB raw. Everything else stays a plain tee.
 
 **B8. `build.rs` requiring `ui/web/dist` breaks steps 1-7.** Add `build.rs`, `web.rs` and `rust-embed` only in card M.
 
@@ -508,7 +514,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 
 | # | Issue | Conservative resolution |
 |---|---|---|
-| G1 | `raw_value` changes how `serde_json::Value` parses: a client object with the private RawValue key is parsed again with a fresh recursion limit | Never parse client data into `Value`; use typed structs or `RawValue` |
+| G1 | `raw_value` changes how `serde_json::Value` parses: an object with the `$serde_json::private::RawValue` key (at any position when serde removes earlier keys via `flatten` or `tag`) is parsed again with a fresh recursion limit and can smuggle policy-decided fields into a Rust upstream | Never parse client data into `Value`; use typed structs or `RawValue`, and refuse any request object with a key that decodes to `$serde_json::private::RawValue` (plain or escaped, at any position, anywhere in the body) |
 | G2 | "gk-client never parses HTTP" (spec, `AGENTS.md`), but join needs a status and JSON body | hyper's client in `join.rs` only. The rule covers tunnel traffic only |
 | G3 | The guard applies to every route, but the join channel's host is `join` | The client sends `Host: localhost` |
 | G4 | `/v1/models` needs `created`; the schema has no such column | Return `0` |
@@ -516,7 +522,7 @@ type Policy = /* exact serde shape of gk_policy::Policy */
 | G6 | "Model block has exactly one parent" vs "unlinked blocks are saved" | At most one parent |
 | G7 | A linked model block under an `all_models` provider gives two paths | One path, through the model block |
 | G10 | Estimating usage for upstream error replies would charge for failures | Estimate only for 2xx, or when the client aborts after the request was sent. Other failures cost 0 |
-| G11 | No status defined for a client abort | Row with status 499 and `client_closed` |
+| G11 | No status defined for a client abort | Row with status 499 and `client_closed` (not if the answer ended within the time it was read on) |
 | G12 | `previous_response_id` forces an endpoint that may be down or not serve the model | 503 `no_endpoint_available`; 400 `previous_response_not_found` |
 | G13 | Whether a session's first request counts as pinned on 429 is undefined | Pinned only if the pin was set by a request that arrived earlier |
 | G14 | Session key 4 breaks if a client moves `cache_control` between turns `[INFERENCE]` | Hash role and text parts only |
@@ -645,7 +651,7 @@ impl Audit {                                                                    
 | `invite.refused` | `reason`: `unknown`, `used`, `expired`, `user_disabled`, `rate_limited`; `is_admin?`; of a seat code also `seat_invite` and `created_by`; more reasons in section 9 |
 | `guard.blocked` | `reason`: `host`, `origin`, `csrf`; `value?` |
 | `admin.denied` | `method`, `path` |
-| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`, `seat_invite`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
+| `admin.changed` | `object`: `user`, `key`, `group`, `provider`, `endpoint`, `model`, `price`, `policy`, `setting`, `seat_invite`; `old`, `new` with changed fields only; `old: null` created, `new: null` deleted; an API key only as `new.api_key: "changed"`; a group membership change writes only `members_added` and `members_removed` in `new` (creation and deletion keep `members`); an endpoint write on a new host adds `user_tokens`: `deleted` or `sent to a new host` (severity warning) |
 | `token.changed` | `object`: `token`; set `old: null, new: {token: "set"}`, replaced `old: {}, new: {token: "changed"}`, removed `old: {token: "set"}, new: null`; written by `store::Change` with its `kind` |
 | `access.refused` | `reason`: `unknown_model`, `not_allowed`, `outside_window`, `rate`, `streams`, `endpoint_busy`, `no_token` |
 | `audit.purged` | `entries`, `from`, `to` (ms), `anchor` (id of the last removed entry) |
@@ -733,7 +739,7 @@ pub struct Commit<R: Right = Admin> { .. } // every existing handler stays admin
 pub struct UserLists { /* moka::sync::Cache<(token_id, endpoint_id), _>, 5 min, weighed by its real size, 64 MiB; one permit per key for the running fetch */ }
 pub enum Outcome { Accepted, Refused, Unknown }       // snake_case
 pub async fn check(state: &Arc<AppState>, live: &Snapshot, user: i64, provider_id: i64) -> Result<Outcome, ApiError>;   // ≤ 8 at once, 5 s each; NotFound without a usable token
-// every fetch with a user's token takes a permit of AppState.user_lists_at_once (16, all users together) before its 5 s start
+// every fetch with a user's token, Test and Discover takes a permit of AppState.lists_at_once and Shared.lists_at_once (16 per realm, 32 in all) via discovery::place
 pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> Shown<'a>;   // waits at most 5 s in total; a request already sent goes on and is kept for the next answer, one still waiting is not sent
 pub struct Shown<'a> { .. }
 impl Shown { pub fn shows(&self, m: &Model) -> bool; }   // the one rule for /v1/models, /me/models and the skill (the last two through api::shown_models)
@@ -794,7 +800,7 @@ Decision text: `docs/design.md` step 15 and what it changed in steps 2-12. Where
 3. Build a **new** request (method, headers, body, `Identity`) for `/gatekeeper/api/admin/{path}` and `oneshot` the tenant's router.
 4. A new request is required. axum appends outer path parameters to inner ones, which would break `Ids<i64>`. An outer `nest` would also change the audited path.
 
-**A change.** Gate, check the key, change, commit, cut, `reload`, answer. A change in the service realm then reloads the service snapshot, refreshes the global balancer, swaps, and reloads the tenants (8 at once).
+**A change.** Gate, check the key, change, commit, cut, `reload`, answer; callers waiting while a reload runs share one follow-up read of that realm. A change in the service realm then reloads the service snapshot, refreshes the global balancer, swaps, and reloads the tenants (8 at once).
 
 **A request to a global model.**
 1. `find_model` on the tenant's snapshot.
@@ -821,16 +827,19 @@ pub struct Shared {
     pub public_address: ArcSwap<PublicAddress>,       // service setting, else the config's
     pub upstream: Upstreams,                          // section "Public addresses"
     pub reports: Arc<Semaphore>,                      // 8 in all; per tenant 4 as today
-    pub user_lists_at_once: Arc<Semaphore>,           // 32 in all; per tenant 16 as today
+    pub limit_checks: Arc<Semaphore>,                 // 8 in all; per tenant 4 (monthly limits and /me/budgets/events)
+    pub lists_at_once: Arc<Semaphore>,                // 32 in all; per tenant 16 (user lists, Test, Discover)
+    pub upload_memory: Arc<Semaphore>,                // request bodies, in KiB; per tenant half
     pub service_db: Arc<Db>,
     pub rights: Arc<tokio::sync::RwLock<()>>,              // the gate, see Shape
     pub globals: ArcSwap<Globals>, pub balancer: Arc<Balancer>,   // endpoints of the service
     pub ledger: Ledger, pub conn_ids: Arc<AtomicU64>,
+    pub read_ons: ReadOns,                            // answers read on for their usage (`docs/design.md`, step 3)
 }
 pub struct Globals { pub models: HashMap<i64, Arc<Model>>,        // published, by service model id
                      pub assignments: HashMap<i64, Vec<Arc<Assignment>>> }  // by tenant
 pub struct AppState { pub shared: Arc<Shared>, pub realm: Realm, pub standing: ArcSwap<Standing>,
-    /* db, audit, conns, reports, user_lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
+    /* db, audit, conns, reports, limit_checks, lists_at_once, user_lists, cipher, counters, balancer, proxy, live, reload: as today, per realm;
        joins: Arc<Semaphore>, 32 per realm and no limit for all */
     // `Snapshot` gains warn_percent: u8, the tenant's setting
     tenants: OnceLock<Weak<Tenants>> }                // set only for the service: whom its reload reloads
@@ -923,19 +932,20 @@ pub struct EndpointKey { pub global: bool, pub id: i64 }        // in proxy::res
 
 - **`EndpointKey` is a security fix.** `relay` accepts a stored response when the endpoint *id* matches. Own endpoint 3 and service endpoint 3 would match, and a tenant admin's own endpoint can return any response id, including another tenant's.
 - **`to_client`** passes only a short list of headers for global models. The others can show the shared account, its use or the upstream's address.
-- **`upstream_error`** takes the text out of errors of global models (401 to 404, 429, 5xx, error events in a stream, and failed responses with status 200) and keeps `type` and `code` if they are plain names.
+- **`upstream_error`** takes the text out of errors of global models (401 to 404, 429, 5xx, and errors at the top, under `response`, or in `choices[]` of a stream or a 200 answer up to 1 MiB) and keeps `type` and `code` if they are plain names.
 
 ## Public addresses
 
 ```rust
 // public_ip.rs
 pub fn is_public(ip: IpAddr) -> bool;
-pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }
+pub struct PublicOnly;  impl reqwest::dns::Resolve for PublicOnly { .. }  // at most 64 lookups at once for the server; blocking task holds the permit to its end
 pub fn check_url(url: &Url) -> Result<(), NotPublic>;   // a literal address
 pub struct NotPublic;   // the error, found again in the source chain by Test
 // state.rs
-pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 sharded clients each, round-robin
-impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<&reqwest::Client, NotPublic>; }
+pub struct Upstreams { any: ClientPool, public: ClientPool }   // 8 clients each: fewest running, first of several (32 idle/host; HTTP/2 2 MiB stream / 16 MiB conn)
+impl AppState { pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic>; }
+// `Client::answered` moves `Running` into the response's extensions, and `proxy/upstream.rs` the `Try` whose end takes the request body back; splitting a response (as `Meter::relay` does) must keep the extensions until the body drops.
 ```
 
 Facts of reqwest 0.13.5: `ClientBuilder::dns_resolver` takes a `reqwest::dns::Resolve`, and the connector connects to exactly the addresses it returned; a literal IP in the URL **never reaches the resolver**; `connector_layer` cannot see the target.
@@ -1052,7 +1062,7 @@ type InvoiceRow = { tenant_id: number; tenant: string; name: string; provider: s
 - **An admin invite for a tenant** needs no new route: `/service/tenants/{slug}/admin/users`, then `/users/{id}/invites`.
 - **New errors:**
   - 403 `monthly_limit_reached`, 403 `service_admin_required`
-  - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `prices_missing` (publishing a global model without all four)
+  - 409 `quota_reached`, `tenant_active` (delete before suspend), `last_tenant`, `tenant_folder_in_use`, `prices_missing` (publishing a global model without all four)
 - **Ledger not writable:** existing 503 `no_endpoint_available`; the reason is only logged.
 - **New audit kinds:** `admin.opened`, `limit.warning`, `limit.used_up`.
 - Detail of `limit.*`: `limit` (kind), `source`, `shared`, `amount` (the limit) and `used` in the units of `MonthlyLimit`, `month`; the target is the policy block's or provider's name, the actor the user whose request crossed it. `admin.opened` has no detail.
@@ -1123,7 +1133,7 @@ useAdminWrite<T, V>(write: (api: Api, input: V) => Promise<T>)    // `api` is bo
 
 | Step | Order | After a crash |
 |---|---|---|
-| Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. A folder whose id is being newly assigned is a leftover and is replaced |
+| Create | In one `service.db` transaction: insert the row, create `tenants/<id>/tenant.db`, audit, commit; then start it | The row is gone and the id is free again. An existing folder for the newly assigned id is replaced only when it holds no database or an empty or schema-only one (no `user` or `audit_event` row); otherwise creation is refused (409 `tenant_folder_in_use`) and logged with the folder path |
 | Suspend, end | Commit, store `Standing`, `close_all` | Start reads the row |
 | End date (tenant, user) | The 5 s loop compares `Standing.ends_at` and `Holder.ends_at` in memory; an edited user date updates the open connections | – |
 | Delete | Set `deleted_at` and delete its assignments, remove from the registry, wait for its connections and its records task, flush ledger, audit and export, close the database, remove the folder. A ledger that cannot be written or a failing export holds up the removal, not the answer | Start goes on at the wait for the export; a database that cannot be opened is removed without it |
@@ -1174,6 +1184,6 @@ Measured with 200 idle tenants (debug build): 0.8 MB, one thread and 4 to 5 file
 | R6 | Linux notification services may read markup; names come from admins | Escape `&`, `<`, `>` there |
 | R7 | "Access ends" picked as a day | The UI sends the end of that day in the browser's timezone and shows date and time |
 | R8 | Reading logs of bursts by IP | Counted per realm, and once for the service over all realms |
-| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs. Measured with 1,000 streams, 50 models and 3 limits per user (release build, 12 cores): all have looked after 40 ms, and the request that crosses the level loses at most 0.4 ms. An event that says nothing new would tell a user that someone else crossed a limit |
+| R9 | What wakes a stream of limit events, and what it compares | One `watch` signal per realm, sent after a charge that crossed a level and after each new snapshot is in force; every open stream works out its own user's list from memory, with the function that `GET /me/budgets` uses, and sends it when the `(id, state, resets_at)` of its limits, in any order, differ from what it sent last. No database read, so no share of the realm's 16 and no error while it runs; it holds a place of `limit_checks` (4 per realm, 8 in all, separate from `reports` so limit-event fanout cannot stall usage reports or access-review reads) while it works the list out, reads `now` only after acquiring that place, and lets other tasks run after every 16 models (`YIELD_BATCH`), because there can be as many paths as groups times models. An event that says nothing new would tell a user that someone else crossed a limit |
 
 **Process.** Architecture map: a=yes b=yes c=yes (4 crates, 4 UI packages) d=yes → this section. Decomposition: plan `.develop-loop/tenants.plan.md` (local, not committed). Limit events (R9): a=no b=yes c=yes (3 crates) d=no → refactor first (the two stored facts of a limit's row go into `Snapshot`, the event stream parser into `gk-proto`; the user agreed), then the feature; no decomposition, two units in sequence.

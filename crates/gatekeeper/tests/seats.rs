@@ -13,14 +13,16 @@ use gk_proto::{invite::InviteFor, join::Person};
 use harness::{
     Client, Server, detail,
     gateway::{Gateway, listed},
-    management::{delete, fixture, get, post, refused},
+    management::{delete, fixture, get, post, put, refused, user_change, with_fields},
     new_profile, pass,
     upstream::Upstream,
     write,
 };
 use http::Method;
 use jiff::{Timestamp, ToSpan as _};
-use seats::{MINUTE, code_of, entries, person, refusals, seat_code, try_join, usernames};
+use seats::{
+    MINUTE, code_of, entries, named_in_changes, person, refusals, seat_code, try_join, usernames,
+};
 use serde_json::{Value, json};
 
 #[cfg(test)]
@@ -107,6 +109,25 @@ pub mod seats {
             move |t| Ok(t.query_row(count, [], |row| row.get(0))?),
         )
         .await
+    }
+
+    /// Which of `people` each audited change of the group names, without the entry that created it.
+    pub async fn named_in_changes<'a>(
+        server: &Server,
+        group: &str,
+        people: &[&'a str],
+    ) -> Vec<Vec<&'a str>> {
+        let mut changes = Vec::new();
+        for entry in server.audit(Kind::AdminChanged).await {
+            let object = detail(&entry)["object"].clone();
+            let text = format!("{} {}", entry.target.unwrap_or_default(), entry.detail);
+            let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+            if object == "group" && words.contains(&group) {
+                let named = people.iter().filter(|name| words.contains(name));
+                changes.push(named.copied().collect());
+            }
+        }
+        changes.split_off(1)
     }
 
     pub async fn usernames(admin: &Client) -> Vec<String> {
@@ -294,6 +315,31 @@ async fn a_seat_makes_a_user_with_the_groups_and_the_end_date_of_the_code() {
         detail(used),
         json!({"is_admin": false, "seat_invite": code["id"], "created_by": "alice"})
     );
+    gateway.stop().await;
+}
+
+/// A group may have thousands of members.
+#[tokio::test]
+async fn the_entry_of_a_user_who_is_added_to_a_group_names_no_other_member() {
+    let gateway = Gateway::start().await;
+    let server = &gateway.server;
+    let team = gateway.group("team", ["dave", "eve"]).await;
+    let other = gateway.group("other", ["dave", "eve"]).await;
+    let admin = server.connect("alice", true).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let invite = seat_code(server, &admin, 1, json!({"group_ids": [team]})).await;
+    let joined = try_join(&invite, dir.path(), "carol").await;
+    joined.expect("a free seat");
+    let carol = server.user("carol").await;
+    let groups = json!({"group_ids": [team, other]});
+    let change = with_fields(user_change(true, None), &groups);
+    put(&admin, &format!("admin/users/{carol}"), &change).await;
+
+    for (group, how) in [("team", "by seat code"), ("other", "on the Users page")] {
+        let named = named_in_changes(server, group, &["carol", "dave", "eve"]).await;
+        assert_eq!(named, [["carol"]], "{group}, {how}");
+    }
     gateway.stop().await;
 }
 

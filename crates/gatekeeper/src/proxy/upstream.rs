@@ -1,6 +1,6 @@
 //! Sends a request to the endpoints that the balancer picks, until one of them answers.
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use gk_policy::Qos;
 use http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
@@ -13,8 +13,8 @@ use super::{
     body::Body,
     headers,
     meter::Meter,
-    off_runtime,
     session_key::SessionKey,
+    uploads::{Sending, Try, Upload},
 };
 use crate::{
     catalog::{Model, Route, UserToken},
@@ -40,7 +40,7 @@ pub(super) struct Outgoing<'a> {
     /// As the client sent them.
     pub(super) headers: &'a HeaderMap,
     pub(super) body: &'a Body<'a>,
-    pub(super) body_bytes: usize,
+    pub(super) upload: &'a Upload,
     pub(super) session: Option<SessionKey>,
     pub(super) forced: Option<i64>,
     pub(super) arrived: Instant,
@@ -62,7 +62,7 @@ pub(super) async fn send(
     });
     let mut tried = Vec::new();
     // The last 429 or 529, for when nobody else can serve the request.
-    let mut overloaded = None;
+    let mut overloaded: Option<(usize, Response)> = None;
     let mut error = ApiError::NoEndpoint;
     while tried.len() < MAX_ENDPOINTS {
         let want = Want {
@@ -95,6 +95,12 @@ pub(super) async fn send(
         let Some(route) = request.model.routes.get(index) else {
             break; // it is an index into these routes
         };
+        // Kept in case nobody else can serve the request, but not with one more form of the body.
+        if let Some((_, answer)) = &overloaded
+            && let Some(its_try) = answer.extensions().get::<Arc<Try>>()
+        {
+            drop(its_try.take_back());
+        }
         meter.start(index, pick.lease);
         match reach(state, balancer, request, route, meter).await {
             // Moving a session would lose its prompt cache.
@@ -138,13 +144,7 @@ async fn reach(
             return Ok(None);
         }
     };
-    let body = if request.body.is_unchanged(&route.upstream_name) {
-        request.body.render(&route.upstream_name)?
-    } else {
-        off_runtime(request.body_bytes, || {
-            request.body.render(&route.upstream_name)
-        })?
-    };
+    let body = request.upload.render(request.body, &route.upstream_name)?;
     let route_url = endpoint.url(request.operation.route);
     for is_retry in [false, true] {
         if is_retry {
@@ -154,6 +154,8 @@ async fn reach(
         if let Some(query) = request.query {
             url.set_query(Some(query));
         }
+        // Dropped with this try, or with the body of its answer.
+        let (body, mut this_try) = Sending::new(body.clone(), meter.sending());
         let outgoing = client
             .post(url)
             .headers(headers::to_upstream(
@@ -162,15 +164,18 @@ async fn reach(
                 request.token,
             ))
             .header(CONTENT_TYPE, "application/json")
-            .body(body.clone());
-        meter.set_sent(true);
+            // reqwest cannot send such a body twice, so this loop is the only retry.
+            .body(reqwest::Body::wrap(body));
         let (status, is_over, is_unreachable, cause) =
-            match timeout(READ_TIMEOUT, outgoing.send()).await {
+            match timeout(READ_TIMEOUT, this_try.send(outgoing)).await {
                 Ok(Ok(answer)) => {
                     let status = answer.status();
                     let up = !is_down(status);
                     balancer.report_answer(endpoint.id, sharer, up, Instant::now());
                     if up {
+                        meter.set_sent(true); // it may answer before it reads the body
+                        let mut answer = client.answered(answer);
+                        answer.extensions_mut().insert(Arc::new(this_try));
                         return Ok(Some(answer));
                     }
                     (Some(status.as_u16()), false, false, None)
@@ -238,13 +243,18 @@ pub fn cause(error: reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::{
+        net::Ipv4Addr,
+        pin::{Pin, pin},
+        sync::Arc,
+    };
 
     use bytes::Bytes;
-    use futures_util::stream;
-    use tokio::net::TcpListener;
+    use futures_util::{FutureExt as _, stream};
+    use tokio::{net::TcpListener, sync::Notify};
 
     use super::*;
+    use crate::catalog::{Api, testing};
 
     fn client() -> reqwest::Client {
         let client = reqwest::Client::builder().no_proxy().build();
@@ -279,11 +289,7 @@ mod tests {
         assert!(!is_too_slow(&error), "{error:?}");
     }
 
-    async fn accept_silently(
-        listener: TcpListener,
-        seen: std::sync::Arc<tokio::sync::Notify>,
-        stop: std::sync::Arc<tokio::sync::Notify>,
-    ) -> usize {
+    async fn accept_silently(listener: TcpListener, seen: Arc<Notify>, stop: Arc<Notify>) -> usize {
         use tokio::io::AsyncReadExt as _;
 
         let mut streams = Vec::new();
@@ -301,15 +307,53 @@ mod tests {
         streams.len()
     }
 
+    type Answer = Result<Option<Response>, ApiError>;
+    type Reaching<'a> = Pin<&'a mut (dyn Future<Output = Answer> + Send)>;
+
+    /// Asks the endpoint at `url`, for as long as `wait` does. Returns whether it counts as sent.
+    async fn reach_during(url: &str, wait: impl AsyncFnOnce(Reaching<'_>)) -> bool {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = crate::server::testing::state(&dir);
+        let route = Route {
+            endpoint: Arc::new(testing::endpoint(url)),
+            upstream_name: "m".into(),
+        };
+        let model = Arc::new(testing::model(Arc::from([route])));
+        let operation = &super::super::OPERATIONS[0];
+        let mut meter =
+            super::super::meter::test_meter(Arc::clone(&state), Arc::clone(&model), operation)
+                .await;
+        let upload = state.proxy.uploads.read(1, r#"{"model":"m"}"#.into()).await;
+        let upload = upload.expect("a body");
+        let body = Body::parse(&upload.bytes, Api::Chat).expect("valid body");
+        let headers = HeaderMap::new();
+        let request = Outgoing {
+            model: &model,
+            token: None,
+            operation,
+            user: 1,
+            query: None,
+            headers: &headers,
+            body: &body,
+            upload: &upload,
+            session: None,
+            forced: None,
+            arrived: Instant::now(),
+        };
+        let route = &model.routes[0];
+        wait(pin!(reach(
+            &state,
+            &state.balancer,
+            &request,
+            route,
+            &mut meter
+        )))
+        .await;
+        meter.is_sent()
+    }
+
     #[tokio::test(start_paused = true)]
     async fn response_head_timeout_returns_no_endpoint_without_retry() {
-        use std::sync::Arc;
-
-        use futures_util::FutureExt as _;
-        use tokio::sync::Notify;
-
-        use crate::catalog::{Api, testing};
-
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("a free port");
@@ -322,60 +366,50 @@ mod tests {
             Arc::clone(&stop),
         ));
 
-        let dir = tempfile::tempdir().expect("temp dir");
-        let state = crate::server::testing::state(&dir);
-        let endpoint = Arc::new(testing::endpoint(&format!("http://{address}/v1")));
-        let route = Route {
-            endpoint,
-            upstream_name: "m".into(),
-        };
-        let model = Arc::new(testing::model(Arc::from([route])));
-        let operation = &super::super::OPERATIONS[0];
-        let mut meter =
-            super::super::meter::test_meter(Arc::clone(&state), Arc::clone(&model), operation)
-                .await;
-        let raw = Bytes::from_static(br#"{"model":"m"}"#);
-        let body = Body::parse(&raw, Api::Chat).expect("valid body");
-        let headers = HeaderMap::new();
-        let request = Outgoing {
-            model: &model,
-            token: None,
-            operation,
-            user: 1,
-            query: None,
-            headers: &headers,
-            body: &body,
-            body_bytes: raw.len(),
-            session: None,
-            forced: None,
-            arrived: Instant::now(),
-        };
-
-        let error = {
-            let mut fut = std::pin::pin!(reach(
-                &state,
-                &state.balancer,
-                &request,
-                &model.routes[0],
-                &mut meter,
-            ));
+        let is_sent = reach_during(&format!("http://{address}/v1"), async |mut reach| {
             tokio::select! {
-                result = &mut fut => panic!("reach ended before READ_TIMEOUT: {result:?}"),
+                result = &mut reach => panic!("reach ended before READ_TIMEOUT: {result:?}"),
                 () = seen.notified() => {}
             }
 
             // Just before READ_TIMEOUT the request is still in flight.
             tokio::time::advance(READ_TIMEOUT.saturating_sub(Duration::from_secs(1))).await;
-            assert!(fut.as_mut().now_or_never().is_none());
+            assert!(reach.as_mut().now_or_never().is_none());
 
             // At READ_TIMEOUT it fails with NoEndpoint after a single attempt.
             tokio::time::advance(Duration::from_secs(1)).await;
-            fut.await.expect_err("expected timeout")
-        };
-        assert!(matches!(error, ApiError::NoEndpoint), "{error:?}");
-        assert!(!meter.is_sent());
+            let error = reach.await.expect_err("expected timeout");
+            assert!(matches!(error, ApiError::NoEndpoint), "{error:?}");
+        })
+        .await;
+        assert!(!is_sent);
 
         stop.notify_one();
         assert_eq!(server.await.expect("server task"), 1);
+    }
+
+    /// Gives a request up as soon as a server, which never answers, has got a part of it.
+    async fn is_sent_to_silence(scheme: &str) -> bool {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let listener = listener.expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let seen = Arc::new(Notify::new());
+        let server = accept_silently(listener, Arc::clone(&seen), Arc::default());
+        let server = tokio::spawn(server);
+        let is_sent = reach_during(&format!("{scheme}://{address}/v1"), async |reach| {
+            tokio::select! {
+                result = reach => panic!("{scheme}: {result:?}"),
+                () = seen.notified() => {}
+            }
+        })
+        .await;
+        server.abort();
+        is_sent
+    }
+
+    #[tokio::test]
+    async fn a_request_counts_as_sent_only_on_a_connection() {
+        assert!(!is_sent_to_silence("https").await, "TLS is not set up yet");
+        assert!(is_sent_to_silence("http").await);
     }
 }

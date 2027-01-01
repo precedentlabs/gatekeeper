@@ -86,6 +86,11 @@ test("typed text is stored in the unit's form; invalid text keeps the earlier li
     expect(field.onChange.mock.lastCall?.[0], message).toBe(stored ?? start);
     expect(field.input().value, message).toBe(typed);
     expect(field.alert(), message).toBe(error ?? null);
+    if (error) {
+      fireEvent.blur(field.input());
+      expect(field.input().value, `${message} (after blur)`).toBe(typed);
+      expect(field.alert(), `${message} (after blur)`).toBe(error);
+    }
     cleanup();
   }
 });
@@ -95,10 +100,6 @@ test("a money limit shows the stored amount again once the field is left", () =>
   expect(field.input().value).toBe("2.5");
   fireEvent.change(field.input(), { target: { value: "2.50" } });
   expect(field.input().value).toBe("2.50");
-  fireEvent.blur(field.input());
-  expect(field.input().value).toBe("2.5");
-  // A refused text goes too: outside a form nothing would stop the stored amount from being saved.
-  fireEvent.change(field.input(), { target: { value: "1,000" } });
   fireEvent.blur(field.input());
   expect(field.input().value).toBe("2.5");
 });

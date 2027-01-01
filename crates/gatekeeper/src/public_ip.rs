@@ -3,13 +3,18 @@
 //! A client needs both [`PublicOnly`], which sees the names, and [`check_url`], which sees the
 //! literal addresses: those never reach a resolver.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 use reqwest::{
     Url,
     dns::{Addrs, Name, Resolve, Resolving},
 };
-use tokio::net::lookup_host;
+use tokio::{sync::Semaphore, task::spawn_blocking};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Looking up a name blocks a thread of the pool that databases and logins need too.
+static LOOKUPS: Semaphore = Semaphore::const_new(64);
 
 /// Whether `ip` is an address of the public internet.
 pub const fn is_public(ip: IpAddr) -> bool {
@@ -41,11 +46,31 @@ pub struct PublicOnly;
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
-            // Port 0: the connector sets the one of the URL.
-            let addresses = lookup_host((name.as_str().to_owned(), 0)).await?;
+            let addresses = with_permit(&LOOKUPS, move || {
+                // Port 0: the connector sets the one of the URL.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "on the blocking pool, which must hold the permit"
+                )]
+                (name.as_str(), 0).to_socket_addrs()
+            })
+            .await??;
             Ok(public_only(addresses)?)
         })
     }
+}
+
+/// Runs `work` on the blocking pool with a permit that it holds to its end, also if nobody waits.
+async fn with_permit<T: Send + 'static>(
+    permits: &'static Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BoxError> {
+    let permit = permits.acquire().await?;
+    Ok(spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await?)
 }
 
 /// There is no public address to connect to.
@@ -102,6 +127,7 @@ const fn is_public_v6(ip: Ipv6Addr) -> bool {
 mod tests {
     use std::{error::Error, time::Duration};
 
+    use futures_util::FutureExt as _;
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
@@ -226,6 +252,42 @@ mod tests {
         let own = TcpStream::connect(address).await.expect("connects");
         let (_, peer) = listener.accept().await.expect("accepts");
         assert_eq!(peer, own.local_addr().expect("bound"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_lookup_holds_its_permit_until_the_blocking_call_ends() {
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let mut lookup = Box::pin(with_permit(&PERMITS, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        tokio::select! {
+            _ = &mut lookup => panic!("blocking call ended before release"),
+            started = started_rx => started.expect("work started"),
+        }
+        // A caller dropped while waiting for a permit never runs its work.
+        let (ran_tx, mut ran_rx) = tokio::sync::oneshot::channel();
+        let mut waiting = Box::pin(with_permit(&PERMITS, move || {
+            let _ = ran_tx.send(());
+        }));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        drop(waiting);
+
+        // Dropping the running lookup keeps the permit taken until the blocking call ends.
+        drop(lookup);
+        assert_eq!(PERMITS.available_permits(), 0);
+
+        release_tx.send(()).expect("still waiting");
+        let permit = tokio::time::timeout(Duration::from_secs(5), PERMITS.acquire())
+            .await
+            .expect("permit returned")
+            .expect("never closed");
+        drop(permit);
+        assert_eq!(PERMITS.available_permits(), 1);
+        assert!(ran_rx.try_recv().is_err(), "dropped waiter ran");
     }
 
     #[test]

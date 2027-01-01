@@ -1,9 +1,10 @@
 //! What every connection and request shares: with all of the server, and with those of its realm.
 
 use std::{
+    ops::Deref,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -28,7 +29,7 @@ use crate::{
     end_date,
     error::ApiError,
     ledger::Ledger,
-    proxy::{ProxyState, balance::Balancer},
+    proxy::{ProxyState, balance::Balancer, meter::ReadOns},
     public_ip::{self, NotPublic, PublicOnly},
     realm::{Realm, Refusal, Standing},
     seal::Cipher,
@@ -38,16 +39,22 @@ use crate::{
 
 pub use crate::snapshot::{Globals, Snapshot};
 
-/// Usage reports at once. One can take half a second, and any key may ask for as many as it likes.
+/// Usage reports and database reads of the access review at once. One can take half a second, and
+/// any key may ask for as many as it likes.
 const MAX_REPORTS: usize = 4;
 /// The same for all realms together.
 const MAX_ALL_REPORTS: usize = 8;
-/// Lists of models asked for with a user's token at once, of all users together: one user may start
-/// many checks and listings at the same moment, and each answer holds up to 8 MiB and more once it
-/// is parsed.
-const MAX_USER_LISTS: usize = 16;
+/// Lists of a user's monthly limits worked out at once. Kept separate from [`MAX_REPORTS`] so
+/// limit checks and `/me/budgets/events` streams cannot stall usage reports or access reviews.
+const MAX_LIMIT_CHECKS: usize = 4;
 /// The same for all realms together.
-const MAX_ALL_USER_LISTS: usize = 32;
+const MAX_ALL_LIMIT_CHECKS: usize = 8;
+/// Lists of models asked for at once (with a user's token, or by Test and Discover): one user or
+/// admin may start many at the same moment, and each answer holds up to 8 MiB and more once it is
+/// parsed.
+const MAX_LISTS: usize = 16;
+/// The same for all realms together.
+const MAX_ALL_LISTS: usize = 32;
 /// Joins and looks at invites at once. Each waits for its turn at the realm's database, also after
 /// its client has hung up.
 const MAX_JOINS: usize = 32;
@@ -56,19 +63,58 @@ const MAX_JOINS: usize = 32;
     clippy::disallowed_types,
     reason = "held while the database is read or a tenant changed"
 )]
-pub(crate) type AsyncLock = tokio::sync::Mutex<()>;
+pub(crate) type AsyncLock<T = ()> = tokio::sync::Mutex<T>;
 
 #[expect(clippy::disallowed_types, reason = "held while a change is written")]
 pub type Rights = tokio::sync::RwLock<()>;
 
-/// Must be a power of two so [`ClientPool::pick`] can mask with `SHARDS - 1`.
 const SHARDS: usize = 8;
-const MAX_IDLE_PER_HOST: usize = 8;
-const _: () = assert!(SHARDS.is_power_of_two());
+/// The idle connections that a client keeps per host.
+const MAX_IDLE_PER_HOST: usize = 32;
+/// HTTP/2 receive window per stream. It limits a large answer from far away: 2 MiB per round trip.
+const H2_STREAM_WINDOW: u32 = 2 << 20;
+/// How many unread answers a connection has room for before they stall its other requests.
+const H2_UNREAD: u32 = 8;
+
+struct Shard {
+    client: reqwest::Client,
+    running: Running,
+}
+
+/// Every request holds a clone; the shard counts them.
+#[derive(Clone)]
+pub struct Running(Arc<()>);
+
+impl Running {
+    fn count(&self) -> usize {
+        Arc::strong_count(&self.0) - 1
+    }
+}
+
+/// A client for one request, which counts there until this or the body of its answer is dropped.
+pub struct Client<'a> {
+    client: &'a reqwest::Client,
+    running: Running,
+}
+
+impl Client<'_> {
+    /// Moves the request's count onto `answer`, so it stays until the body is dropped.
+    pub fn answered(self, mut answer: reqwest::Response) -> reqwest::Response {
+        answer.extensions_mut().insert(self.running);
+        answer
+    }
+}
+
+impl Deref for Client<'_> {
+    type Target = reqwest::Client;
+
+    fn deref(&self) -> &Self::Target {
+        self.client
+    }
+}
 
 struct ClientPool {
-    shards: Box<[reqwest::Client]>,
-    next: AtomicUsize,
+    shards: Box<[Shard]>,
 }
 
 /// The clients for all requests to endpoints. [`AppState::client`] picks one.
@@ -91,8 +137,10 @@ pub struct Shared {
     pub upstream: Upstreams,
     /// Beside [`AppState::reports`].
     pub reports: Arc<Semaphore>,
-    /// Beside [`AppState::user_lists_at_once`].
-    pub user_lists_at_once: Arc<Semaphore>,
+    /// Beside [`AppState::limit_checks`].
+    pub limit_checks: Arc<Semaphore>,
+    /// Beside [`AppState::lists_at_once`].
+    pub lists_at_once: Arc<Semaphore>,
     /// Which tenants there are.
     pub service_db: Arc<Db>,
     pub conn_ids: Arc<AtomicU64>,
@@ -106,8 +154,12 @@ pub struct Shared {
     pub globals: ArcSwap<Globals>,
     /// Of the service's endpoints, which the tenants share.
     pub balancer: Arc<Balancer>,
+    /// Of all request bodies held across all realms.
+    pub upload_memory: Arc<Semaphore>,
     /// What the tenants use of the service's models.
     pub ledger: Ledger,
+    /// Answers whose client left that are read on for their usage.
+    pub read_ons: ReadOns,
 }
 
 impl Shared {
@@ -117,6 +169,7 @@ impl Shared {
         host_fingerprint: Fingerprint,
     ) -> anyhow::Result<Self> {
         let balancer = Balancer::new(session_idle(&config));
+        let upload_memory = crate::proxy::uploads::memory(config.upload_memory_bytes());
         let zone = TimeZone::get(&config.timezone).context("the timezone of the config")?;
         Ok(Self {
             ledger: Ledger::new(Arc::clone(&service_db), zone.clone()),
@@ -126,12 +179,15 @@ impl Shared {
             host_fingerprint,
             upstream: Upstreams::new()?,
             reports: Arc::new(Semaphore::new(MAX_ALL_REPORTS)),
-            user_lists_at_once: Arc::new(Semaphore::new(MAX_ALL_USER_LISTS)),
+            limit_checks: Arc::new(Semaphore::new(MAX_ALL_LIMIT_CHECKS)),
+            lists_at_once: Arc::new(Semaphore::new(MAX_ALL_LISTS)),
             service_db,
             conn_ids: conns::ids(Timestamp::now()),
             rights: Arc::default(),
             globals: ArcSwap::default(),
             balancer: Arc::new(balancer),
+            read_ons: ReadOns::default(),
+            upload_memory,
         })
     }
 }
@@ -144,11 +200,15 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub audit: Audit,
     pub conns: Arc<Conns>,
-    /// A usage report holds a permit until it has left the blocking pool, which logins and
-    /// [`Self::reload`] need too.
+    /// A usage report or access-review database read holds a permit until it has left the blocking
+    /// pool, which logins and [`Self::reload`] need too.
     pub reports: Arc<Semaphore>,
-    /// A request with a user's token for a list of models holds a permit until the list is kept.
-    pub user_lists_at_once: Arc<Semaphore>,
+    /// A list of a user's monthly limits holds a permit until it is worked out. Separate from
+    /// [`Self::reports`] so limit-event fanout cannot stall database reports or access reviews.
+    pub limit_checks: Arc<Semaphore>,
+    /// A list asked for with a user's token, Test, or Discover holds a permit until its answer is
+    /// stored or discarded. The five-minute discovery round takes none.
+    pub lists_at_once: Arc<Semaphore>,
     /// Those lists, for the lists of models that `GateKeeper` shows.
     pub user_lists: UserLists,
     /// A join or a look at an invite holds a permit until its answer is worked out. There is no
@@ -166,8 +226,9 @@ pub struct AppState {
     /// every [`Self::reload`]: always after that is in force. Each open stream of
     /// `/me/budgets/events` waits for it, then works out its user's limits.
     pub limits_changed: watch::Sender<()>,
-    /// Keeps an older read of the database from replacing a newer one.
-    reload: AsyncLock,
+    /// Keeps an older read of the database from replacing a newer one, and merges waiting callers
+    /// into one follow-up read.
+    reload: Reloads,
     /// Set only for the service, once they are served.
     pub tenants: OnceLock<Weak<Tenants>>,
 }
@@ -191,13 +252,14 @@ impl AppState {
             db,
             conns: Arc::new(Conns::new(Arc::clone(&shared.conn_ids))),
             reports: Arc::new(Semaphore::new(MAX_REPORTS)),
-            user_lists_at_once: Arc::new(Semaphore::new(MAX_USER_LISTS)),
+            limit_checks: Arc::new(Semaphore::new(MAX_LIMIT_CHECKS)),
+            lists_at_once: Arc::new(Semaphore::new(MAX_LISTS)),
             user_lists: UserLists::default(),
             joins: Arc::new(Semaphore::new(MAX_JOINS)),
             cipher,
             counters: Counters::default(),
             balancer,
-            proxy: ProxyState::default(),
+            proxy: ProxyState::new(&shared),
             live: ArcSwap::from_pointee(Snapshot {
                 policy: Engine::compile(&PolicySet::default()),
                 catalog: Catalog::default(),
@@ -207,7 +269,7 @@ impl AppState {
                 mirrored: Vec::new(),
             }),
             limits_changed: watch::Sender::default(),
-            reload: AsyncLock::default(),
+            reload: Reloads::default(),
             tenants: OnceLock::new(),
             shared,
         }
@@ -250,11 +312,7 @@ impl AppState {
     }
 
     /// The client for a request to the endpoint, which belongs to the service if it `is_global`.
-    pub fn client(
-        &self,
-        endpoint: &Endpoint,
-        is_global: bool,
-    ) -> Result<&reqwest::Client, NotPublic> {
+    pub fn client(&self, endpoint: &Endpoint, is_global: bool) -> Result<Client<'_>, NotPublic> {
         let Upstreams { any, public } = &self.shared.upstream;
         if is_global || !self.standing.load().public_only {
             return Ok(any.pick());
@@ -293,7 +351,10 @@ impl AppState {
 
     /// [`Self::reload`] of this realm only.
     pub(crate) async fn reload_alone(&self) -> Result<(), ApiError> {
-        let _turn = self.reload.lock().await;
+        self.reload.run(self.put_in_force()).await
+    }
+
+    async fn put_in_force(&self) -> Result<(), ApiError> {
         if let Realm::Tenant(id) = self.realm {
             self.mirror(id).await?;
         }
@@ -348,54 +409,132 @@ fn session_idle(config: &Config) -> Duration {
     Duration::from_mins(config.session_idle_minutes.get().into())
 }
 
-/// Waits for a permit of a realm and then for one of all realms: a realm with too many of its own
-/// waits without taking places from the others.
+/// Waits for `permits` of a realm and then for `permits` of all realms: a realm with too many of
+/// its own waits without taking places from the others.
 pub async fn both_permits(
     own: &Arc<Semaphore>,
     all: &Arc<Semaphore>,
+    permits: u32,
 ) -> Result<[OwnedSemaphorePermit; 2], AcquireError> {
-    let own = Arc::clone(own).acquire_owned().await?;
-    Ok([own, Arc::clone(all).acquire_owned().await?])
+    let own = Arc::clone(own).acquire_many_owned(permits).await?;
+    Ok([own, Arc::clone(all).acquire_many_owned(permits).await?])
 }
 
 impl ClientPool {
     fn new(mut build: impl FnMut() -> reqwest::Result<reqwest::Client>) -> anyhow::Result<Self> {
         let shards = (0..SHARDS)
-            .map(|_| build().context("creating the HTTP clients for endpoints"))
+            .map(|_| {
+                Ok(Shard {
+                    client: build().context("creating the HTTP clients for endpoints")?,
+                    running: Running(Arc::new(())),
+                })
+            })
             .collect::<anyhow::Result<Box<[_]>>>()?;
-        Ok(Self {
-            shards,
-            next: AtomicUsize::new(0),
-        })
+        Ok(Self { shards })
     }
 
-    fn pick(&self) -> &reqwest::Client {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) & (SHARDS - 1);
-        &self.shards[index]
+    /// The client with the fewest requests, the first of several: what comes one after the other
+    /// keeps one connection warm, and what runs at once is spread, because one HTTP/2 connection
+    /// serves its requests far more slowly than several do.
+    fn pick(&self) -> Client<'_> {
+        let shard = self
+            .shards
+            .iter()
+            .min_by_key(|shard| shard.running.count())
+            .unwrap_or(&self.shards[0]);
+        Client {
+            client: &shard.client,
+            running: shard.running.clone(),
+        }
     }
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(feature = "bench")]
+    let builder = if std::env::var_os("BENCH_HTTP2").is_some() {
+        builder.http2_prior_knowledge()
+    } else {
+        builder
+    };
+    builder
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+        .http2_initial_stream_window_size(H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_STREAM_WINDOW * H2_UNREAD)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
 }
 
 impl Upstreams {
     fn new() -> anyhow::Result<Self> {
-        let builder = || {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-        };
         Ok(Self {
-            any: ClientPool::new(|| builder().build())?,
-            public: ClientPool::new(|| builder().dns_resolver(PublicOnly).build())?,
+            any: ClientPool::new(|| client_builder().build())?,
+            public: ClientPool::new(|| client_builder().dns_resolver(PublicOnly).build())?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        let count = |pool: &ClientPool| {
+            pool.shards
+                .iter()
+                .map(|shard| shard.running.count())
+                .sum::<usize>()
+        };
+        count(&self.any) + count(&self.public)
+    }
+}
+
+/// Serialises reloads of one realm and merges callers that arrive while one is running.
+///
+/// [`AppState::put_in_force`] only produces [`ApiError::Internal`] (via `rusqlite::Error`), and
+/// callers sharing a failed reload receive its error wrapped in [`ApiError::Internal`].
+#[derive(Default)]
+struct Reloads {
+    asked: AtomicU64,
+    last: AsyncLock<LastReload>,
+}
+
+/// Outcome of the most recent completed reload. `answers` is how many had asked when it began.
+#[derive(Default)]
+struct LastReload {
+    answers: u64,
+    failed: Option<Arc<ApiError>>,
+}
+
+impl Reloads {
+    async fn run(
+        &self,
+        reload: impl Future<Output = Result<(), ApiError>>,
+    ) -> Result<(), ApiError> {
+        let ticket = self.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut last = self.last.lock().await;
+        if last.answers < ticket {
+            // Taken before the mirror and the read, so anyone who asks later gets a fresh one.
+            let answers = self.asked.load(Ordering::Acquire);
+            let failed = reload.await.err().map(Arc::new);
+            *last = LastReload { answers, failed };
+        }
+        last.failed.as_ref().map_or(Ok(()), |error| {
+            Err(anyhow::Error::from(Arc::clone(error)).into())
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use futures_util::FutureExt as _;
+    use std::{future::pending, net::Ipv4Addr, pin::pin, sync::atomic::AtomicUsize};
+
+    use futures_util::{FutureExt as _, future::join_all};
     use gk_policy::Qos;
-    use tokio::time::Instant;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+        task::yield_now,
+        time::{Instant, advance, pause, resume},
+    };
 
     use super::*;
     use crate::{
@@ -520,6 +659,145 @@ mod tests {
         assert_eq!(published.prices.output, None);
     }
 
+    async fn assert_shared_follow_up(case: &str, failure: Option<&'static str>) {
+        const WAITERS: usize = 5;
+
+        let reloads = Reloads::default();
+        let runs = AtomicUsize::new(0);
+        let committed = AtomicUsize::new(1);
+        let observed = AtomicUsize::new(0);
+        let gate = Notify::new();
+
+        let mut first = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let seen = committed.load(Ordering::Acquire);
+            gate.notified().await;
+            observed.store(seen, Ordering::Release);
+            Ok(())
+        }));
+        assert!(first.as_mut().now_or_never().is_none(), "{case}");
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{case}");
+
+        let mut waiters = Vec::with_capacity(WAITERS);
+        for step in 2..=(WAITERS + 1) {
+            committed.store(step, Ordering::Release);
+            let mut waiter = Box::pin(reloads.run(async {
+                runs.fetch_add(1, Ordering::Relaxed);
+                observed.store(committed.load(Ordering::Acquire), Ordering::Release);
+                failure.map_or(Ok(()), |msg| Err(anyhow::anyhow!(msg).into()))
+            }));
+            assert!(waiter.as_mut().now_or_never().is_none(), "{case}");
+            waiters.push(waiter);
+        }
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "{case}");
+
+        gate.notify_one();
+        first.await.expect("first reload succeeds");
+        assert_eq!(observed.load(Ordering::Acquire), 1, "{case}");
+
+        let results = join_all(waiters).await;
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "{case}");
+        assert_eq!(observed.load(Ordering::Acquire), WAITERS + 1, "{case}");
+        for result in results {
+            match failure {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(msg) => assert!(
+                    matches!(
+                        &result,
+                        Err(ApiError::Internal(source)) if format!("{source:#}").contains(msg)
+                    ),
+                    "{case}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_reloads_share_one_follow_up_and_its_outcome() {
+        for (case, failure) in [("ok", None), ("error", Some("disk full"))] {
+            assert_shared_follow_up(case, failure).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_running_reload_does_not_strand_waiting_callers() {
+        let reloads = Reloads::default();
+        let runs = AtomicUsize::new(0);
+        let gate = Notify::new();
+
+        let mut first = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            gate.notified().await;
+            Err(anyhow::anyhow!("stale").into())
+        }));
+        assert!(first.as_mut().now_or_never().is_none());
+
+        let mut second = Box::pin(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            pending::<()>().await;
+            Ok(())
+        }));
+        let mut third = pin!(reloads.run(async {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+
+        gate.notify_one();
+        first.await.expect_err("first reload fails");
+
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        drop(second);
+
+        third.await.expect("waiting caller runs its own reload");
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn app_state_reload_merges_waiting_callers_and_puts_their_commits_in_force() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let db = &state.db;
+        let alice = add_user(db, "alice").await;
+        let local = add_provider(db, "local").await;
+        let gpu = add_endpoint(db, local, "gpu").await;
+        add_model(db, local, "qwen", &[gpu]).await;
+        add_policy(db, grant(alice, local)).await.expect("valid");
+        state.reload().await.expect("initial reload");
+
+        let held = state.db.hold_reads();
+        let mut first = pin!(state.reload());
+        assert!(first.as_mut().now_or_never().is_none());
+
+        let mut second = pin!(state.reload());
+        let mut third = pin!(state.reload());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(third.as_mut().now_or_never().is_none());
+
+        drop(held);
+        first.await.expect("first reload succeeds");
+        let after_first = state.live.load_full();
+        assert_eq!(found(&state, alice, "m1"), None);
+
+        add_model(db, local, "m1", &[gpu]).await;
+        second.await.expect("second reload succeeds");
+        let after_second = state.live.load_full();
+        assert!(
+            !Arc::ptr_eq(&after_first, &after_second),
+            "waiting callers trigger a follow-up reload"
+        );
+        assert_eq!(found(&state, alice, "m1"), Some(("m1".to_owned(), None)));
+
+        third.await.expect("third reload succeeds");
+        let after_third = state.live.load_full();
+        assert!(
+            Arc::ptr_eq(&after_second, &after_third),
+            "waiting callers share that one follow-up reload"
+        );
+    }
+
     /// Whether the endpoint is in use and takes user tokens, and what each user would send.
     fn sent(state: &AppState, users: [i64; 3]) -> (bool, bool, [Result<String, String>; 3]) {
         let live = state.live.load();
@@ -609,23 +887,24 @@ mod tests {
     async fn a_realm_that_waits_for_its_own_permits_takes_none_from_the_others() {
         let all = Arc::new(Semaphore::new(2));
         let [a, b] = [(); 2].map(|()| Arc::new(Semaphore::new(1)));
-        let _first = both_permits(&a, &all).await.expect("never closed");
-        let mut second = std::pin::pin!(both_permits(&a, &all));
+        let _first = both_permits(&a, &all, 1).await.expect("never closed");
+        let mut second = std::pin::pin!(both_permits(&a, &all, 1));
         assert!(second.as_mut().now_or_never().is_none());
-        let of_b = both_permits(&b, &all).now_or_never();
+        let of_b = both_permits(&b, &all, 1).now_or_never();
         let of_b = of_b.expect("there is a place").expect("never closed");
         let c = Arc::new(Semaphore::new(1));
-        assert!(both_permits(&c, &all).now_or_never().is_none(), "all taken");
+        assert!(
+            both_permits(&c, &all, 1).now_or_never().is_none(),
+            "all taken"
+        );
         drop(of_b);
-        assert!(both_permits(&c, &all).now_or_never().is_some());
+        assert!(both_permits(&c, &all, 1).now_or_never().is_some());
     }
 
     #[tokio::test]
-    async fn upstreams_round_robin_across_shards_and_isolate_public_pool() {
-        use std::net::Ipv4Addr;
-
+    async fn upstreams_reuse_the_first_shard_spread_what_runs_at_once_and_isolate_the_public_pool()
+    {
         use foldhash::HashSet;
-        use tokio::net::TcpListener;
 
         use crate::catalog::testing::endpoint;
 
@@ -633,25 +912,40 @@ mod tests {
         let state = state(&dir);
         let private = endpoint("http://127.0.0.1:8080");
         let public = endpoint("https://api.example.com");
+        let ptr = |client: &Client<'_>| std::ptr::from_ref::<reqwest::Client>(client);
 
-        let cycle = |ep: &Endpoint| {
-            let first: Vec<_> = (0..SHARDS)
-                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
-                .collect();
-            let set: HashSet<_> = first.iter().copied().collect();
-            assert_eq!(set.len(), SHARDS);
-            let second: Vec<_> = (0..SHARDS)
-                .map(|_| std::ptr::from_ref(state.client(ep, false).expect("client")))
-                .collect();
-            assert_eq!(second, first);
-            set
+        // Sequential requests reuse the first shard.
+        let first = ptr(&state.client(&private, false).expect("client"));
+        for _ in 0..SHARDS {
+            assert_eq!(ptr(&state.client(&private, false).expect("client")), first);
+        }
+        assert_eq!(state.shared.upstream.running(), 0);
+
+        // What runs at once is spread evenly.
+        let all = || {
+            let clients = (0..SHARDS).map(|_| state.client(&private, false).expect("client"));
+            clients.collect::<Vec<_>>()
         };
-
-        // `any` cycles deterministically through `SHARDS` distinct clients.
-        let any_set = cycle(&private);
+        let mut held = all();
+        let any_set: HashSet<_> = held.iter().map(ptr).collect();
+        assert_eq!(any_set.len(), SHARDS);
+        let second_round = all();
+        assert_eq!(
+            second_round.iter().map(ptr).collect::<HashSet<_>>(),
+            any_set
+        );
+        let freed_ptr = ptr(&held.swap_remove(3));
+        assert_eq!(
+            ptr(&state.client(&private, false).expect("client")),
+            freed_ptr,
+            "picks the shard with the fewest running requests"
+        );
+        drop(second_round);
+        drop(held);
+        assert_eq!(state.shared.upstream.running(), 0);
 
         // Under `public_only`, literal private endpoints are rejected, global ones use `any`,
-        // and public ones cycle through a disjoint `public` shard set.
+        // and public ones use a disjoint `public` shard set.
         let standing = Standing {
             public_only: true,
             ..Standing::service()
@@ -660,23 +954,27 @@ mod tests {
 
         state
             .client(&private, false)
-            .expect_err("private endpoint blocked for public_only tenant");
-        let global_ptr = std::ptr::from_ref(state.client(&private, true).expect("global uses any"));
+            .err()
+            .expect("private endpoint blocked for public_only tenant");
+        let global_ptr = ptr(&state.client(&private, true).expect("global uses any"));
         assert!(any_set.contains(&global_ptr));
 
-        let public_set = cycle(&public);
-        assert!(any_set.is_disjoint(&public_set));
-
-        // Verify check_url allows names and every public shard rejects resolving a private name.
+        // Every public shard is disjoint from `any` and rejects resolving a private name.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("a free port");
         let address = listener.local_addr().expect("bound");
         let localhost = endpoint(&format!("http://localhost:{}/", address.port()));
+        let mut held = Vec::with_capacity(SHARDS);
+        let mut public_set = HashSet::default();
         for shard in 0..SHARDS {
             let client = state
                 .client(&localhost, false)
                 .expect("check_url allows host names");
+            assert!(
+                public_set.insert(ptr(&client)),
+                "shard {shard} already tested"
+            );
             let error = client
                 .get(localhost.base_url().clone())
                 .timeout(Duration::from_secs(10))
@@ -687,6 +985,125 @@ mod tests {
                 anyhow::Chain::new(&error).any(<dyn std::error::Error>::is::<NotPublic>),
                 "shard {shard}: {error:?}"
             );
+            drop(client);
+            held.push(state.client(&public, false).expect("client"));
         }
+        assert_eq!(public_set.len(), SHARDS);
+        assert!(any_set.is_disjoint(&public_set));
+        drop(held);
+        assert_eq!(state.shared.upstream.running(), 0);
+    }
+
+    #[tokio::test]
+    async fn unread_http2_answers_on_one_client_do_not_stall_other_requests() {
+        use std::convert::Infallible;
+
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let big = Bytes::from(vec![b'x'; 4 << 20]);
+        let small = Bytes::from(vec![b'y'; 8 << 10]);
+        let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+            let body = [&small, &big][usize::from(request.uri().path() == "/big")].clone();
+            std::future::ready(Ok::<_, Infallible>(hyper::Response::new(Full::new(body))))
+        });
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let client = client_builder()
+            .http2_prior_knowledge()
+            .build()
+            .expect("h2 client");
+        let mut held = Vec::new();
+        for _ in 1..H2_UNREAD {
+            let answer = client
+                .get(format!("http://{address}/big"))
+                .send()
+                .await
+                .expect("head arrives");
+            assert_eq!(answer.status(), 200);
+            held.push(answer);
+        }
+        settle().await;
+
+        let answer = client
+            .get(format!("http://{address}/small"))
+            .send()
+            .await
+            .expect("small head arrives");
+        assert_eq!(answer.status(), 200);
+        let body = timeout(Duration::from_secs(5), answer.bytes())
+            .await
+            .expect("small body does not stall")
+            .expect("readable");
+        assert_eq!(body.len(), 8 << 10);
+        drop(held);
+        server.abort();
+    }
+
+    /// Answers every request with "ok" and counts the connections in `opened`.
+    async fn serve_ok(listener: TcpListener, opened: Arc<AtomicUsize>) {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accepts");
+            opened.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(answer_ok(stream));
+        }
+    }
+
+    async fn answer_ok(mut stream: TcpStream) {
+        let mut request = [0; 4096];
+        while stream.read(&mut request).await.is_ok_and(|read| read > 0) {
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+            stream.write_all(answer).await.expect("the client reads");
+        }
+    }
+
+    /// Lets the other tasks run: a connection goes back to its pool in one of its own.
+    async fn settle() {
+        for _ in 0..16 {
+            yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_a_few_seconds_apart_reuse_connections_to_their_endpoint() {
+        const REQUESTS: usize = 24;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state = state(&dir);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+        let listener = listener.expect("a free port");
+        let address = listener.local_addr().expect("bound");
+        let opened = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(serve_ok(listener, Arc::clone(&opened)));
+
+        let endpoint = crate::catalog::testing::endpoint(&format!("http://{address}/v1"));
+        for _ in 0..REQUESTS {
+            let client = state.client(&endpoint, false).expect("allowed");
+            let sent = client.get(endpoint.base_url().clone()).send().await;
+            let body = sent.expect("an answer").bytes().await;
+            assert_eq!(body.expect("the whole answer"), "ok");
+            settle().await;
+            pause();
+            advance(Duration::from_secs(12)).await;
+            resume();
+        }
+        server.abort();
+        let opened = opened.load(Ordering::Relaxed);
+        assert!(
+            opened <= REQUESTS / 2,
+            "{REQUESTS} requests opened {opened} connections"
+        );
     }
 }

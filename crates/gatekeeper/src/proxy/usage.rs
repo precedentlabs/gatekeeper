@@ -17,6 +17,8 @@ pub struct UsageReader {
     usage: Usage,
     /// The upstream reported the final numbers.
     complete: bool,
+    /// The last event says that the text is complete.
+    text_complete: bool,
     /// Text the model has emitted so far, for the estimate.
     text_bytes: u64,
 }
@@ -27,8 +29,18 @@ impl UsageReader {
             api,
             usage: Usage::default(),
             complete: false,
+            text_complete: false,
             text_bytes: 0,
         }
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Whether only the usage is still to come.
+    pub const fn is_awaited(&self) -> bool {
+        self.text_complete && !self.complete
     }
 
     /// Reads the data of one stream event or a whole JSON answer; anything else is ignored. Returns
@@ -63,13 +75,14 @@ impl UsageReader {
             .is_some_and(|answer| self.read_openai(&answer))
     }
 
-    /// The tokens used and whether they are an estimate, at 4 bytes per token.
-    pub fn finish(&self, request_bytes: u64) -> (Usage, bool) {
+    /// The tokens used and whether they are an estimate: `estimated_input`, and 4 bytes of text per
+    /// token.
+    pub fn finish(&self, estimated_input: u64) -> (Usage, bool) {
         let mut usage = self.usage;
         if !self.complete {
             // An aborted Messages stream has reported its input, but not yet its output.
             if usage.input_uncached == 0 && usage.cache_read == 0 && usage.cache_write == 0 {
-                usage.input_uncached = request_bytes.div_ceil(4);
+                usage.input_uncached = estimated_input;
             }
             usage.output = usage.output.max(self.text_bytes.div_ceil(4));
         }
@@ -79,6 +92,12 @@ impl UsageReader {
     fn read_openai(&mut self, answer: &OpenAi) -> bool {
         let choices = answer.choices.as_ref();
         self.text_bytes += choices.map_or(0, |choices| choices.text_bytes) + answer.delta.0;
+        // Only the last event counts: a reasoning item is done before the text begins.
+        match choices {
+            Some(choices) if choices.count == 0 => {}
+            Some(choices) => self.text_complete = choices.finished == choices.count,
+            None => self.text_complete = answer.text_done.0,
+        }
         let in_response = answer.response.as_ref().and_then(|it| it.usage.as_ref());
         let Some(usage) = answer.usage.as_ref().or(in_response) else {
             return false;
@@ -134,6 +153,8 @@ struct OpenAi {
     delta: Text,
     usage: Option<OpenAiUsage>,
     response: Option<WithUsage<OpenAiUsage>>,
+    #[serde(default, rename = "type")]
+    text_done: TextDone,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +194,9 @@ struct Choice {
     // `message` is the text so far.
     delta: Option<ChatDelta>,
     message: Option<ChatDelta>,
+    /// Empty while the text goes on.
+    #[serde(default)]
+    finish_reason: Text,
 }
 
 #[derive(Default, Deserialize)]
@@ -231,7 +255,30 @@ struct MessagesDelta {
 #[derive(Clone, Copy, Default)]
 struct Text(u64);
 
-impl From<Choice> for Text {
+/// Whether the `type` of a Responses event says that an item or its text is complete.
+#[derive(Default)]
+struct TextDone(bool);
+
+impl TextDone {
+    /// `kind` is in quotes.
+    const fn read(kind: &[u8]) -> Self {
+        Self(matches!(
+            kind,
+            br#""response.output_text.done""#
+                | br#""response.output_item.done""#
+                | br#""response.content_part.done""#
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for TextDone {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let kind = <&RawValue>::deserialize(deserializer)?.get();
+        Ok(Self::read(kind.as_bytes()))
+    }
+}
+
+impl From<Choice> for Total {
     fn from(choice: Choice) -> Self {
         let length = |said: Option<ChatDelta>| {
             said.map_or(0, |said| {
@@ -239,14 +286,22 @@ impl From<Choice> for Text {
                 said.content.0 + said.refusal.0 + reasoning + said.tool_calls.text_bytes
             })
         };
-        Self(choice.text.0 + length(choice.delta.or(choice.message)))
+        Self {
+            count: 1,
+            text_bytes: choice.text.0 + length(choice.delta.or(choice.message)),
+            finished: usize::from(choice.finish_reason.0 > 0),
+        }
     }
 }
 
-impl From<ToolCall> for Text {
+impl From<ToolCall> for Total {
     fn from(call: ToolCall) -> Self {
         let bytes = |function: Function| function.name.0 + function.arguments.0;
-        Self(call.function.map_or(0, bytes))
+        Self {
+            count: 1,
+            text_bytes: call.function.map_or(0, bytes),
+            finished: 0,
+        }
     }
 }
 
@@ -280,23 +335,33 @@ impl Visitor<'_> for Length {
     }
 }
 
-/// How many items a list has and how much text is in them. The items are not kept.
+/// How many items a list has, how much text is in them, and how many are finished. The items are
+/// not kept.
 #[derive(Default)]
 struct Total {
     count: usize,
     text_bytes: u64,
+    finished: usize,
+}
+
+impl Total {
+    const fn add(&mut self, item: &Self) {
+        self.count += item.count;
+        self.text_bytes += item.text_bytes;
+        self.finished += item.finished;
+    }
 }
 
 /// Reads a list of `T`, or `null`.
 fn total<'de, T, D, R>(deserializer: D) -> Result<R, D::Error>
 where
-    T: Deserialize<'de> + Into<Text>,
+    T: Deserialize<'de> + Into<Total>,
     D: Deserializer<'de>,
     R: From<Total>,
 {
     struct Items<T>(PhantomData<T>);
 
-    impl<'de, T: Deserialize<'de> + Into<Text>> Visitor<'de> for Items<T> {
+    impl<'de, T: Deserialize<'de> + Into<Total>> Visitor<'de> for Items<T> {
         type Value = Total;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -310,8 +375,7 @@ where
         fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Total, A::Error> {
             let mut total = Total::default();
             while let Some(item) = items.next_element::<T>()? {
-                total.count += 1;
-                total.text_bytes += item.into().0;
+                total.add(&item.into());
             }
             Ok(total)
         }
@@ -390,7 +454,7 @@ impl<'a> FastParser<'a> {
         Some(())
     }
 
-    fn parse_total<T: Into<Text>, R: From<Total>>(
+    fn parse_total<T: Into<Total>, R: From<Total>>(
         &mut self,
         slot: &mut R,
         mut parse_item: impl FnMut(&mut Self) -> Option<T>,
@@ -405,8 +469,7 @@ impl<'a> FastParser<'a> {
             let mut nested = Self::new(bytes, *pos);
             let item = parse_item(&mut nested)?;
             *pos = nested.pos;
-            total.count += 1;
-            total.text_bytes += item.into().0;
+            total.add(&item.into());
             Some(ControlFlow::Continue(()))
         })?;
         *slot = R::from(total);
@@ -434,7 +497,7 @@ impl<'a> FastParser<'a> {
         self.parse_opt_object(slot, parse)
     }
 
-    fn parse_total_field<T: Into<Text>, R: From<Total>>(
+    fn parse_total_field<T: Into<Total>, R: From<Total>>(
         &mut self,
         seen: &mut u8,
         bit: u8,
@@ -514,6 +577,13 @@ impl<'a> FastParser<'a> {
             b"response" => this.parse_obj_field(seen, 1 << 3, &mut out.response, |p| {
                 p.parse_with_usage(Self::parse_openai_usage)
             }),
+            b"type" => {
+                mark_seen(seen, 1 << 4)?;
+                let start = this.pos;
+                this.skip_unknown()?;
+                out.text_done = TextDone::read(this.bytes.get(start..this.pos)?);
+                Some(())
+            }
             _ => this.skip_unknown(),
         })
     }
@@ -568,6 +638,7 @@ impl<'a> FastParser<'a> {
             b"message" => {
                 this.parse_obj_field(seen, 1 << 2, &mut out.message, Self::parse_chat_delta)
             }
+            b"finish_reason" => this.parse_text_field(seen, 1 << 3, &mut out.finish_reason),
             _ => this.skip_unknown(),
         })
     }
@@ -656,7 +727,7 @@ const fn mark_seen(seen: &mut u8, bit: u8) -> Option<()> {
 mod tests {
     use super::*;
 
-    const REQUEST_BYTES: u64 = 401;
+    const REQUEST_TOKENS: u64 = 101;
 
     /// `[input, cache read, cache write, output]` and whether it is an estimate.
     fn used(api: Api, answers: &[&str]) -> ([u64; 4], bool) {
@@ -664,7 +735,7 @@ mod tests {
         for answer in answers {
             reader.read(answer.as_bytes());
         }
-        let (usage, estimated) = reader.finish(REQUEST_BYTES);
+        let (usage, estimated) = reader.finish(REQUEST_TOKENS);
         let Usage {
             input_uncached,
             cache_read,
@@ -987,8 +1058,9 @@ mod tests {
             "{case}: extra"
         );
         assert_eq!(fast.text_bytes, slow.text_bytes, "{case}: text_bytes");
-        let (fast_usage, fast_est) = fast.finish(REQUEST_BYTES);
-        let (slow_usage, slow_est) = slow.finish(REQUEST_BYTES);
+        assert_eq!(fast.is_awaited(), slow.is_awaited(), "{case}: awaited");
+        let (fast_usage, fast_est) = fast.finish(REQUEST_TOKENS);
+        let (slow_usage, slow_est) = slow.finish(REQUEST_TOKENS);
         assert_eq!(fast_usage, slow_usage, "{case}: usage");
         assert_eq!(fast_est, slow_est, "{case}: estimated");
     }
@@ -1136,6 +1208,47 @@ mod tests {
                 );
             }
             assert_parity(case, Api::Messages, json);
+        }
+    }
+
+    #[test]
+    fn the_last_event_tells_whether_only_the_usage_is_missing() {
+        let text = r#"{"type":"response.output_text.delta","delta":"hi"}"#;
+        let done = r#"{"type":"response.output_text.done","text":"hi"}"#;
+        let part = r#"{"type":"response.content_part.done","part":{}}"#;
+        let item = r#"{"type":"response.output_item.done","item":{"type":"reasoning"}}"#;
+        let added = r#"{"type":"response.output_item.added","item":{"type":"message"}}"#;
+        let completed = r#"{"type":"response.completed","response":{"usage":{"input_tokens":1}}}"#;
+        let content = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let empty = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":""}]}"#;
+        let stop = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let one_of_two = r#"{"choices":[{"finish_reason":"stop"},{"finish_reason":null}]}"#;
+        let no_choice = r#"{"choices":[],"usage":null}"#;
+        let usage = r#"{"choices":[],"usage":{"prompt_tokens":1}}"#;
+        for (case, api, events, expected) in [
+            ("text", Api::Responses, &[text][..], false),
+            ("text done", Api::Responses, &[text, done], true),
+            ("part done", Api::Responses, &[text, done, part], true),
+            ("item done", Api::Responses, &[text, done, part, item], true),
+            ("an item begins", Api::Responses, &[item, added], false),
+            ("text again", Api::Responses, &[item, text], false),
+            ("no type", Api::Responses, &[r#"{"type":1}"#], false),
+            ("completed", Api::Responses, &[item, completed], false),
+            ("chat", Api::Chat, &[content], false),
+            ("an empty reason", Api::Chat, &[empty], false),
+            ("finished", Api::Chat, &[content, stop], true),
+            ("one of two", Api::Chat, &[one_of_two], false),
+            ("the other goes on", Api::Chat, &[stop, content], false),
+            ("no choice", Api::Chat, &[stop, no_choice], true),
+            ("chat usage", Api::Chat, &[stop, usage], false),
+            ("completions", Api::Completions, &[stop], true),
+        ] {
+            let mut reader = UsageReader::new(api);
+            for event in events {
+                reader.read(event.as_bytes());
+                assert_parity(case, api, event.as_bytes());
+            }
+            assert_eq!(reader.is_awaited(), expected, "{case}");
         }
     }
 }

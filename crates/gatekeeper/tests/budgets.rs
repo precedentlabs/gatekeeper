@@ -6,16 +6,16 @@ use budgets::{
     gateway_with_model, monthly, policy, raise_budget, refused_message, seen_at_signal, spend_once,
 };
 use gatekeeper::{audit::Kind, prices::Prices};
-use gk_policy::{Counting, Spent, Target};
+use gk_policy::{BlockSettings, Counting, Spent, Target};
 use harness::{
     detail,
-    gateway::{MESSAGE, STREAM, chat, settings, status, text},
+    gateway::{MESSAGE, STREAM, chat, max, running, settings, spawn, status, text},
     management::{call, get, next_limits, put},
     pass, refusal,
     upstream::{Reply, gate},
 };
 use http::Method;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[cfg(test)]
 pub mod harness;
@@ -94,8 +94,12 @@ pub mod budgets {
     impl Wake for Looker {
         fn wake(self: Arc<Self>) {
             let (live, counters) = (self.state.live.load(), &self.state.counters);
-            let access = live.policy.describe(counters, self.user, Timestamp::now());
-            let limit = &access[0].paths[0].monthly[0];
+            let access = live
+                .policy
+                .describe(counters, self.user, Timestamp::now())
+                .next()
+                .expect("a model");
+            let limit = &access.paths[0].monthly[0];
             *self.seen.lock() = Some((limit.limit, limit.used));
         }
     }
@@ -202,6 +206,194 @@ async fn a_stream_that_the_client_leaves_counts_its_estimate() {
     let record = gateway.last_usage(1).await;
     assert!(record.starts_with("chat 499 client_closed ~"), "{record}");
     refused_message(&upstream, &alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_after_the_whole_text_pays_what_the_endpoint_reports() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let limited = settings(|s| {
+        s.budget = Some(monthly(500_000)); // what the two requests cost together
+        s.concurrency = Some(max(1));
+    });
+    let alice = gateway.user("alice", limited).await;
+    gateway.set_spent("alice", Spent::default()).await;
+    let user = gateway.server.user("alice").await;
+    let endpoint = {
+        let live = gateway.state.live.load();
+        live.catalog.by_name("m").expect("a model").routes[0]
+            .endpoint
+            .id
+    };
+    let cases = [
+        (
+            "/v1/responses",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+             data: {\"type\":\"response.output_text.done\",\"text\":\"hello\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":\
+             {\"input_tokens\":200000,\"output_tokens\":5000}}}\n\n",
+        ),
+        (
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":\
+             {\"prompt_tokens\":200000,\"completion_tokens\":5000}}\n\ndata: [DONE]\n\n",
+        ),
+    ];
+    for (n, (path, said, usage)) in cases.into_iter().enumerate() {
+        let has_left = gate();
+        let reply = Reply::default().head(200, STREAM).send(said);
+        upstream.script(reply.wait(&has_left).send(usage));
+        let request = alice.request(Method::POST, path);
+        let request = request.body(r#"{"model":"m","stream":true}"#);
+        let mut answer = request.send().await.expect("an answer");
+        let mut received = 0;
+        while received < said.len() {
+            let piece = answer.chunk().await.expect("no error");
+            received += piece.expect("the whole text").len();
+        }
+        drop(answer);
+        // Another request in between lets the gateway hear that the client left this one.
+        assert_eq!(text(alice.request(Method::GET, "/v1/models")).await.0, 200);
+        assert_eq!(gateway.running(endpoint, user), (1, 1), "{path}");
+        has_left.add_permits(1);
+        let rows = gateway.usage(n + 1).await;
+        assert_eq!(gateway.running(endpoint, user), (0, 0), "{path}");
+        let counted = ["tok_in", "tok_out"].map(|tokens| rows[n][tokens].as_u64());
+        assert_eq!(counted, [Some(200_000), Some(5000)], "{path}");
+    }
+    refused_message(&upstream, &alice).await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_continuation_that_is_cut_off_counts_at_least_the_stored_response_as_input() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    let ask = |fields: &str| {
+        let request = alice.request(Method::POST, "/v1/responses");
+        request.body(format!(r#"{{"model":"m"{fields}}}"#))
+    };
+    let stored = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n\
+                  data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":\
+                  {\"input_tokens\":200000,\"output_tokens\":5000}}}\n\n";
+    upstream.script(Reply::default().head(200, STREAM).send(stored));
+    assert_eq!(text(ask(r#","stream":true"#)).await.0, 200);
+
+    let never = gate();
+    let delta = "x".repeat(400); // 100 output tokens at 4 bytes/token
+    // The second one continues a response whose tokens (including streamed output) are an estimate.
+    for (n, (previous, id, expected_in, expected_out)) in
+        [("r1", "r2", 205_000, 100), ("r2", "r3", 205_100, 100)]
+            .into_iter()
+            .enumerate()
+    {
+        let event = format!(
+            "data: {{\"response\":{{\"id\":\"{id}\"}}}}\n\n\
+             data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{delta}\"}}\n\n"
+        );
+        upstream.script(
+            Reply::default()
+                .head(200, STREAM)
+                .send(event.clone())
+                .wait(&never),
+        );
+        let request = ask(&format!(
+            r#","previous_response_id":"{previous}","stream":true"#
+        ));
+        let mut answer = request.send().await.expect("an answer");
+        let mut received = 0;
+        while received < event.len() {
+            let piece = answer.chunk().await.expect("no error");
+            received += piece.expect("both events").len();
+        }
+        drop(answer);
+        let rows = gateway.usage(n + 2).await;
+        assert_eq!(rows[n + 1]["tok_in"], expected_in, "{id} input");
+        assert_eq!(rows[n + 1]["tok_out"], expected_out, "{id} output");
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn an_estimate_counts_text_by_its_bytes_but_not_base64_media() {
+    let (gateway, upstream, _) = gateway_with_model().await;
+    let alice = gateway.user("alice", BlockSettings::default()).await;
+    let words = "word ".repeat(8000);
+    let base64 = "QUJD".repeat(150_000);
+    let png = format!("data:image/png;base64,{base64}");
+    let pdf = format!("data:application/pdf;base64,{base64}");
+    let message = |path, parts: Value| {
+        let content = json!({"model": "m", "messages": [{"role": "user", "content": parts}]});
+        (path, content)
+    };
+    let (chat, messages) = ("/v1/chat/completions", "/v1/messages");
+    let source = |media_type| json!({"type": "base64", "media_type": media_type, "data": base64});
+    let input = json!([{"role": "user", "content": [
+        {"type": "input_text", "text": words}, {"type": "input_image", "image_url": png},
+    ]}]);
+    let cases = [
+        ("text only", message(chat, json!(words))),
+        (
+            "chat, an image",
+            message(
+                chat,
+                json!([
+                    {"type": "text", "text": words}, {"type": "image_url", "image_url": {"url": png}},
+                ]),
+            ),
+        ),
+        (
+            "chat, a file",
+            message(
+                chat,
+                json!([
+                    {"type": "text", "text": words}, {"type": "file", "file": {"file_data": pdf}},
+                ]),
+            ),
+        ),
+        (
+            "responses, an image",
+            ("/v1/responses", json!({"model": "m", "input": input})),
+        ),
+        (
+            "messages, an image",
+            message(
+                messages,
+                json!([
+                    {"type": "text", "text": words}, {"type": "image", "source": source("image/png")},
+                ]),
+            ),
+        ),
+        (
+            "messages, a document",
+            message(
+                messages,
+                json!([
+                    {"type": "text", "text": words},
+                    {"type": "document", "source": source("application/pdf")},
+                ]),
+            ),
+        ),
+    ];
+    let never = gate();
+    for (n, (case, (path, body))) in cases.into_iter().enumerate() {
+        upstream.script(Reply::default().wait(&never));
+        let request = alice.request(Method::POST, path).body(body.to_string());
+        let request = spawn(request);
+        running(&upstream, 1).await;
+        request.abort();
+        let rows = gateway.usage(n + 1).await;
+        running(&upstream, 0).await;
+        let counted = rows[n]["tok_in"].as_u64().expect("a number");
+        // The text, and at most some thousand tokens for what else is there.
+        let text = words.len() as u64 / 4;
+        assert!(
+            (text..text + 10_000).contains(&counted),
+            "{case}: {counted} input tokens"
+        );
+    }
     gateway.stop().await;
 }
 

@@ -310,7 +310,7 @@ mod tests {
 
     use super::{
         super::{
-            groups::{self, GroupUpdate},
+            groups::{self, NewGroup},
             providers,
             testing::{
                 ADMIN, NOW, add_endpoint, add_model, add_policy, add_provider, add_user, audit,
@@ -335,7 +335,7 @@ mod tests {
 
     async fn store(db: &Db, [user, group, provider, model]: [&'static str; 4]) -> Stored {
         let user_id = add_user(db, user).await;
-        let new = GroupUpdate {
+        let new = NewGroup {
             name: group.to_owned(),
             user_ids: vec![],
         };

@@ -13,7 +13,7 @@ use super::{Commit, Cut, Ids, JsonBody};
 use crate::{
     error::ApiError,
     state::AppState,
-    store::groups::{self, Group, GroupUpdate},
+    store::groups::{self, Group, GroupUpdate, NewGroup},
 };
 
 pub(super) fn routes() -> Router<Arc<AppState>> {
@@ -28,7 +28,7 @@ async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<Group>>, Ap
 
 async fn create(
     commit: Commit,
-    JsonBody(new): JsonBody<GroupUpdate>,
+    JsonBody(new): JsonBody<NewGroup>,
 ) -> Result<Json<Group>, ApiError> {
     commit
         .save(

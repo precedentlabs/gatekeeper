@@ -23,7 +23,7 @@ use super::{Failure, PARALLEL, list, log};
 use crate::{
     catalog::{AuthStyle, Credential, Endpoint, Model, Route, UserToken},
     error::ApiError,
-    state::{AppState, Globals, Snapshot, both_permits},
+    state::{AppState, Globals, Snapshot},
 };
 
 /// Someone waits for the answer.
@@ -179,8 +179,7 @@ impl Shown<'_> {
 /// Waits at most [`TIMEOUT`] for all that are not kept; a later one is unknown here. A request
 /// already sent goes on and is kept for the next answers, one still waiting is not sent.
 pub async fn shown<'a>(state: &Arc<AppState>, live: &'a Snapshot, user: i64) -> Shown<'a> {
-    let models = live.catalog.models();
-    let models = models.filter(|model| live.policy.can_use(user, model.id));
+    let models = live.models_of(user);
     let models = models.filter_map(|model| Some((&**model, live.user_token(user, model).ok()??)));
     let mut lists = HashMap::default();
     let mut missing = Vec::new();
@@ -296,7 +295,7 @@ async fn fetch(
     turn: Option<OwnedSemaphorePermit>,
 ) -> Result<Listing, Option<StatusCode>> {
     // It is never closed. The time for the answer starts with the permit.
-    let permits = both_permits(&state.user_lists_at_once, &state.shared.user_lists_at_once).await;
+    let permits = super::place(state).await;
     let (state, endpoint) = (Arc::clone(state), Arc::clone(endpoint));
     let token = Arc::clone(token);
     let task = async move {
@@ -451,7 +450,7 @@ mod tests {
         let (_log, _logging) = Log::capture();
         let (silent, base_url) = silent().await;
         let alice = Asking::new(&base_url).await;
-        let permits = Arc::clone(&alice.state.user_lists_at_once);
+        let permits = Arc::clone(&alice.state.lists_at_once);
         let all = permits.acquire_many(16).await.expect("never closed");
         tokio::time::pause();
         let start = Instant::now();
@@ -523,7 +522,7 @@ mod tests {
         // The answer is polled first, so it has asked by then.
         let meanwhile = async {
             advance(Duration::from_secs(1)).await;
-            let free = alice.state.user_lists_at_once.available_permits();
+            let free = alice.state.lists_at_once.available_permits();
             assert_eq!(free, 8, "eight are asked at once");
         };
         let (sees_it, ()) = tokio::join!(alice.sees("llama"), meanwhile);

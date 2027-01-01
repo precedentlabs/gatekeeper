@@ -339,7 +339,7 @@ impl Charge {
     }
 }
 
-impl Path {
+impl Path<'_> {
     pub(crate) fn limits(&self, user: i64, now: Timestamp) -> Limits {
         let scope = self.scope(user);
         let counted = |block| Counted::Block { block, scope };
@@ -350,7 +350,7 @@ impl Path {
             monthly: self.monthly.map(|cap| {
                 cap.map(|cap| Charge {
                     of: counted(cap.block),
-                    month: *month.get_or_insert_with(|| Month::of(now, &self.zone)),
+                    month: *month.get_or_insert_with(|| Month::of(now, self.zone)),
                     max: Some(cap.max),
                 })
             }),
@@ -469,7 +469,7 @@ impl Counters {
     /// neither. The outer error is a refusal by the path, the inner one by the assignment.
     pub(crate) fn take(
         &self,
-        path: &Path,
+        path: &Path<'_>,
         user: i64,
         assigned: Option<&Assigned>,
         now: Timestamp,
@@ -482,7 +482,7 @@ impl Counters {
             let mut guards =
                 sharded.lock_limits(&own, assignment.as_ref().map(|(limits, _)| limits), true);
             if let Err(denial) =
-                take_with_guards(&mut guards, &mut own, assignment.as_mut(), &path.zone, now)?
+                take_with_guards(&mut guards, &mut own, assignment.as_mut(), path.zone, now)?
             {
                 return Ok(Err(denial));
             }
@@ -530,17 +530,15 @@ impl Counters {
             .map_or(0, |usage| usage.running)
     }
 
-    /// Requests in the minute before `now`.
+    /// Requests less than a minute away from `now`. It forgets none: `now` may be long past, and
+    /// showing a limit must not change it.
     pub(crate) fn recent(&self, of: Counted, now: Timestamp) -> usize {
-        self.0
-            .shard(of)
-            .lock()
-            .uses
-            .get_mut(&of)
-            .map_or(0, |usage| {
-                usage.forget_old(now);
-                usage.recent.len()
-            })
+        self.0.shard(of).lock().uses.get(&of).map_or(0, |usage| {
+            // In ascending order, as `Use::push` keeps them.
+            let times = &usage.recent;
+            let old = times.partition_point(|&time| now.duration_since(time) >= MINUTE);
+            times.partition_point(|&time| time.duration_since(now) < MINUTE) - old
+        })
     }
 }
 
@@ -958,6 +956,37 @@ pub mod tests {
     }
 
     #[test]
+    fn a_look_at_the_rate_forgets_no_request() {
+        let mut policy = direct(ALICE, GPT);
+        policy.blocks[0].settings.rpm = Some(max(2));
+        let compiled = compile(vec![policy]);
+        let counters = Counters::default();
+        for second in [70, 80] {
+            drop(admit(&compiled, &counters, second).expect("admitted"));
+        }
+        // A listing that is read slowly looks with the time it began at.
+        for (second, used) in [
+            (0, 0),
+            (10, 0),
+            (11, 1),
+            (80, 2),
+            (130, 1),
+            (140, 0),
+            (0, 0),
+        ] {
+            let mut access = compiled.describe(&counters, 1, at(second));
+            let rpm = access.next().expect("a model").paths[0].rpm;
+            assert_eq!(rpm.map(|rpm| rpm.used), Some(used), "at {second}");
+        }
+        assert_eq!(
+            admit(&compiled, &counters, 90).map(drop),
+            Err(Denial::Rate {
+                retry_in: std::time::Duration::from_secs(40)
+            })
+        );
+    }
+
+    #[test]
     fn a_clock_set_back_does_not_lock_users_out() {
         let mut policy = direct(ALICE, GPT);
         policy.blocks[0].settings.rpm = Some(max(1));
@@ -1001,8 +1030,11 @@ pub mod tests {
         let charge = *permit.charges().get(kind);
         permit.finish(one, 80);
 
-        let access = compiled.describe(&counters, 1, at(0));
-        let mut uses = access[0].paths[0].monthly.iter();
+        let access = compiled
+            .describe(&counters, 1, at(0))
+            .next()
+            .expect("a model");
+        let mut uses = access.paths[0].monthly.iter();
         let found = uses.find(|usage| usage.kind == kind);
         assert_eq!(charge, found.map(|usage| (usage.of, JANUARY)));
         assert!(found.is_none_or(|usage| usage.used == 1), "{found:?}");

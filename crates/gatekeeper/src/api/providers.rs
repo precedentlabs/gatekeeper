@@ -18,6 +18,7 @@ use crate::{
     catalog::{ApiSet, AuthStyle, Kind},
     discovery,
     error::ApiError,
+    own_task::in_own_task,
     proxy::balance::Balancer,
     realm::Realm,
     seal::Cipher,
@@ -195,7 +196,7 @@ fn without_token(live: &Snapshot, users: &[User], provider_id: i64) -> Vec<Witho
         return Vec::new();
     };
     let now = Timestamp::now();
-    // The token first: finding out about the access takes a look at every model.
+    // The token first: finding out about the access takes a look at every group of the user.
     let lacks_token = |user: &&User| {
         user.is_enabled_at(now)
             && live.user_token(user.id, model).is_err()
@@ -317,6 +318,9 @@ async fn delete_endpoint(commit: Commit, Ids(id): Ids<i64>) -> Result<StatusCode
 /// Says nothing of what the endpoint answered: it may quote the API key.
 async fn test(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<EndpointTest>, ApiError> {
     commit.check().await?;
+    let _place = discovery::place(&commit.state).await?;
+    // Again: the wait may have been long.
+    commit.check().await?;
     let test = discovery::test(&commit.state, id).await?;
     Ok(Json(EndpointTest {
         reachable: test.status.is_some(),
@@ -328,9 +332,17 @@ async fn test(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<EndpointTest>, A
 
 async fn discover(commit: Commit, Ids(id): Ids<i64>) -> Result<Json<Endpoint>, ApiError> {
     commit.check().await?;
-    let state = Arc::clone(&commit.state);
-    let found = discovery::discover(&state, id).await?;
-    let write = move |t: &Transaction<'_>, now, _: Actor<'_>| found.store(t, now, id).map(|()| id);
-    let Json(endpoint) = commit.save(write, providers::endpoint).await?;
-    Ok(Json(Endpoint::new(endpoint, &state.balancer)))
+    let place = discovery::place(&commit.state).await?;
+    // Again: the wait may have been long.
+    commit.check().await?;
+    in_own_task(async move {
+        let _place = place;
+        let state = Arc::clone(&commit.state);
+        let found = discovery::discover(&state, id).await?;
+        let write =
+            move |t: &Transaction<'_>, now, _: Actor<'_>| found.store(t, now, id).map(|()| id);
+        let Json(endpoint) = commit.save(write, providers::endpoint).await?;
+        Ok(Json(Endpoint::new(endpoint, &state.balancer)))
+    })
+    .await
 }
