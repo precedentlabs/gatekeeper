@@ -1,6 +1,7 @@
 //! Programs that send the requests of a scenario through their tunnels.
 
 use std::{
+    convert::Infallible,
     fs,
     io::{self, Write as _},
     path::Path,
@@ -14,7 +15,7 @@ use std::{
 use anyhow::Context as _;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::{StreamExt as _, future::try_join_all};
+use futures_util::{StreamExt as _, future::try_join_all, stream};
 use gk_client::tunnel::{Tunnel, TunnelState};
 use rand::{Rng as _, RngExt as _, SeedableRng as _, rngs::StdRng, seq::IndexedRandom as _};
 use reqwest::{StatusCode, header::CONTENT_TYPE};
@@ -58,6 +59,7 @@ pub async fn run(dir: &Path, scenario: &Scenario) -> anyhow::Result<()> {
     let load = Load {
         client: client.pool_max_idle_per_host(scenario.parallel).build()?,
         body: body(scenario),
+        chunked: scenario.chunked,
         warm_up: scenario.warm_up(),
         requests: scenario.requests,
         next: AtomicU32::new(0),
@@ -100,16 +102,26 @@ fn percentiles(times: &mut [Duration]) -> [f64; 2] {
 
 fn body(scenario: &Scenario) -> Bytes {
     let mut rng = StdRng::seed_from_u64(11);
+    let mut base64_image = || {
+        let mut image = vec![0; scenario.size / 4 * 3];
+        rng.fill_bytes(&mut image);
+        STANDARD.encode(image)
+    };
     let content = match scenario.content {
         Content::Text => json!(words(&mut rng, scenario.size)),
         Content::Image => {
-            let mut image = vec![0; scenario.size / 4 * 3];
-            rng.fill_bytes(&mut image);
-            let url = format!("data:image/png;base64,{}", STANDARD.encode(image));
+            let url = format!("data:image/png;base64,{}", base64_image());
             json!([{ "type": "image_url", "image_url": { "url": url } }])
         }
+        Content::PlainImage => {
+            let data = base64_image();
+            json!([{
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": data }
+            }])
+        }
     };
-    let (model, stream) = (scenario.answer.model(), scenario.answer.is_stream());
+    let (model, stream) = (scenario.model(), scenario.answer.is_stream());
     let messages = json!([{ "role": "user", "content": content }]);
     // By hand, because the model server looks for the model at the start.
     format!(r#"{{"model":"{model}","stream":{stream},"messages":{messages}}}"#).into()
@@ -134,6 +146,7 @@ async fn connect(dir: &Path, user: usize) -> anyhow::Result<Tunnel> {
 struct Load {
     client: reqwest::Client,
     body: Bytes,
+    chunked: bool,
     warm_up: u32,
     requests: u32,
     next: AtomicU32,
@@ -154,7 +167,10 @@ impl Load {
                 self.start.get_or_init(Instant::now);
             }
             let start = Instant::now();
-            let request = self.client.post(url).body(self.body.clone());
+            let request = self
+                .client
+                .post(url)
+                .body(request_body(&self.body, self.chunked));
             let request = request.header(CONTENT_TYPE, "application/json");
             let response = request.send().await?;
             let status = response.status();
@@ -172,4 +188,17 @@ impl Load {
             }
         }
     }
+}
+
+fn request_body(body: &Bytes, chunked: bool) -> reqwest::Body {
+    const CHUNK_SIZE: usize = 64 << 10;
+    let body = body.clone();
+    if !chunked {
+        return body.into();
+    }
+    let chunks = (0..body.len()).step_by(CHUNK_SIZE).map(move |start| {
+        let end = (start + CHUNK_SIZE).min(body.len());
+        Ok::<_, Infallible>(body.slice(start..end))
+    });
+    reqwest::Body::wrap_stream(stream::iter(chunks))
 }

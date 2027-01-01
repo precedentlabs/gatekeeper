@@ -35,6 +35,10 @@ use anyhow::Context as _;
 pub enum Answer {
     /// A short JSON answer.
     Short,
+    /// A ~16 KiB JSON answer with bare `error` in prose and top-level `"error": null` (triggering
+    /// `Format::Held` + `upstream_error::retell`; `15535ba` uses `Format::Json` on chat
+    /// completions).
+    ProseError,
     /// 20 events at once.
     Events,
     /// 1,000 events at once.
@@ -46,16 +50,21 @@ pub enum Answer {
 #[derive(Clone, Copy)]
 pub enum Content {
     Text,
-    /// A picture in base64.
+    /// A picture in a `data:` URL.
     Image,
+    /// A picture as plain base64 under `"data"`.
+    PlainImage,
 }
 
 pub struct Scenario {
     name: &'static str,
+    /// Defaults to `answer.model()` when `None`.
+    model: Option<&'static str>,
     answer: Answer,
     content: Content,
     /// Of the message, in bytes.
     size: usize,
+    chunked: bool,
     requests: u32,
     /// Requests at once, over as many tunnels as there are users, or one if this is 1.
     parallel: usize,
@@ -63,16 +72,29 @@ pub struct Scenario {
 
 /// Short ones, so that a comparison takes about a minute. A user may send 512 MiB at once and then
 /// 64 MiB per second: the large ones stay below that.
-const NEAR: [Scenario; 8] = [
+const NEAR: [Scenario; 12] = [
     scenario("chat-1k", Answer::Events, 1_000, 1_500, 1),
     scenario("chat-100k", Answer::Events, 100_000, 400, 1),
     Scenario {
         content: Content::Image,
-        ..scenario("image-1m", Answer::Short, 1_000_000, 60, 1)
+        ..scenario("image-1m", Answer::Short, 1_100_000, 60, 1)
     },
+    Scenario {
+        content: Content::PlainImage,
+        ..scenario("image-plain-1m", Answer::Short, 1_100_000, 60, 1)
+    },
+    Scenario {
+        model: Some("rewrite"),
+        ..scenario("rewrite-1m", Answer::Short, 1_100_000, 60, 1)
+    },
+    Scenario {
+        chunked: true,
+        ..scenario("chunked-1m", Answer::Short, 1_100_000, 60, 1)
+    },
+    scenario("global-error-text", Answer::ProseError, 1_000, 400, 1),
     scenario("chat-1k-par128", Answer::Events, 1_000, 10_000, 128),
     scenario("streams-par64", Answer::Stream, 1_000, 400, 64),
-    scenario("upload-1m-par32", Answer::Short, 1_000_000, 200, 32),
+    scenario("upload-1m-par32", Answer::Short, 1_100_000, 200, 32),
     scenario("upload-20m", Answer::Short, 20 << 20, 6, 1),
     scenario("answer-10m", Answer::Large, 1_000, 12, 1),
 ];
@@ -89,6 +111,13 @@ fn scenarios(set: &str) -> &'static [Scenario] {
 }
 
 impl Scenario {
+    const fn model(&self) -> &'static str {
+        match self.model {
+            Some(model) => model,
+            None => self.answer.model(),
+        }
+    }
+
     /// Requests that open the connections of all programs first and are not timed.
     fn warm_up(&self) -> u32 {
         let programs = u32::try_from(self.parallel).unwrap_or(u32::MAX);
@@ -97,11 +126,18 @@ impl Scenario {
 }
 
 impl Answer {
-    const ALL: [Self; 4] = [Self::Short, Self::Events, Self::Stream, Self::Large];
+    const ALL: [Self; 5] = [
+        Self::Short,
+        Self::ProseError,
+        Self::Events,
+        Self::Stream,
+        Self::Large,
+    ];
 
     const fn model(self) -> &'static str {
         match self {
             Self::Short => "short",
+            Self::ProseError => "prose-error",
             Self::Events => "events",
             Self::Stream => "stream",
             Self::Large => "large",
@@ -122,9 +158,11 @@ const fn scenario(
 ) -> Scenario {
     Scenario {
         name,
+        model: None,
         answer,
         content: Content::Text,
         size,
+        chunked: false,
         requests,
         parallel,
     }

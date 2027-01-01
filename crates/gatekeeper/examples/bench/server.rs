@@ -4,17 +4,22 @@ use std::{
     fs,
     io::{self, BufRead as _, Write as _},
     net::Ipv4Addr,
+    num::NonZeroU32,
     path::Path,
     thread,
 };
 
 use gatekeeper::{
     audit::Actor,
+    catalog::{Api, AuthStyle, Kind},
     config::Config,
     error::ApiError,
     server::{self, FirstTenant, Running},
+    state::AppState,
     store::{
+        assignments::{self, AssignmentUpdate, Models},
         keys::{self, NewKey},
+        mirror,
         models::{self, ModelUpdate, ServedBy},
         policies,
         providers::{self, ApiKeyUpdate, EndpointUpdate},
@@ -22,13 +27,11 @@ use gatekeeper::{
     },
 };
 use gk_client::profile::Profile;
-use gk_policy::{Block, BlockSettings, Edge, Policy, Target};
+use gk_policy::{Block, BlockSettings, Edge, Limit, Policy, Qos, Target};
 use gk_proto::{crypto, login};
 use jiff::Timestamp;
 use rusqlite::Transaction;
 use russh::keys::{PrivateKey, ssh_key::LineEnding};
-use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::{net::TcpListener, runtime::Handle, sync::mpsc};
 use uuid::Uuid;
 
@@ -66,7 +69,9 @@ pub async fn serve(dir: &Path, model_server: &str) -> anyhow::Result<()> {
     running.shutdown().await
 }
 
-/// Without the blocking pool: the database and the parsing of large bodies.
+/// Busy time of Tokio async workers only (`RuntimeMetrics`). Work offloaded to the blocking pool
+/// (SQLite, parsing and rendering large bodies) appears in `first byte ms`, `whole ms`, and
+/// `requests/s`, not here.
 fn worked() -> u128 {
     let metrics = Handle::current().metrics();
     let workers = 0..metrics.num_workers();
@@ -105,35 +110,22 @@ async fn fill(running: &Running, dir: &Path, slug: &str, model_server: &str) -> 
         public_keys.push(key.public_key().clone());
     }
     let base_url = format!("http://{model_server}/v1");
+    add_global(&running.tenants().service.state, slug, &base_url).await?;
     let add = move |t: &Transaction<'_>| {
         let (at, by) = (Timestamp::now(), Actor::default());
         let provider_id = providers::create(t, at, by, "bench", None)?;
-        let endpoint = EndpointUpdate {
-            name: "bench",
-            kind: parse(json!("openai"))?,
-            base_url: &base_url,
-            api_key: ApiKeyUpdate::Remove,
-            auth_style: parse(json!("none"))?,
-            apis: parse(json!(["chat"]))?,
-            priority: 0,
-            weight: parse(json!(1))?,
-            max_running: None,
-            enabled: true,
-        };
-        let endpoint_id = providers::create_endpoint(t, at, by, provider_id, &endpoint)?;
-        for answer in Answer::ALL {
-            let model = ModelUpdate {
-                public_name: answer.model().to_owned(),
-                display_name: answer.model().to_owned(),
-                description: String::new(),
-                published: true,
-                endpoints: vec![ServedBy {
-                    endpoint_id,
-                    upstream_name: answer.model().to_owned(),
-                }],
-            };
+        let endpoint_id = providers::create_endpoint(t, at, by, provider_id, &endpoint(&base_url))?;
+        let own = Answer::ALL
+            .into_iter()
+            .filter(|&answer| answer != Answer::ProseError)
+            .map(|answer| (answer.model(), answer.model()))
+            .chain([("rewrite", Answer::Short.model())]);
+        for (public_name, upstream_name) in own {
+            let model = model(endpoint_id, public_name, upstream_name);
             models::create(t, at, by, provider_id, &model)?;
         }
+        let mut providers = vec![provider_id];
+        providers.extend(mirror::list(t)?.into_iter().map(|mirrored| mirrored.id));
         for (sort, public_key) in (0..).zip(&public_keys) {
             let name = format!("user{sort}");
             let user_id = users::create(t, at, by, (&name, &name, None), None)?;
@@ -143,7 +135,7 @@ async fn fill(running: &Running, dir: &Path, slug: &str, model_server: &str) -> 
                 is_admin: false,
             };
             keys::add(t, at, by, user_id, &key)?;
-            policies::create(t, at, by, policy(name, sort, user_id, provider_id)?)?;
+            policies::create(t, at, by, policy(name, sort, user_id, &providers))?;
         }
         Ok::<_, ApiError>(())
     };
@@ -153,38 +145,99 @@ async fn fill(running: &Running, dir: &Path, slug: &str, model_server: &str) -> 
     Ok(state.reload().await?)
 }
 
+async fn add_global(service: &AppState, slug: &str, base_url: &str) -> anyhow::Result<()> {
+    let url = base_url.to_owned();
+    let slug = slug.to_owned();
+    let add = move |t: &Transaction<'_>| {
+        let (at, by) = (Timestamp::now(), Actor::default());
+        let provider_id = providers::create(t, at, by, "global", None)?;
+        let endpoint_id = providers::create_endpoint(t, at, by, provider_id, &endpoint(&url))?;
+        let name = Answer::ProseError.model();
+        models::create(t, at, by, provider_id, &model(endpoint_id, name, name))?;
+        let terms = AssignmentUpdate {
+            models: Models::All,
+            rpm: Limit::Unlimited,
+            concurrency: Limit::Unlimited,
+            budget: Limit::Unlimited,
+            tokens_in: Limit::Unlimited,
+            tokens_out: Limit::Unlimited,
+            class: Qos::Normal,
+            warn_percent: 80,
+        };
+        assignments::put(t, at, by, (&slug, provider_id), &terms)
+    };
+    service.db.write(add).await?;
+    Ok(service.reload().await?)
+}
+
+fn model(endpoint_id: i64, public_name: &str, upstream_name: &str) -> ModelUpdate {
+    ModelUpdate {
+        public_name: public_name.to_owned(),
+        display_name: public_name.to_owned(),
+        description: String::new(),
+        published: true,
+        endpoints: vec![ServedBy {
+            endpoint_id,
+            upstream_name: upstream_name.to_owned(),
+        }],
+    }
+}
+
+fn endpoint(base_url: &str) -> EndpointUpdate<'_> {
+    EndpointUpdate {
+        name: "bench",
+        kind: Kind::OpenAi,
+        base_url,
+        api_key: ApiKeyUpdate::Remove,
+        auth_style: AuthStyle::None,
+        apis: std::iter::once(Api::Chat).collect(),
+        priority: 0,
+        weight: NonZeroU32::MIN,
+        max_running: None,
+        enabled: true,
+    }
+}
+
 /// Counts requests at two places, but never refuses one.
-fn policy(name: String, sort: i64, user_id: i64, provider_id: i64) -> Result<Policy, ApiError> {
-    let mut settings = json!(BlockSettings::default());
-    settings["rpm"] = 4_000_000.into();
-    let mut all_models = settings.clone();
-    all_models["all_models"] = true.into();
-    let block = |target, settings| {
-        Ok::<_, ApiError>(Block {
+fn policy(name: String, sort: i64, user_id: i64, providers: &[i64]) -> Policy {
+    let settings = |all_models| BlockSettings {
+        rpm: Some(Limit::Max(NonZeroU32::MAX)),
+        all_models,
+        ..BlockSettings::default()
+    };
+    let user = Block {
+        id: Uuid::new_v4(),
+        target: Target::User { user_id },
+        settings: settings(false),
+        x: 0.0,
+        y: 0.0,
+    };
+    let from = user.id;
+    let mut blocks = Vec::with_capacity(1 + providers.len());
+    let mut edges = Vec::with_capacity(providers.len());
+    blocks.push(user);
+    for &provider_id in providers {
+        let provider = Block {
             id: Uuid::new_v4(),
-            target,
-            settings: parse(settings)?,
+            target: Target::Provider { provider_id },
+            settings: settings(true),
             x: 0.0,
             y: 0.0,
-        })
-    };
-    let user = block(Target::User { user_id }, settings)?;
-    let provider = block(Target::Provider { provider_id }, all_models)?;
-    Ok(Policy {
+        };
+        edges.push(Edge {
+            from,
+            to: provider.id,
+        });
+        blocks.push(provider);
+    }
+    Policy {
         id: Uuid::nil(), // the store gives it one
         name,
         timezone: "Europe/Berlin".to_owned(),
         enabled: true,
         sort,
         version: 1,
-        edges: vec![Edge {
-            from: user.id,
-            to: provider.id,
-        }],
-        blocks: vec![user, provider],
-    })
-}
-
-fn parse<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, ApiError> {
-    serde_json::from_value(value).map_err(|error| anyhow::Error::from(error).into())
+        edges,
+        blocks,
+    }
 }

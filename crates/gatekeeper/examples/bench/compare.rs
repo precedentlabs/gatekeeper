@@ -55,6 +55,9 @@ pub async fn run(base: Option<&Path>, args: &[&str]) -> anyhow::Result<()> {
         ["--rounds", rounds, ref names @ ..] => (rounds.parse()?, names),
         _ => (3, args),
     };
+    if rounds == 0 {
+        anyhow::bail!("--rounds must be at least 1");
+    }
     let builds: Vec<_> = base
         .map(Path::to_path_buf)
         .into_iter()

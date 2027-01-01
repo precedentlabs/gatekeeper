@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::{BodyExt as _, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
-    Request, Response,
+    Request, Response, StatusCode,
     body::{Frame, Incoming},
     header::CONTENT_TYPE,
     server::conn::{http1, http2},
@@ -100,7 +100,12 @@ async fn answer(
             start.extend_from_slice(&data);
         }
     }
-    let (answer, pieces) = answers.to(&start);
+    let Some((answer, pieces)) = answers.to(&start) else {
+        let mut response =
+            Response::new(Full::new(Bytes::from_static(b"unknown model")).boxed_unsync());
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        return Ok(response);
+    };
     let content_type = if answer.is_stream() {
         "text/event-stream"
     } else {
@@ -122,14 +127,21 @@ impl Answers {
     fn new() -> Self {
         let mut rng = StdRng::seed_from_u64(7);
         let usage = json!({ "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150 });
-        let mut whole = |size| {
+        let mut whole = |size, has_null_error| {
             let message = json!({ "role": "assistant", "content": words(&mut rng, size) });
             let choice = json!({ "index": 0, "message": message, "finish_reason": "stop" });
-            let answer = json!({ "id": "chatcmpl-bench", "object": "chat.completion", "created": 0,
+            let mut answer = json!({ "id": "chatcmpl-bench", "object": "chat.completion", "created": 0,
                 "model": "bench", "choices": [choice], "usage": usage });
+            if has_null_error {
+                answer["error"] = Value::Null;
+            }
             Arc::from([Bytes::from(answer.to_string())])
         };
-        let (short, large) = (whole(20), whole(10_000_000));
+        let (short, prose_error, large) = (
+            whole(20, false),
+            whole(16_000, true),
+            whole(10_000_000, false),
+        );
         let event = |choices: Value, usage: &Value| {
             let event = json!({ "id": "chatcmpl-bench", "object": "chat.completion.chunk",
                 "created": 1_767_225_600, "model": "bench", "choices": choices, "usage": usage });
@@ -146,6 +158,7 @@ impl Answers {
         };
         Self(vec![
             (Answer::Short, short),
+            (Answer::ProseError, prose_error),
             (Answer::Events, events(20)),
             (Answer::Stream, events(1_000)),
             (Answer::Large, large),
@@ -153,15 +166,15 @@ impl Answers {
     }
 
     /// The model comes first in the bodies of this bench.
-    fn to(&self, start: &[u8]) -> (Answer, Arc<[Bytes]>) {
+    fn to(&self, start: &[u8]) -> Option<(Answer, Arc<[Bytes]>)> {
         let is_asked = |(answer, _): &&(Answer, _)| {
             let model = format!(r#""model":"{}""#, answer.model());
             start
                 .windows(model.len())
                 .any(|part| part == model.as_bytes())
         };
-        let (answer, pieces) = self.0.iter().find(is_asked).unwrap_or(&self.0[0]);
-        (*answer, Arc::clone(pieces))
+        let (answer, pieces) = self.0.iter().find(is_asked)?;
+        Some((*answer, Arc::clone(pieces)))
     }
 }
 
