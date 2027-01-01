@@ -499,7 +499,7 @@ mod tests {
             edges.push((0, at));
         }
         for at in 19..=37 {
-            let group = GroupUpdate {
+            let group = NewGroup {
                 name: format!("g{at}"),
                 user_ids: vec![alice],
             };
